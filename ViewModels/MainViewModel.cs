@@ -482,6 +482,10 @@ public partial class MainViewModel : ViewModelBase
         {
             SafeUiInvoke(() => ShowMemoryGuardWarningBanner(message));
         };
+        _runtimeService.CapabilityHeuristicWarning += message =>
+        {
+            SafeUiInvoke(() => AppendDiagnosticEntry("CAPABILITY", message, "ModelCapabilityHeuristic"));
+        };
         _runtimeService.PortRulesPostMortemNotice += message =>
         {
             SafeUiInvoke(() => ApplyPortRulesPostMortem(message));

@@ -2903,23 +2903,29 @@
                             </StackPanel>
                         </GroupBox>
 
-                        <GroupBox Header="Local model capability estimate" ToolTip.Tip="Guesses from filenames whether a model can see pictures. Not proven until you Launch.">
+                        <GroupBox Header="Local model capability estimate" ToolTip.Tip="Detected from each model's GGUF header (architecture + chat template). High = known model family; Medium = template markers found; Low/Unknown = safe fallback (heuristics may need updating).">
                             <StackPanel Margin="8" Spacing="4">
-                                <Grid ColumnDefinitions="2.8*,1.0*,1.8*,3.4*" ColumnSpacing="4">
+                                <Grid ColumnDefinitions="2.4*,0.7*,0.8*,0.8*,1.2*,0.8*,2.4*" ColumnSpacing="4">
                                     <TextBlock Grid.Column="0" FontWeight="Bold" Text="Model" />
-                                    <TextBlock Grid.Column="1" FontWeight="Bold" Text="Format" />
-                                    <TextBlock Grid.Column="2" FontWeight="Bold" Text="Vision support" />
-                                    <TextBlock Grid.Column="3" FontWeight="Bold" Text="Notes" />
+                                    <TextBlock Grid.Column="1" FontWeight="Bold" Text="Tools" />
+                                    <TextBlock Grid.Column="2" FontWeight="Bold" Text="Reasoning" />
+                                    <TextBlock Grid.Column="3" FontWeight="Bold" Text="Thinking" />
+                                    <TextBlock Grid.Column="4" FontWeight="Bold" Text="Vision" />
+                                    <TextBlock Grid.Column="5" FontWeight="Bold" Text="Confidence" />
+                                    <TextBlock Grid.Column="6" FontWeight="Bold" Text="Notes" />
                                 </Grid>
                                 <ItemsControl ItemsSource="{Binding LocalModelCapabilityRows}">
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
                                             <Border Background="{Binding RowBackground}" ToolTip.Tip="{Binding Guidance}">
-                                                <Grid ColumnDefinitions="2.8*,1.0*,1.8*,3.4*" ColumnSpacing="4" Margin="0,2,0,2">
+                                                <Grid ColumnDefinitions="2.4*,0.7*,0.8*,0.8*,1.2*,0.8*,2.4*" ColumnSpacing="4" Margin="0,2,0,2">
                                                     <TextBlock Grid.Column="0" TextWrapping="Wrap" Text="{Binding Model}" />
-                                                    <TextBlock Grid.Column="1" Text="{Binding Format}" />
-                                                    <TextBlock Grid.Column="2" FontWeight="SemiBold" Text="{Binding VisionSupport}" />
-                                                    <TextBlock Grid.Column="3" TextWrapping="Wrap" Text="{Binding Notes}" />
+                                                    <TextBlock Grid.Column="1" Text="{Binding Tools}" />
+                                                    <TextBlock Grid.Column="2" Text="{Binding Reasoning}" />
+                                                    <TextBlock Grid.Column="3" Text="{Binding Thinking}" />
+                                                    <TextBlock Grid.Column="4" FontWeight="SemiBold" Text="{Binding VisionSupport}" />
+                                                    <TextBlock Grid.Column="5" Text="{Binding Confidence}" />
+                                                    <TextBlock Grid.Column="6" TextWrapping="Wrap" Text="{Binding Notes}" />
                                                 </Grid>
                                             </Border>
                                         </DataTemplate>

@@ -256,3 +256,32 @@ GDL MCP (`gdl-rules`) and web-fetch are **opt-in packing**, not part of FluxMux.
 This folder is its own git repository (not the parent `Workspace` tree). Do not commit secrets or `fluxmux_config.json` with keys. `artifacts/`, logs, and `*.gguf` stay gitignored. The first public artifact is a self-contained win-x64 zip on a GitHub Release, not files in the tree.
 
 No commit unless the operator asks.
+
+## llama-server /props & /slots — do not save or read back the raw payload
+
+llama-server launched with vision (`--mmproj`) embeds a live `media_marker`
+(`"<__media_...__>"`) and the raw `chat_template` in the `/props` and `/slots`
+HTTP responses. llama-server regenerates a fresh random marker on every restart.
+
+The self-poisoning trap:
+1. A script/tool polls `http://localhost:<port>/props` (or `/slots`) and dumps the
+   JSON to a file inside the workspace (cache, state, or debug log).
+2. A later agent session indexes/reads that file and echoes its contents back to
+   the SAME running server session.
+3. The server sees its own live `media_marker` in the text, expects an image
+   attachment, and rejects the request ("request rejected").
+
+Rules for every session:
+- **Never** write a raw `/props` or `/slots` response to a file in the workspace.
+  If a dump is needed for debugging, write it to `%TEMP%`, and strip `chat_template`,
+  `media_marker`, and `chat_template_caps` (and any `__media_` token) first.
+- **Never** open/read a saved `/props` or `/slots` dump and send its contents back to
+  the running server. To inspect a dump, scan it by **count only** (regex match counts
+  for `media_marker` / `__media_` / `"chat_template"`), never print the marker text.
+- The AI-FluxMux recorder (`FluxMuxRuntimeService.RecordTemplateTraitsAsync` →
+  `Logs\model_template_traits.json`) persists only DERIVED traits
+  (`thinkOpen`, `thinkClose`, `readsEnableThinking`, `effortLevels`) and runs
+  `StripPoisonFields` before writing, so it is safe. Keep it that way.
+- `Logs/` and the runtime state files are in `.clineignore` so the agent does not
+  index or read them. Do not remove that ignore entry.
+

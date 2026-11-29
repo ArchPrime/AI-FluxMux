@@ -232,6 +232,15 @@ public sealed class FluxMuxRuntimeService
 		public long FileLength { get; init; }
 
 		public DateTime LastWriteUtc { get; init; }
+
+		/// <summary>
+		/// The model's own <c>tokenizer.chat_template</c> (Jinja), read in memory from the GGUF header
+		/// for capability heuristics. NEVER written to disk: the raw template (and the live
+		/// <c>media_marker</c> / <c>__media_</c> tokens a vision build embeds in it) must not be persisted
+		/// into the workspace, where the coding agent could read it back and self-poison the running
+		/// llama-server session. Empty when the header has no template or it could not be read.
+		/// </summary>
+		public string ChatTemplate { get; init; } = string.Empty;
 	}
 
 	private sealed class GpuInventoryRow
@@ -408,9 +417,9 @@ public sealed class FluxMuxRuntimeService
 
 	private readonly object _jsonCacheLock = new object();
 
-	private readonly object _ggufShapeLock = new object();
+	private static readonly object _ggufShapeLock = new object();
 
-	private readonly Dictionary<string, GgufModelShape> _ggufShapeCache = new Dictionary<string, GgufModelShape>(StringComparer.OrdinalIgnoreCase);
+	private static readonly Dictionary<string, GgufModelShape> _ggufShapeCache = new Dictionary<string, GgufModelShape>(StringComparer.OrdinalIgnoreCase);
 
 	private readonly object _nvidiaGpuInventoryLock = new object();
 
@@ -546,6 +555,14 @@ public sealed class FluxMuxRuntimeService
 	/// describing the current free-RAM level and the recommended actions.
 	/// </summary>
 	public event Action<string>? MemoryGuardWarning;
+
+	/// <summary>
+	/// Raised (on the UI thread) when the model capability heuristic falls back to safe defaults
+	/// for a model it could not confidently recognize, or when it detects a model that supports
+	/// tools but the template did not declare tool-call markers. The message is a diagnostics line
+	/// suggesting the capability heuristics may need updating.
+	/// </summary>
+	public event Action<string>? CapabilityHeuristicWarning;
 
 	/// <summary>
 	/// Raised when a turn 400s on context overflow and the non-destructive Hail Mary prune
@@ -6846,11 +6863,33 @@ public sealed class FluxMuxRuntimeService
 		}
 		string chatParser = GetString(profile, "LocalChatParser");
 		string jinja = GetString(profile, "LocalJinja");
+
+		// Heuristic capability detection (29 Nov): derive tool-calling / reasoning / vision from the
+		// model's own GGUF header (architecture + tokenizer.chat_template) and filename, instead of
+		// relying only on hardcoded family names. The template is read in memory only (never to disk),
+		// so the live media_marker / raw chat_template can't self-poison the running server.
+		//
+		// The result is used as an ADDITIVE signal for --jinja: the previous name-based condition is
+		// kept (OR'd in) so the known models (Qwen 3.x, Inkling 2) can never regress, while an
+		// unrecognized model whose template declares tool calling still gets --jinja. When the
+		// heuristic falls back to safe defaults (or flags a missing tool-call marker) it raises a
+		// diagnostics warning that the heuristics may need updating.
+		ModelCapabilityProfile capability = DetectModelCapability(modelPath);
+		if (!string.IsNullOrWhiteSpace(capability.DiagnosticsNote))
+		{
+			CapabilityHeuristicWarning?.Invoke(capability.DiagnosticsNote);
+		}
+
+		bool jinjaFromName = IsQwen3Family(modelPath)
+			|| chatParser.Equals("Jinja", StringComparison.OrdinalIgnoreCase)
+			|| jinja.Equals("Enabled", StringComparison.OrdinalIgnoreCase);
+		bool jinjaFromHeuristic = capability.SupportsToolCalls;
 		if ((chatParser.Equals("No Jinja", StringComparison.OrdinalIgnoreCase) || jinja.Equals("Disabled", StringComparison.OrdinalIgnoreCase)) && SupportsArg(helpText, "--no-jinja"))
 		{
+			// An explicit user "No Jinja" / "Disabled" choice always wins over the heuristic.
 			list.Add("--no-jinja");
 		}
-		else if (SupportsArg(helpText, "--jinja") && (IsQwen3Family(modelPath) || chatParser.Equals("Jinja", StringComparison.OrdinalIgnoreCase) || jinja.Equals("Enabled", StringComparison.OrdinalIgnoreCase)))
+		else if (SupportsArg(helpText, "--jinja") && (jinjaFromName || jinjaFromHeuristic))
 		{
 			list.Add("--jinja");
 		}
@@ -6929,6 +6968,51 @@ public sealed class FluxMuxRuntimeService
 	public static bool IsQwen3Family(string modelPathOrFile)
 	{
 		return ChatTemplateModelStem(modelPathOrFile).Contains("qwen3", StringComparison.Ordinal);
+	}
+
+	/// <summary>
+	/// Runs the heuristic capability detection for <paramref name="modelPath"/>, reading the model's
+	/// GGUF header (architecture + tokenizer.chat_template) from the cached shape. The chat template
+	/// is inspected in memory only and is never written to disk, so the live media_marker / raw
+	/// template can't self-poison the running llama-server session.
+	///
+	/// Best-effort: when the file can't be read (or has no template), the heuristic returns a safe
+	/// fallback profile whose <see cref="ModelCapabilityProfile.DiagnosticsNote"/> explains that the
+	/// heuristics may need updating.
+	/// </summary>
+	private ModelCapabilityProfile DetectModelCapability(string modelPath)
+	{
+		string architecture = string.Empty;
+		string chatTemplate = string.Empty;
+		GgufModelShape? shape = TryReadGgufModelShape(modelPath);
+		if (shape is not null)
+		{
+			architecture = shape.Architecture;
+			chatTemplate = shape.ChatTemplate;
+		}
+
+		return ModelCapabilityHeuristic.Detect(modelPath, architecture, chatTemplate);
+	}
+
+	/// <summary>
+	/// Public entry point for the heuristic capability detection, usable by other services (e.g. the
+	/// Environment-tab capability table). Reads the model's GGUF header (architecture +
+	/// tokenizer.chat_template) in memory only and returns the detected capability profile. The raw
+	/// template is never written to disk, so the live media_marker can't self-poison the server.
+	/// Best-effort: returns a safe fallback profile when the file can't be read.
+	/// </summary>
+	public static ModelCapabilityProfile DetectModelCapabilities(string modelPath)
+	{
+		string architecture = string.Empty;
+		string chatTemplate = string.Empty;
+		GgufModelShape? shape = TryReadGgufModelShape(modelPath);
+		if (shape is not null)
+		{
+			architecture = shape.Architecture;
+			chatTemplate = shape.ChatTemplate;
+		}
+
+		return ModelCapabilityHeuristic.Detect(modelPath, architecture, chatTemplate);
 	}
 
 	public static string RecommendStoredChatTemplate(string modelPathOrFile)
@@ -7794,6 +7878,13 @@ public sealed class FluxMuxRuntimeService
 	/// After a model loads, records what its chat template says (llama-server /props: thinking
 	/// markers, effort levels) under the model file, so the wizard knows it before the next load.
 	/// Best-effort.
+	///
+	/// SAFETY: only the DERIVED traits are persisted, never the raw /props payload. llama-server
+	/// launched with vision (--mmproj) embeds a live "media_marker" ("<__media_...__>") and the raw
+	/// "chat_template" in /props; if that payload were ever written to a file inside the workspace
+	/// and later read back and echoed to the same running server session, the server would see its
+	/// own live marker, expect an image attachment, and reject the request. StripPoisonFields is a
+	/// defense-in-depth guard so even a future change to the record shape cannot persist those fields.
 	/// </summary>
 	private async Task RecordTemplateTraitsAsync(string modelPath, int port)
 	{
@@ -7817,12 +7908,61 @@ public sealed class FluxMuxRuntimeService
 					["effortLevels"] = new JsonArray(traits.EffortLevels.Select(level => (JsonNode?)JsonValue.Create(level)).ToArray()),
 					["updatedUtc"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
 				};
+				StripPoisonFields(store);
 				File.WriteAllText(ModelTemplateTraitsPath, store.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
 			}
 		}
 		catch
 		{
 			// Recording is best-effort; the gateway reads /props itself when it serves the model.
+		}
+	}
+
+	/// <summary>
+	/// Removes parser-breaking / self-poisoning fields from a JSON object before it is written to a
+	/// file inside the workspace: the raw llama-server "chat_template" and "media_marker" keys, and
+	/// any string value containing a live media marker ("<__media_...__>"). Recurses into nested
+	/// objects/arrays. This guarantees a persisted state/cache file can never carry the payload that
+	/// makes the running llama-server reject a request when the agent reads the file back.
+	/// </summary>
+	private static void StripPoisonFields(JsonNode? node)
+	{
+		if (node is null)
+		{
+			return;
+		}
+
+		if (node is JsonObject obj)
+		{
+			var doomed = new List<string>();
+			foreach (var (key, value) in obj)
+			{
+				if (key is "chat_template" or "media_marker" or "chat_template_caps")
+				{
+					doomed.Add(key);
+					continue;
+				}
+
+				if (value is JsonValue jv && jv.TryGetValue<string>(out var s) && s.Contains("__media_", StringComparison.Ordinal))
+				{
+					doomed.Add(key);
+					continue;
+				}
+
+				StripPoisonFields(value);
+			}
+
+			foreach (var key in doomed)
+			{
+				obj.Remove(key);
+			}
+		}
+		else if (node is JsonArray arr)
+		{
+			foreach (var item in arr)
+			{
+				StripPoisonFields(item);
+			}
 		}
 	}
 
@@ -7922,7 +8062,11 @@ public sealed class FluxMuxRuntimeService
 		{
 			profile["OverrideContext"] = localHardwareLaunchAdvice.ContextSafeDefault.ToString(CultureInfo.InvariantCulture);
 		}
-		if (isDefaultVariant || IsAutoOrMissing(profile, "LocalGpuOffloadMode"))
+		// Only override the GPU offload mode when the user did NOT explicitly set it. An explicit
+		// "GPU only" / "GPU + CPU" / "CPU only" choice is respected even on the default variant, so a
+		// user who knows their hardware (e.g. a MoE model that fits fully in VRAM) is not silently
+		// demoted to "GPU + CPU" by the hardware advice.
+		if (IsAutoOrMissing(profile, "LocalGpuOffloadMode"))
 		{
 			profile["LocalGpuOffloadMode"] = localHardwareLaunchAdvice.OffloadMode;
 			if (localHardwareLaunchAdvice.OffloadMode.Equals("GPU + CPU", StringComparison.OrdinalIgnoreCase) && IsAutoOrMissing(profile, "GpuLayers"))
@@ -7930,15 +8074,9 @@ public sealed class FluxMuxRuntimeService
 				profile["GpuLayers"] = localHardwareLaunchAdvice.GpuLayers;
 			}
 		}
-		else if (isDefaultVariant && GetString(profile, "LocalGpuOffloadMode").Equals("GPU only", StringComparison.OrdinalIgnoreCase) && !localHardwareLaunchAdvice.OffloadMode.Equals("GPU only", StringComparison.OrdinalIgnoreCase))
-		{
-			profile["LocalGpuOffloadMode"] = localHardwareLaunchAdvice.OffloadMode;
-			if (IsAutoOrMissing(profile, "GpuLayers"))
-			{
-				profile["GpuLayers"] = localHardwareLaunchAdvice.GpuLayers;
-			}
-		}
-		if (isDefaultVariant || IsAutoOrMissing(profile, "LocalSpecType"))
+		// Respect an explicit user choice of speculative-decode type (e.g. "Disabled" for a model
+		// without MTP heads, where ngram-simple is slower than none). Only fill in when Auto/missing.
+		if (IsAutoOrMissing(profile, "LocalSpecType"))
 		{
 			profile["LocalSpecType"] = localHardwareLaunchAdvice.SpecType;
 		}
@@ -8221,7 +8359,7 @@ public sealed class FluxMuxRuntimeService
 		return fallbackKvGb * hybridKvScale;
 	}
 
-	private GgufModelShape? TryReadGgufModelShape(string modelPath)
+	private static GgufModelShape? TryReadGgufModelShape(string modelPath)
 	{
 		if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath))
 		{
@@ -8279,6 +8417,7 @@ public sealed class FluxMuxRuntimeService
 			bool[] slidingWindowLayers = Array.Empty<bool>();
 			double? samplingTemperature = null;
 			int nextnPredictLayers = 0;
+			string chatTemplate = string.Empty;
 			for (ulong metadataIndex = 0uL; metadataIndex < metadataCount; metadataIndex++)
 			{
 				string keyName = ReadGgufString(binaryReader);
@@ -8287,6 +8426,14 @@ public sealed class FluxMuxRuntimeService
 				if (keyName.Equals("general.architecture", StringComparison.Ordinal))
 				{
 					architecture = ReadGgufValueAsString(binaryReader, type);
+				}
+				// The model's own Jinja chat template (29 Nov): read in memory for capability
+				// heuristics. Cached in memory only (never written to disk), so the raw template /
+				// live media_marker never reach the workspace where the coding agent could read it
+				// back and self-poison the running llama-server session.
+				else if (keyName.Equals("tokenizer.chat_template", StringComparison.Ordinal))
+				{
+					chatTemplate = ReadGgufValueAsString(binaryReader, type);
 				}
 				// Per-layer arrays (28 Nov): Inkling 2 gives head counts per layer and a sliding-window
 				// flag per layer. Read as scalars they were skipped, the head count stayed 0, and the
@@ -8387,7 +8534,8 @@ public sealed class FluxMuxRuntimeService
 				NextnPredictLayers = nextnPredictLayers,
 				LoopEnd = loopEnd,
 				FileLength = fileInfo.Length,
-				LastWriteUtc = fileInfo.LastWriteTimeUtc
+				LastWriteUtc = fileInfo.LastWriteTimeUtc,
+				ChatTemplate = chatTemplate
 			};
 			lock (_ggufShapeLock)
 			{
