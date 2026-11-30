@@ -8566,6 +8566,14 @@ public sealed class FluxMuxRuntimeService
 		bool isQwen38 = IsQwen38Model(modelPath);
 		bool hybridKv = isQwen38 || IsHybridLinearAttentionArchitecture(ggufModelShape);
 		int reportedCtx = ((ggufModelShape != null && ggufModelShape.ContextLength > 0) ? ggufModelShape.ContextLength : 0);
+        // For Basalt models the .basalt file embeds the source GGUF metadata in its "meta" section
+        // (e.g. "inkling2.context_length"). That is the model-agnostic source of truth for the
+        // context limit — different Basalt models have different limits (262,144 to 1,048,576).
+        if (reportedCtx <= 0 &&
+            string.Equals(Path.GetExtension(modelPath), ".basalt", StringComparison.OrdinalIgnoreCase))
+        {
+            reportedCtx = BasaltEngineService.ReadBasaltMaxContext(modelPath);
+        }
 		int modelMaxCtx = LocalVramFootprintEstimate.AdviseModelMaxContext(reportedCtx);
 		// The model's TRUE native trained window (from the GGUF), used for YaRN extension
 		// comparisons. AdviseModelMaxContext caps at the editor max, which would make

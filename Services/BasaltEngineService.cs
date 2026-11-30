@@ -64,6 +64,7 @@ namespace FluxMux.Avalonia.Services
 		{
 			if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath))
 			{
+				System.Diagnostics.Debug.WriteLine($"[Basalt] ReadBasaltMaxContext: no file at {modelPath}");
 				return 0;
 			}
 
@@ -73,6 +74,7 @@ namespace FluxMux.Avalonia.Services
 				var header = new byte[64];
 				if (fs.Read(header, 0, 64) != 64)
 				{
+					System.Diagnostics.Debug.WriteLine($"[Basalt] ReadBasaltMaxContext: short read on {modelPath}");
 					return 0;
 				}
 
@@ -160,9 +162,12 @@ namespace FluxMux.Avalonia.Services
 					return 0;
 				}
 
-				// The context length is in gguf_kv.n_ctx (or gguf_kv.context_length)
+				// The context length is in gguf_kv. Basalt models use a model-prefixed key
+				// (e.g. "inkling2.context_length"), but some may use the standard "n_ctx" or
+				// "context_length". Check all three, preferring the model-prefixed key.
 				if (metaObj["gguf_kv"] is JsonObject ggufKv)
 				{
+					// 1. Standard keys first (n_ctx, context_length)
 					if (ggufKv["n_ctx"] is JsonValue ctxVal && ctxVal.TryGetValue(out int ctx))
 					{
 						return ctx > 0 ? ctx : 0;
@@ -170,6 +175,24 @@ namespace FluxMux.Avalonia.Services
 					if (ggufKv["context_length"] is JsonValue ctxLenVal && ctxLenVal.TryGetValue(out int ctxLen))
 					{
 						return ctxLen > 0 ? ctxLen : 0;
+					}
+
+					// 2. Model-prefixed key (e.g. "inkling2.context_length", "flash-next.context_length")
+					// Scan all keys for one ending in ".context_length" or ".n_ctx".
+					foreach (var kvp in ggufKv)
+					{
+						if (kvp.Value is not JsonValue val)
+						{
+							continue;
+						}
+						string key = kvp.Key ?? string.Empty;
+						if ((key.EndsWith(".context_length", StringComparison.OrdinalIgnoreCase) ||
+						     key.EndsWith(".n_ctx", StringComparison.OrdinalIgnoreCase)) &&
+						    val.TryGetValue(out int modelCtx))
+						{
+							System.Diagnostics.Debug.WriteLine($"[Basalt] ReadBasaltMaxContext: found " + key + " = " + modelCtx + " in " + modelPath);
+                    return modelCtx > 0 ? modelCtx : 0;
+						}
 					}
 				}
 
@@ -284,7 +307,8 @@ namespace FluxMux.Avalonia.Services
 					{
 						["model"] = modelPath,
 						["gpu"] = gpu,
-						["kv"] = kv
+						["kv"] = kv,
+						["max-context"] = maxContext
 					}
 				},
 				["engine"] = new JsonObject
@@ -404,7 +428,24 @@ namespace FluxMux.Avalonia.Services
 		private static int ReadInt(JsonObject root, string key, int fallback)
 		{
 			string s = ReadString(root, key);
-			return int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int result) ? result : fallback;
+			if (string.IsNullOrWhiteSpace(s))
+			{
+				return fallback;
+			}
+
+			// Handle both integer and decimal values (e.g. "1048576" or "1048576.0").
+			// If the value is a decimal, truncate to the integer part.
+			if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int result))
+			{
+				return result;
+			}
+
+			if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double doubleResult))
+			{
+				return (int)doubleResult;
+			}
+
+			return fallback;
 		}
 
 		/// <summary>Raised when a Basalt launch cannot be prepared (missing/invalid model, etc.).</summary>

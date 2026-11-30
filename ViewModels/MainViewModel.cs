@@ -2635,17 +2635,16 @@ public partial class MainViewModel : ViewModelBase
             // For Basalt models, read the native context from the .basalt file's embedded GGUF
             // metadata. Different Basalt models have different limits (262,144 to 1,048,576), so
             // the file is the model-agnostic source of truth. Fall back to the hardware advice
-            // when the file can't be read.
-            if (IsLocalVariantBasalt)
+            // when the file can't be read. Check the file extension directly (not IsLocalVariantBasalt)
+            // because that flag may not be set yet when this property is first accessed.
+            var modelPath = ResolveSelectedLocalModelPath();
+            if (!string.IsNullOrWhiteSpace(modelPath) &&
+                modelPath.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase))
             {
-                var modelPath = ResolveSelectedLocalModelPath();
-                if (!string.IsNullOrWhiteSpace(modelPath))
+                int basaltCtx = BasaltEngineService.ReadBasaltMaxContext(modelPath);
+                if (basaltCtx > 0)
                 {
-                    int basaltCtx = BasaltEngineService.ReadBasaltMaxContext(modelPath);
-                    if (basaltCtx > 0)
-                    {
-                        return basaltCtx;
-                    }
+                    return basaltCtx;
                 }
             }
 

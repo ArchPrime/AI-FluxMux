@@ -10,6 +10,22 @@ Do not restructure `MainViewModel.cs` / `FluxMuxRuntimeService.cs` / `MainWindow
 
 When reasoning about a non-trivial problem, lay out **(a) what you've established** (facts confirmed from the code/logs) and **(b) the unresolved dilemmas** (open decisions), then ask the user to decide — **do not cycle/re-derive the same points indefinitely.** If you find yourself re-arguing a point you already made, stop and present the established facts + the specific dilemma instead. This was requested after the agent cycled on the stress-test graph throughput question.
 
+## Verifying the running binary (always in effect)
+
+The operator builds AI-FluxMux via `build_fluxmux.bat` (or the parent Workspace task). The agent **cannot** build while AI-FluxMux is running (the running process locks the output DLLs, so the build's copy step fails with MSB3027/MSB3021). The agent also **cannot** kill the running AI-FluxMux process to free the lock, because **the running AI-FluxMux hosts the agent's own chat** — killing it ends the session. So:
+
+- **Never** `Stop-Process` / kill the `FluxMux.Avalonia` (or `AI-FluxMux`) process. If a build is needed, ask the operator to close AI-FluxMux, run `build_fluxmux.bat`, and relaunch. Do not attempt to close it yourself.
+- **Do not claim a source edit is "in the running binary" without verifying.** The source on disk and the compiled DLL can diverge: an edit made after the last successful build is on disk but not in the DLL the running app uses. Before asserting a fix is live, check the DLL actually contains the change.
+- **When checking for a string inside a compiled .NET DLL, use the correct encoding.** .NET stores string *literals* in the `#US` heap as **UTF-16 (Unicode)**, while method/field *names* live in the metadata as **UTF-8**. Searching the raw bytes as ASCII (or UTF-8) for a string literal gives **false negatives** — the string is present but the byte pattern doesn't match. To test whether a literal (e.g. `"max-context"`, `"context_length"`, a log tag) is in the DLL, decode the bytes as UTF-16 and search that:
+
+  ```powershell
+  $dll = 'C:\AI_Workbench\Workspace\FluxMux.Avalonia\bin\Debug\net10.0\FluxMux.Avalonia.dll'
+  $t = [System.Text.Encoding]::Unicode.GetString([System.IO.File]::ReadAllBytes($dll))
+  $t.Contains('max-context')   # True only if the literal is in the compiled binary
+  ```
+
+  Method *names* (e.g. `ReadBasaltMaxContext`) can be found via the UTF-8/metadata view, but literals must be checked via UTF-16. A negative result from an ASCII search is **not** evidence the string is absent. This was the cause of a false "stale binary" diagnosis: the agent searched the DLL as ASCII, got `False` for `max-context` / `context_length`, and wrongly concluded the fixes were not compiled in.
+
 ## Documentation (always in effect)
 
 Every code change must be accompanied by a documentation review/update. The reasoning for a non-obvious decision must live in the repo, not only in the chat, because the chat is gone by the time the next maintainer (a stranger, or another AI, possibly long after the author) works on this code.
