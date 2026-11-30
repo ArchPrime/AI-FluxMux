@@ -157,7 +157,7 @@ public sealed class LocalToolCallHealSession
             return Array.Empty<string>();
         }
 
-        return ["data: " + ContentDelta(held).ToJsonString()];
+        return ["data: " + ContentDelta(held, "stop").ToJsonString()];
     }
 
     private bool ApplyDelta(JsonObject root, ref string[] extrasBefore)
@@ -450,7 +450,7 @@ public sealed class LocalToolCallHealSession
         }
     }
 
-    private static JsonObject ContentDelta(string content)
+    private static JsonObject ContentDelta(string content, string? finishReason = null)
         => new()
         {
             ["id"] = "chatcmpl-fluxmux-tool-heal",
@@ -462,7 +462,8 @@ public sealed class LocalToolCallHealSession
                 new JsonObject
                 {
                     ["index"] = 0,
-                    ["delta"] = new JsonObject { ["content"] = content }
+                    ["delta"] = new JsonObject { ["content"] = content },
+                    ["finish_reason"] = finishReason
                 }
             }
         };

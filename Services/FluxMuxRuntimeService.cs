@@ -1437,7 +1437,8 @@ public sealed class FluxMuxRuntimeService
 	{
 		try
 		{
-			return System.Diagnostics.Process.GetProcessesByName("llama-server").Length > 0;
+			return System.Diagnostics.Process.GetProcessesByName("llama-server").Length > 0
+				|| System.Diagnostics.Process.GetProcessesByName("basalt").Length > 0;
 		}
 		catch
 		{
@@ -10996,7 +10997,8 @@ public sealed class FluxMuxRuntimeService
 	private static bool IsLikelyManagedLlamaProcess(Process process)
 	{
 		string processName = process.ProcessName ?? string.Empty;
-		return processName.Contains("llama", StringComparison.OrdinalIgnoreCase);
+		return processName.Contains("llama", StringComparison.OrdinalIgnoreCase)
+			|| processName.Contains("basalt", StringComparison.OrdinalIgnoreCase);
 	}
 
 	private static bool TryStopLocalEndpointOwnerByPort(int port, out int ownerPid, out string ownerName)
