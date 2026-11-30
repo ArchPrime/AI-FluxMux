@@ -39,7 +39,7 @@ public sealed class LlamaServerUpdateServiceTests : IDisposable
             null);
 
         Assert.False(outcome.Succeeded);
-        Assert.Contains("not set or does not exist", outcome.StatusText, StringComparison.Ordinal);
+        Assert.Contains("llama-server.exe was not found", outcome.StatusText, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -8,7 +8,33 @@ public readonly record struct LocalVramPressureAssessment(
 
 public static class LocalVramPressureAdvisor
 {
-    public const double HeadroomGiB = 0.75;
+    /// <summary>
+    /// VRAM headroom as a fraction of the available capacity. Using a percentage (rather than a
+    /// fixed GiB value) keeps the check hardware-agnostic: it scales with the capacity so a small
+    /// card gets proportionally less headroom and a large card gets proportionally more.
+    /// </summary>
+    private const double HeadroomFraction = 0.015;
+
+    /// <summary>Floor so the headroom never drops below 0.25 GiB on very small capacities.</summary>
+    private const double HeadroomFloorGiB = 0.25;
+
+    /// <summary>Ceiling so the headroom never exceeds 1.0 GiB on very large capacities.</summary>
+    private const double HeadroomCeilingGiB = 1.0;
+
+    /// <summary>
+    /// Computes the VRAM headroom for a given capacity. The headroom is a small percentage of the
+    /// capacity, clamped to a reasonable range so it stays sensible across all hardware.
+    /// </summary>
+    public static double HeadroomGiB(double capacityGiB)
+    {
+        if (capacityGiB <= 0)
+        {
+            return HeadroomFloorGiB;
+        }
+
+        var relative = capacityGiB * HeadroomFraction;
+        return Math.Clamp(relative, HeadroomFloorGiB, HeadroomCeilingGiB);
+    }
 
     private const string FreeVramStrategyNote =
         " You can also close other graphics-memory apps and browser tabs. Use the GPU & VRAM button in the Diagnostics panel below to see what else is currently using VRAM, and how much comes free when you close things.";
@@ -48,7 +74,7 @@ public static class LocalVramPressureAdvisor
         // configured context window (e.g. 524K), but the resumed chat's actual context is small,
         // and the profile isn't loaded yet, so the old code compared the full-context estimate
         // against the current free VRAM and warned even though the profile demonstrably fits.
-        if (measuredGiB > 0 && measuredGiB <= totalGiB - HeadroomGiB)
+        if (measuredGiB > 0 && measuredGiB <= totalGiB - HeadroomGiB(totalGiB))
         {
             return new LocalVramPressureAssessment(false, string.Empty);
         }
@@ -60,7 +86,7 @@ public static class LocalVramPressureAdvisor
             return new LocalVramPressureAssessment(false, string.Empty);
         }
 
-        if (footprintGiB <= capacityGiB - HeadroomGiB)
+        if (footprintGiB <= capacityGiB - HeadroomGiB(capacityGiB))
         {
             return new LocalVramPressureAssessment(false, string.Empty);
         }

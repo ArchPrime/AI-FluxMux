@@ -18554,7 +18554,7 @@ public partial class MainViewModel : ViewModelBase
         }
 
         var measuredGiB = ParseDouble(settings["MeasuredVramGiB"]?.ToString(), 0d);
-        if (measuredGiB > 0 && measuredGiB > freeGiB - LocalVramPressureAdvisor.HeadroomGiB)
+        if (measuredGiB > 0 && measuredGiB > freeGiB - LocalVramPressureAdvisor.HeadroomGiB(freeGiB))
         {
             return $"VRAM tight — {freeGiB.ToString("0.0", CultureInfo.InvariantCulture)} GiB free — reduce Context or turn Images off";
         }

@@ -61,7 +61,7 @@ public static class LocalVramVariantAdvisor
                 ? measured
                 : LocalVramFootprintEstimate.EstimateGiB(settings, modelFileGiB, imagesOn);
             if (footprint >= currentFootprintGiB - 0.05d
-                || footprint > freeGiB - LocalVramPressureAdvisor.HeadroomGiB)
+                || footprint > freeGiB - LocalVramPressureAdvisor.HeadroomGiB(freeGiB))
             {
                 continue;
             }

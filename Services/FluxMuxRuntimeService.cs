@@ -8563,6 +8563,31 @@ public sealed class FluxMuxRuntimeService
 		{
 		}
 		GgufModelShape ggufModelShape = TryReadGgufModelShape(modelPath);
+		// For .basalt files, TryReadGgufModelShape returns null (the file starts with "BASALTMF",
+		// not "GGUF"). Read the architecture shape from the embedded GGUF metadata so the KV-cache
+		// estimate can use the sliding-window-aware path instead of the file-size heuristic.
+		if (ggufModelShape == null &&
+			string.Equals(Path.GetExtension(modelPath), ".basalt", StringComparison.OrdinalIgnoreCase))
+		{
+			if (BasaltEngineService.ReadBasaltModelShape(modelPath) is BasaltEngineService.BasaltModelShape basaltShape)
+			{
+				ggufModelShape = new GgufModelShape
+				{
+					Architecture = basaltShape.Architecture,
+					BlockCount = basaltShape.BlockCount,
+					EmbeddingLength = basaltShape.EmbeddingLength,
+					HeadCount = basaltShape.HeadCount,
+					HeadCountKv = basaltShape.HeadCountKv,
+					SlidingWindow = basaltShape.SlidingWindow,
+					SlidingWindowLayers = basaltShape.SlidingWindowLayers,
+					KeyLength = basaltShape.KeyLength,
+					ValueLength = basaltShape.ValueLength,
+					LoopCount = basaltShape.LoopCount,
+					LoopStart = basaltShape.LoopStart,
+					LoopEnd = basaltShape.LoopEnd,
+				};
+			}
+		}
 		var drafter = FindDrafterFor(modelPath);
 		bool hybridKv = (ggufModelShape?.HasSsm ?? false) || IsHybridLinearAttentionArchitecture(ggufModelShape);
 		int reportedCtx = ((ggufModelShape != null && ggufModelShape.ContextLength > 0) ? ggufModelShape.ContextLength : 0);

@@ -205,6 +205,269 @@ namespace FluxMux.Avalonia.Services
 		}
 
 		/// <summary>
+		/// Reads the model's architecture shape from a .basalt file's embedded GGUF metadata, so the
+		/// KV-cache estimate can use the sliding-window-aware path instead of the file-size heuristic.
+		/// Mirrors the fields FluxMuxRuntimeService.GgufModelShape needs: block_count, embedding_length,
+		/// attention head counts, key/value lengths, sliding_window, sliding_window_pattern, and loop
+		/// count/start/end. Returns null when the file can't be read or the metadata is missing.
+		/// </summary>
+		public static BasaltModelShape? ReadBasaltModelShape(string modelPath)
+		{
+			if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath))
+			{
+				return null;
+			}
+
+			try
+			{
+				using var fs = new FileStream(modelPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+				var header = new byte[64];
+				if (fs.Read(header, 0, 64) != 64)
+				{
+					return null;
+				}
+
+				if (header[0] != (byte)'B' || header[1] != (byte)'A' || header[2] != (byte)'S' ||
+				    header[3] != (byte)'A' || header[4] != (byte)'L' || header[5] != (byte)'T' ||
+				    header[6] != (byte)'M' || header[7] != (byte)'F')
+				{
+					return null;
+				}
+
+				int nSections = BitConverter.ToInt32(header, 12);
+				if (nSections <= 0 || nSections > 511)
+				{
+					return null;
+				}
+
+				const int entrySize = 128;
+				int tableBytes = nSections * entrySize;
+				if (tableBytes > 64 * 1024)
+				{
+					return null;
+				}
+
+				var table = new byte[tableBytes];
+				int read = 0;
+				fs.Seek(64, SeekOrigin.Begin);
+				while (read < tableBytes)
+				{
+					int n = fs.Read(table, read, tableBytes - read);
+					if (n <= 0)
+					{
+						break;
+					}
+					read += n;
+				}
+
+				int metaOffset = -1;
+				int metaBytes = -1;
+				for (int i = 0; i < nSections; i++)
+				{
+					int entryStart = i * entrySize;
+					int nameEnd = entryStart;
+					while (nameEnd < entryStart + 64 && table[nameEnd] != 0)
+					{
+						nameEnd++;
+					}
+					string name = System.Text.Encoding.UTF8.GetString(table, entryStart, nameEnd - entryStart);
+					if (name == "meta")
+					{
+						metaOffset = (int)BitConverter.ToInt64(table, entryStart + 64);
+						metaBytes = (int)BitConverter.ToInt64(table, entryStart + 72);
+						break;
+					}
+				}
+
+				if (metaOffset < 0 || metaBytes <= 0)
+				{
+					return null;
+				}
+
+				var metaBuf = new byte[metaBytes];
+				fs.Seek(metaOffset, SeekOrigin.Begin);
+				int metaRead = 0;
+				while (metaRead < metaBytes)
+				{
+					int n = fs.Read(metaBuf, metaRead, metaBytes - metaRead);
+					if (n <= 0)
+					{
+						break;
+					}
+					metaRead += n;
+				}
+
+				string metaJson = System.Text.Encoding.UTF8.GetString(metaBuf, 0, metaRead);
+				var metaNode = JsonNode.Parse(metaJson);
+				if (metaNode is not JsonObject metaObj)
+				{
+					return null;
+				}
+
+				if (metaObj["gguf_kv"] is not JsonObject ggufKv)
+				{
+					return null;
+				}
+
+				int blockCount = 0, embeddingLength = 0, headCount = 0, headCountKv = 0;
+				int slidingWindow = 0, keyLength = 0, valueLength = 0;
+				int loopCount = 0, loopStart = 0, loopEnd = 0;
+				bool[] slidingWindowLayers = Array.Empty<bool>();
+
+				// Scope to the main architecture prefix (e.g. "inkling2") so sub-architectures
+				// (e.g. "inkling2.dspark.*") don't overwrite the main model's values. Model-agnostic:
+				// the prefix comes from general.architecture, not a hardcoded model name.
+				string archPrefix = string.Empty;
+				if (ggufKv["general.architecture"] is JsonValue archVal && archVal.TryGetValue(out string archName))
+				{
+					archPrefix = archName + ".";
+				}
+
+				// True when the key belongs to the main architecture (not a sub-arch like ".dspark.").
+				// A key is in-scope when it starts with "{arch}." and has no further dotted sub-arch
+				// segment before the known field suffix. We check the field suffix directly and reject
+				// keys that contain a sub-arch segment (a dot after the arch prefix that isn't the
+				// start of a known field path).
+				bool InScope(string key)
+				{
+					if (archPrefix.Length == 0 || !key.StartsWith(archPrefix, StringComparison.OrdinalIgnoreCase))
+					{
+						return false;
+					}
+					// Reject sub-architectures: keys like "{arch}.dspark.attention.head_count" have an
+					// extra segment between the arch prefix and the field. Detect by checking whether
+					// the remainder after the arch prefix starts with a known sub-arch-like segment
+					// followed by a dot. The simplest robust check: the remainder must match one of
+					// the known field paths exactly (no extra leading segment).
+					string remainder = key.Substring(archPrefix.Length);
+					return IsKnownFieldPath(remainder);
+				}
+
+				static bool IsKnownFieldPath(string remainder)
+				{
+					return remainder is
+						"block_count" or
+						"embedding_length" or
+						"context_length" or
+						"attention.head_count" or
+						"attention.head_count_kv" or
+						"attention.key_length" or
+						"attention.value_length" or
+						"attention.sliding_window" or
+						"attention.sliding_window_pattern" or
+						"sliding_window" or
+						"loop.count" or
+						"loop.start" or
+						"loop.end";
+				}
+
+				foreach (var kvp in ggufKv)
+				{
+					string key = kvp.Key ?? string.Empty;
+					if (!InScope(key))
+					{
+						continue;
+					}
+					string field = key.Substring(archPrefix.Length);
+					if (kvp.Value is JsonValue val)
+					{
+						if (field == "block_count" && val.TryGetValue(out int bc)) blockCount = bc;
+						else if (field == "embedding_length" && val.TryGetValue(out int el)) embeddingLength = el;
+						else if (field == "attention.head_count" && val.TryGetValue(out int hc)) headCount = hc;
+						else if (field == "attention.head_count_kv" && val.TryGetValue(out int hck)) headCountKv = hck;
+						else if ((field == "attention.sliding_window" || field == "sliding_window") && val.TryGetValue(out int sw)) slidingWindow = sw;
+						else if (field == "attention.key_length" && val.TryGetValue(out int kl)) keyLength = kl;
+						else if (field == "attention.value_length" && val.TryGetValue(out int vl)) valueLength = vl;
+						else if (field == "loop.count" && val.TryGetValue(out int lc)) loopCount = lc;
+						else if (field == "loop.start" && val.TryGetValue(out int ls)) loopStart = ls;
+						else if (field == "loop.end" && val.TryGetValue(out int le)) loopEnd = le;
+					}
+					else if (kvp.Value is JsonArray arr)
+					{
+						// Per-layer arrays: some models store head counts / sliding-window flags as
+						// arrays (one entry per layer). Take the max for head counts (matching the
+						// GGUF reader) and the full flag array for the sliding-window pattern.
+						if (field == "attention.head_count")
+						{
+							int max = 0;
+							for (int i = 0; i < arr.Count; i++)
+							{
+								if (arr[i] is JsonValue v && v.TryGetValue(out int iv) && iv > max) max = iv;
+							}
+							if (max > 0) headCount = max;
+						}
+						else if (field == "attention.head_count_kv")
+						{
+							int max = 0;
+							for (int i = 0; i < arr.Count; i++)
+							{
+								if (arr[i] is JsonValue v && v.TryGetValue(out int iv) && iv > max) max = iv;
+							}
+							if (max > 0) headCountKv = max;
+						}
+						else if (field == "attention.sliding_window_pattern" || field == "sliding_window_pattern")
+						{
+							var flags = new bool[arr.Count];
+							for (int i = 0; i < arr.Count; i++)
+							{
+								flags[i] = arr[i] is JsonValue v && v.TryGetValue(out int iv) && iv != 0;
+							}
+							slidingWindowLayers = flags;
+						}
+					}
+				}
+
+				if (blockCount <= 0 && embeddingLength <= 0 && headCountKv <= 0)
+				{
+					return null;
+				}
+
+				System.Diagnostics.Debug.WriteLine(
+					$"[Basalt] ReadBasaltModelShape: {modelPath} blocks={blockCount} emb={embeddingLength} heads={headCount} kvHeads={headCountKv} sw={slidingWindow} swLayers={slidingWindowLayers.Length} key={keyLength} val={valueLength} loop={loopCount}[{loopStart}..{loopEnd})");
+
+				return new BasaltModelShape
+				{
+					Architecture = "basalt",
+					BlockCount = blockCount,
+					EmbeddingLength = embeddingLength,
+					HeadCount = headCount,
+					HeadCountKv = headCountKv,
+					SlidingWindow = slidingWindow,
+					SlidingWindowLayers = slidingWindowLayers,
+					KeyLength = keyLength,
+					ValueLength = valueLength,
+					LoopCount = loopCount,
+					LoopStart = loopStart,
+					LoopEnd = loopEnd,
+				};
+			}
+			catch
+			{
+				return null;
+			}
+		}
+
+		/// <summary>
+		/// Architecture shape read from a .basalt file's embedded GGUF metadata. Carries exactly the
+		/// fields FluxMuxRuntimeService needs for the sliding-window-aware KV-cache estimate.
+		/// </summary>
+		public sealed class BasaltModelShape
+		{
+			public string Architecture { get; init; } = string.Empty;
+			public int BlockCount { get; init; }
+			public int EmbeddingLength { get; init; }
+			public int HeadCount { get; init; }
+			public int HeadCountKv { get; init; }
+			public int SlidingWindow { get; init; }
+			public bool[] SlidingWindowLayers { get; init; } = Array.Empty<bool>();
+			public int KeyLength { get; init; }
+			public int ValueLength { get; init; }
+			public int LoopCount { get; init; }
+			public int LoopStart { get; init; }
+			public int LoopEnd { get; init; }
+		}
+
+		/// <summary>
 		/// Resolves the basalt.exe path. A configured path wins, then a search of the standard
 		/// locations, then a sensible default.
 		/// </summary>

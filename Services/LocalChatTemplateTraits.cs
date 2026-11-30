@@ -276,16 +276,39 @@ public sealed record LocalChatTemplateTraits(
 
     private static bool TranslateContent(JsonObject message, Translator translator)
     {
+        var changed = false;
+
         if (message["content"] is JsonValue value && value.TryGetValue<string>(out var content) && content.Length > 0)
         {
             var translated = translator.Translate(content);
             if (!string.Equals(translated, content, StringComparison.Ordinal))
             {
                 message["content"] = translated;
-                return true;
+                changed = true;
             }
         }
 
-        return false;
+        // Translate custom thinking markers in tool-call arguments (JSON scripts) so they
+        // don't leak through to the Client app and corrupt the JSON it parses.
+        if (message["tool_calls"] is JsonArray toolCalls)
+        {
+            foreach (var toolCall in toolCalls.OfType<JsonObject>())
+            {
+                if (toolCall["function"] is JsonObject function
+                    && function["arguments"] is JsonValue argsValue
+                    && argsValue.TryGetValue<string>(out var args)
+                    && args.Length > 0)
+                {
+                    var translatedArgs = translator.Translate(args);
+                    if (!string.Equals(translatedArgs, args, StringComparison.Ordinal))
+                    {
+                        function["arguments"] = translatedArgs;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        return changed;
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Text;
 using System.Text.Json.Nodes;
 
@@ -161,6 +162,28 @@ public sealed class LocalThinkingStreamSession
             {
                 message["content"] = filtered;
                 changed = true;
+            }
+        }
+
+        // Translate custom thinking markers in tool-call arguments (JSON scripts) so they
+        // don't leak through to the Client app and corrupt the JSON it parses.
+        if (_markers is not null
+            && message["tool_calls"] is JsonArray toolCalls)
+        {
+            foreach (var toolCall in toolCalls.OfType<JsonObject>())
+            {
+                if (toolCall["function"] is JsonObject function
+                    && function["arguments"] is JsonValue argsValue
+                    && argsValue.TryGetValue<string>(out var args)
+                    && args.Length > 0)
+                {
+                    var translatedArgs = _markers.Translate(args);
+                    if (!string.Equals(translatedArgs, args, StringComparison.Ordinal))
+                    {
+                        function["arguments"] = translatedArgs;
+                        changed = true;
+                    }
+                }
             }
         }
 

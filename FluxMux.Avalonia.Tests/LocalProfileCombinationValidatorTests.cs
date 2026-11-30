@@ -180,6 +180,7 @@ public sealed class LocalProfileCombinationValidatorTests
         var input = BaseInput() with
         {
             Context = 131_072,
+            ModelMaxCtx = 131_072,
             GpuOffloadMode = "GPU + CPU",
             // Enough VRAM that the KV cache fits comfortably, so only the offload
             // warning (not a blocking KV finding) is produced.
