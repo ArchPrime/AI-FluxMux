@@ -40,9 +40,15 @@ public static class LocalVramPressureAdvisor
             return new LocalVramPressureAssessment(false, string.Empty);
         }
 
-        if (profileCurrentlyLoaded
-            && measuredGiB > 0
-            && measuredGiB <= totalGiB - HeadroomGiB)
+        // A measured VRAM delta is a persisted, reliable signal that this profile actually loaded
+        // on this card and used `measuredGiB` of VRAM. When it fits within the card's total VRAM
+        // (minus headroom), the profile is known to fit — so suppress the warning whether or not
+        // the profile is currently loaded. This fixes the spurious "VRAM warning" that appeared on
+        // resuming a chat after a FluxMux restart: the estimate is computed from the full
+        // configured context window (e.g. 524K), but the resumed chat's actual context is small,
+        // and the profile isn't loaded yet, so the old code compared the full-context estimate
+        // against the current free VRAM and warned even though the profile demonstrably fits.
+        if (measuredGiB > 0 && measuredGiB <= totalGiB - HeadroomGiB)
         {
             return new LocalVramPressureAssessment(false, string.Empty);
         }

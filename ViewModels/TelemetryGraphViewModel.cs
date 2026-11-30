@@ -1117,6 +1117,14 @@ public partial class TelemetryGraphViewModel : ViewModelBase
                 var newest = _maxX; // the most recent turn index
                 var slot = 100.0 / _scrollWindow;
                 nx = 100.0 - (newest - p.X + _scrollOffset) * slot + barWidthOffset;
+                // Skip bars that are entirely off-screen (nx < 0 or nx > 100). This prevents the
+                // visual corruption where old bars (at negative X) are still rendered with their
+                // bases visible at Y=100, creating the "elevated bases" and "overlaid bars" effect.
+                // Only render bars that are at least partially visible in the 0-100 range.
+                if (nx < -3.5 || nx > 103.5)
+                {
+                    continue;
+                }
             }
             else if (useAxis)
             {
@@ -1608,9 +1616,14 @@ public partial class TelemetryGraphViewModel : ViewModelBase
         // ensure the range always covers the data.
         var dataMax = _scrollMode ? _maxY : Math.Max(_axisMaxY, _maxY);
 
-        // The Y-axis always starts at 0. This keeps the y-axis stable as new data points
-        // are added, avoiding jumping around as the range changes.
-        yMin = 0;
+        // When a Y-axis min offset is set (e.g., 200 for TTFT, 180 for tok/s), use it as yMin
+        // so bars grow from the correct baseline. Without this, the Y-axis always starts at 0,
+        // which makes small variations invisible and causes bars to appear to "float" above
+        // the x-axis when the data is close to the offset.
+        //
+        // Only apply the offset when it's less than the data max; otherwise the bars would be
+        // clamped to the baseline (value < yMin) and appear as zero-height bars.
+        yMin = (_yAxisMinOffset > 0 && _yAxisMinOffset < dataMax) ? _yAxisMinOffset : 0;
 
         // Reserve headroom above the tallest bar for its value label. The tallest bar (value
         // = dataMax) should sit at screen position (1 - headroomFraction) * 100, leaving
@@ -1648,6 +1661,15 @@ public partial class TelemetryGraphViewModel : ViewModelBase
         if (yMax <= dataMax)
         {
             yMax = Math.Ceiling((dataMax + 1) / 10.0) * 10.0;
+        }
+
+        // Ensure yMax is always greater than yMin (the offset). If the offset is very close
+        // to the data max, the headroom calculation might produce a yMax that's only slightly
+        // above yMin, which would make the bars very short. Bump yMax up to at least
+        // yMin + 10 to ensure a visible range.
+        if (yMax <= yMin + 10.0)
+        {
+            yMax = yMin + 10.0;
         }
     }
 

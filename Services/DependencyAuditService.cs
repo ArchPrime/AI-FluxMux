@@ -329,35 +329,48 @@ public sealed class DependencyAuditService
         foreach (var file in files)
         {
             var fileName = Path.GetFileName(file);
-            var lower = fileName.ToLowerInvariant();
 
-            var likelyVision = lower.Contains("vision")
-                               || lower.Contains("llava")
-                               || lower.Contains("vl")
-                               || lower.Contains("image")
-                               || lower.Contains("multimodal")
-                               || lower.Contains("omni");
+            // Heuristic capability detection (29 Nov): read the model's own GGUF header
+            // (architecture + tokenizer.chat_template) in memory and derive tools / reasoning /
+            // thinking / vision with a confidence level. This replaces the old filename-only guess
+            // and matches what the launcher actually uses, so the table reflects real behaviour.
+            // The raw template is never written to disk (anti-self-poison).
+            var capability = FluxMuxRuntimeService.DetectModelCapabilities(file);
 
             var mmprojExists = mmprojFiles.Any(projector =>
                 FluxMuxRuntimeService.VisionProjectorMatchesModel(file, projector));
 
-            var support = likelyVision || mmprojExists ? "Possible vision support" : "Likely text-only";
-            var notes = likelyVision
-                ? "Filename indicates a vision variant. Enable local vision input and select a compatible projector before launch."
-                : "No explicit vision marker in filename.";
+            var visionSupport = capability.VisionLikely
+                ? (mmprojExists ? "Vision (projector found)" : "Vision (no projector yet)")
+                : "Text-only";
 
+            var notes = new List<string>();
+            if (capability.IsFallback)
+            {
+                notes.Add("Heuristic fallback used — capabilities may be incomplete.");
+            }
+            if (capability.DiagnosticsNote is not null)
+            {
+                notes.Add(capability.DiagnosticsNote);
+            }
             if (mmprojExists)
             {
-                notes += " Detected matching mmproj sidecar.";
+                notes.Add("Matching mmproj sidecar detected.");
             }
 
             rows.Add(new LocalModelCapabilityRow
             {
                 Model = fileName,
                 Format = "local model",
-                VisionSupport = support,
-                Notes = notes,
-                Guidance = "Filename and projector-sidecar estimate only; launch validation is required to confirm vision support."
+                VisionSupport = visionSupport,
+                Tools = capability.SupportsToolCalls ? "Yes" : "No",
+                Reasoning = capability.SupportsReasoningEffort ? "Yes" : "No",
+                Thinking = capability.HasThinking ? "Yes" : "No",
+                Confidence = capability.Confidence.ToString(),
+                Notes = string.Join(" ", notes),
+                Guidance = capability.IsFallback
+                    ? "Safe fallback settings used. Update the model capability heuristics to recognize this model for accurate detection."
+                    : "Detected from the model's GGUF header. Launch validation confirms at runtime."
             });
         }
 

@@ -1,0 +1,272 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net.Http;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace FluxMux.Updates.Core;
+
+public sealed class BasaltUpdateResult
+{
+    public string StatusText { get; init; } = string.Empty;
+    public string? DownloadUrl { get; init; }
+    public string? ReleaseUrl { get; init; }
+    public bool NewerAvailable { get; init; }
+    public string? InstalledVersion { get; init; }
+    public string? LatestVersion { get; init; }
+}
+
+/// <summary>
+/// Basalt update check. Basalt (https://github.com/jesdga95/basalt) is a single-binary engine
+/// (basalt.exe) that ships as a Windows zip on GitHub releases. Unlike llama-server (which has
+/// CUDA-minor variants and a build-number scheme), Basalt uses semantic versioning and a single
+/// Windows build, so the check is simpler: read the installed version, query the latest GitHub
+/// release, and compare.
+/// </summary>
+public static class BasaltUpdateCheck
+{
+    public const string DefaultGithubRepo = "jesdga95/basalt";
+
+    public static string ReadVersionText(string executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath) || !File.Exists(executablePath))
+        {
+            return string.Empty;
+        }
+
+        // The Basalt binary has no --version flag (it rejects it with "unknown argument"),
+        // so the version is read from a sidecar file written by the updater after install.
+        // The sidecar is "basalt.version" in the same directory as basalt.exe.
+        string sidecarPath = Path.Combine(Path.GetDirectoryName(executablePath) ?? string.Empty, "basalt.version");
+        if (File.Exists(sidecarPath))
+        {
+            try
+            {
+                string sidecarText = File.ReadAllText(sidecarPath).Trim();
+                if (!string.IsNullOrWhiteSpace(sidecarText))
+                {
+                    return sidecarText;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        // Fall back to trying --version in case a future Basalt build adds it.
+        try
+        {
+            using var process = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = executablePath,
+                    Arguments = "--version",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }
+            };
+            process.Start();
+
+            var stdoutTask = process.StandardOutput.ReadToEndAsync();
+            var stderrTask = process.StandardError.ReadToEndAsync();
+
+            bool exited = process.WaitForExit(4000);
+            if (!exited)
+            {
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch
+                {
+                }
+            }
+
+            try
+            {
+                Task.WaitAll(new[] { stdoutTask, stderrTask }, 2000);
+            }
+            catch
+            {
+            }
+
+            string stdout = stdoutTask.IsCompleted ? stdoutTask.Result : string.Empty;
+            string stderr = stderrTask.IsCompleted ? stderrTask.Result : string.Empty;
+            string combined = (stdout + " " + stderr).Trim();
+
+            // If the binary rejected --version (the current behavior), the output is the help
+            // text, which contains no version. Return empty so the caller knows the version
+            // is unknown.
+            if (combined.Contains("unknown argument", StringComparison.OrdinalIgnoreCase))
+            {
+                return string.Empty;
+            }
+
+            return combined;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// Extracts a semantic version (e.g. "0.5.5") from the --version output. Returns null when no
+    /// version is found.
+    /// </summary>
+    public static Version? ParseVersion(string versionText)
+    {
+        if (string.IsNullOrWhiteSpace(versionText))
+        {
+            return null;
+        }
+
+        var match = System.Text.RegularExpressions.Regex.Match(versionText, @"v?(\d+\.\d+\.\d+)");
+        if (match.Success && Version.TryParse(match.Groups[1].Value, out var version))
+        {
+            return version;
+        }
+
+        return null;
+    }
+
+    public static async Task<BasaltUpdateResult> CheckAsync(
+        HttpClient http,
+        string? executablePath,
+        string? sourceOverride = null,
+        CancellationToken cancellationToken = default)
+    {
+        // ReadVersionText runs "basalt.exe --version" and blocks on ReadToEnd/WaitForExit.
+        // It must run on a background thread — calling it synchronously on the UI thread
+        // freezes the app (the process can hang, and ReadToEnd can deadlock on the pipe).
+        string installedVersionText = await Task.Run(() => ReadVersionText(executablePath ?? string.Empty), cancellationToken);
+        var installedVersion = ParseVersion(installedVersionText);
+        string installedLabel = installedVersion is null ? "unknown version" : installedVersion.ToString();
+
+        var repo = GithubUpdateSource.Normalize(sourceOverride) ?? DefaultGithubRepo;
+        var releasesUrl = $"https://api.github.com/repos/{repo}/releases/latest";
+
+        string json;
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, releasesUrl);
+            request.Headers.UserAgent.ParseAdd(FluxMuxAppInfo.UserAgent);
+            request.Headers.Accept.ParseAdd("application/vnd.github+json");
+            using var response = await http.SendAsync(request, cancellationToken);
+            response.EnsureSuccessStatusCode();
+            json = await response.Content.ReadAsStringAsync(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            return new BasaltUpdateResult
+            {
+                InstalledVersion = installedLabel,
+                StatusText = "Basalt is " + installedLabel + ". Could not read Basalt releases (" + repo + "): " + ex.Message
+            };
+        }
+
+        string? latestVersion = null;
+        string? downloadUrl = null;
+        string? releaseUrl = null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            if (root.TryGetProperty("tag_name", out var tagName))
+            {
+                latestVersion = tagName.GetString()?.TrimStart('v');
+            }
+
+            if (root.TryGetProperty("html_url", out var htmlUrl))
+            {
+                releaseUrl = htmlUrl.GetString();
+            }
+
+            if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var asset in assets.EnumerateArray())
+                {
+                    string? name = asset.TryGetProperty("name", out var nameProp) ? nameProp.GetString() : null;
+                    string? browserUrl = asset.TryGetProperty("browser_download_url", out var urlProp) ? urlProp.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(browserUrl))
+                    {
+                        continue;
+                    }
+
+                    if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+                        (name.Contains("win", StringComparison.OrdinalIgnoreCase) ||
+                         name.Contains("windows", StringComparison.OrdinalIgnoreCase) ||
+                         name.Contains("x64", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        downloadUrl = browserUrl;
+                        break;
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(downloadUrl))
+                {
+                    foreach (var asset in assets.EnumerateArray())
+                    {
+                        string? name = asset.TryGetProperty("name", out var nameProp) ? nameProp.GetString() : null;
+                        string? browserUrl = asset.TryGetProperty("browser_download_url", out var urlProp) ? urlProp.GetString() : null;
+                        if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(browserUrl) &&
+                            name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                        {
+                            downloadUrl = browserUrl;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            return new BasaltUpdateResult
+            {
+                InstalledVersion = installedLabel,
+                StatusText = "Basalt is " + installedLabel + ". Could not parse the Basalt release JSON."
+            };
+        }
+
+        if (string.IsNullOrWhiteSpace(latestVersion))
+        {
+            return new BasaltUpdateResult
+            {
+                InstalledVersion = installedLabel,
+                ReleaseUrl = releaseUrl,
+                StatusText = "Basalt is " + installedLabel + ". No version tag found on the latest Basalt release."
+            };
+        }
+
+        var latestParsed = Version.TryParse(latestVersion, out var lv) ? lv : null;
+        if (installedVersion is not null && latestParsed is not null && latestParsed <= installedVersion)
+        {
+            return new BasaltUpdateResult
+            {
+                InstalledVersion = installedLabel,
+                LatestVersion = latestVersion,
+                ReleaseUrl = releaseUrl,
+                StatusText = "Basalt is up to date (" + installedLabel + ")."
+            };
+        }
+
+        return new BasaltUpdateResult
+        {
+            InstalledVersion = installedLabel,
+            LatestVersion = latestVersion,
+            DownloadUrl = downloadUrl,
+            ReleaseUrl = releaseUrl,
+            NewerAvailable = !string.IsNullOrWhiteSpace(downloadUrl),
+            StatusText = "Basalt is " + installedLabel + "; the latest is " + latestVersion + "." +
+                         (string.IsNullOrWhiteSpace(downloadUrl) ? " No Windows zip found on the release." : " Click Update now to back up and replace basalt.exe automatically.")
+        };
+    }
+}

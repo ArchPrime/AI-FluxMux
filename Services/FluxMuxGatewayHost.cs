@@ -32,6 +32,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
     private readonly string _logPath;
     private readonly string _contextPath;
     private readonly string _lastRouteExplanationPath;
+    private readonly string _promptTokenRatioPath;
     private readonly HttpClient _http;
     public static int SharedTurnCounter = 0;
 
@@ -198,6 +199,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
         _logPath = logPath;
         _contextPath = contextPath;
         _lastRouteExplanationPath = lastRouteExplanationPath;
+        _promptTokenRatioPath = Path.Combine(logFolder, "prompt_token_ratio.json");
         _idleSession = idleSession ?? new IdleSessionCoordinator();
         _http = new HttpClient(new SocketsHttpHandler
         {
@@ -312,12 +314,39 @@ public sealed class FluxMuxGatewayHost : IDisposable
     /// </summary>
     public Action<int, int, string>? ReportServedContextUsage { get; set; }
 
+    /// <summary>
+    /// Backfills the per-profile token-density ratio (ValidateTokenDensityRatio) from a real
+    /// reply's measured ratio, for profiles that don't have a validated value yet. This lets
+    /// existing profiles (created before the ratio was saved per-profile) get calibrated
+    /// automatically on their next use, without requiring a re-validate.
+    /// Arguments: model name, the smoothed ratio.
+    /// </summary>
+    public Action<string, double>? BackfillTokenDensityRatio { get; set; }
+
     private void ReportServedUsage(string routeKind, bool isProbeRequest, JsonObject state, int promptTokens, int completionTokens)
     {
         var hotContext = ParseInt(Str(state, "local_context"), 0);
         if (isProbeRequest || hotContext <= 0 || !routeKind.Equals("local", StringComparison.OrdinalIgnoreCase))
         {
             return;
+        }
+
+        // Calibrate the per-model token-density ratio from the response's usage.prompt_tokens.
+        // This works for any OpenAI-compatible model (including Basalt/Inkling-2, which does not
+        // expose llama-server's /input_tokens endpoint). The ratio is measured tokens / chars-4
+        // estimate, so it accounts for different models having different token densities.
+        // Only calibrate when the llama-server input_tokens endpoint did not already provide a
+        // measured value (i.e. _smoothedPromptTokenRatio is still at its initial 1.0 or the
+        // payload is available to compute the estimate from).
+        if (promptTokens > 0)
+        {
+            var payload = state["last_payload"] as JsonObject;
+            if (payload is not null)
+            {
+                var turnRatio = PromptTokenRatio(payload, promptTokens);
+                _smoothedPromptTokenRatio = Math.Clamp(_smoothedPromptTokenRatio * 0.7 + turnRatio * 0.3, 0.5, 3.0);
+                SavePromptTokenRatio(Str(state, "local_preferred_model"), _smoothedPromptTokenRatio);
+            }
         }
 
         ReportServedContextUsage?.Invoke(promptTokens + completionTokens, hotContext, Str(state, "local_preferred_model"));
@@ -547,6 +576,19 @@ public sealed class FluxMuxGatewayHost : IDisposable
         _http.Dispose();
     }
 
+    /// <summary>
+    /// Resets the generation speed tracker so the graph doesn't plot stale data from
+    /// the previous model. Call this when the model changes (e.g., switching from
+    /// basalt to llama-server).
+    /// </summary>
+    public void ResetGenerationSpeedTracker()
+    {
+        _generationSpeed?.Reset();
+        // Reset the shared turn counter so the graph's X-axis starts from 1 again
+        // instead of continuing from the previous model's turn count.
+        Interlocked.Exchange(ref SharedTurnCounter, 0);
+    }
+
     private async Task AcceptLoopAsync(HttpListener listener, CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested && listener.IsListening)
@@ -772,6 +814,10 @@ public sealed class FluxMuxGatewayHost : IDisposable
         var clientRecord = summaryClient is null ? null : HandoverBrief.ClientSummaryRecord(RecordSource(payload, summaryClient));
 
         var state = await WaitForRoutableStateAsync().ConfigureAwait(false);
+        // Store the payload in the state so downstream handlers (e.g. ReportServedUsage, which
+        // calibrates the per-model token-density ratio from the response's usage.prompt_tokens)
+        // can access it to compute the chars/4 estimate.
+        state["last_payload"] = payload.DeepClone();
         SavedChats.NoteContext(ParseInt(Str(state, "local_context"), 0));
         if (!HasReadyTarget(state))
         {
@@ -1085,6 +1131,14 @@ public sealed class FluxMuxGatewayHost : IDisposable
                     // which would cost the prompt cache.
                     var turnRatio = PromptTokenRatio(payload, measuredPromptTokens);
                     _smoothedPromptTokenRatio = Math.Clamp(_smoothedPromptTokenRatio * 0.7 + turnRatio * 0.3, 0.5, 3.0);
+                    // Persist the per-model ratio so it survives restarts and can calibrate the
+                    // chars/4 estimate in the pre-switch context warning (which runs before the
+                    // model is loaded and has no measured value).
+                    SavePromptTokenRatio(Str(state, "local_preferred_model"), _smoothedPromptTokenRatio);
+                    // Backfill the per-profile ratio for profiles that don't have a validated
+                    // value yet (existing profiles created before the ratio was saved
+                    // per-profile). This happens once, on the first real reply for that profile.
+                    BackfillTokenDensityRatio?.Invoke(Str(state, "local_preferred_model"), _smoothedPromptTokenRatio);
                     Log("local prompt tokens (measured): "
                         + measuredPromptTokens.Value.ToString(CultureInfo.InvariantCulture)
                         + " (estimate "
@@ -3081,6 +3135,19 @@ public sealed class FluxMuxGatewayHost : IDisposable
     private double _smoothedPromptTokenRatio = 1.0;
 
     /// <summary>
+    /// Initializes the in-memory token-density ratio from the profile's validated value
+    /// (ValidateTokenDensityRatio), so the live tokens/sec telemetry is calibrated from the start
+    /// rather than from the default 1.0. Called at launch time by the RuntimeService.
+    /// </summary>
+    public void SetPromptTokenRatioFromProfile(double ratio)
+    {
+        if (ratio > 0)
+        {
+            _smoothedPromptTokenRatio = Math.Clamp(ratio, 0.5, 3.0);
+        }
+    }
+
+    /// <summary>
     /// The loaded model's real tokens per chars / 4 estimate for this request (1 when it was not
     /// measured). The estimate is off in both directions — Qwen prose counts fewer tokens, a
     /// code-heavy agent chat about 1.5x more (Live-Switch test, 26 Nov: 196,864 measured for a
@@ -3091,6 +3158,113 @@ public sealed class FluxMuxGatewayHost : IDisposable
         => measuredPromptTokens is int measured && measured > 0
             ? Math.Clamp(measured / (double)Math.Max(1, LocalRequestOverlayRouting.EstimatePromptTokens(payload)), 0.5, 3.0)
             : 1.0;
+
+    /// <summary>
+    /// Persists the per-model smoothed prompt-token ratio (measured tokens / chars-4 estimate) to
+    /// prompt_token_ratio.json so it survives restarts. The pre-switch context warning uses this to
+    /// calibrate its estimate when the model is not loaded and no measured value is available.
+    /// </summary>
+    private void SavePromptTokenRatio(string? model, double ratio)
+    {
+        if (string.IsNullOrWhiteSpace(model) || ratio <= 0)
+        {
+            return;
+        }
+
+        try
+        {
+            JsonObject root;
+            if (File.Exists(_promptTokenRatioPath))
+            {
+                root = JsonNode.Parse(File.ReadAllText(_promptTokenRatioPath)) as JsonObject ?? new JsonObject();
+            }
+            else
+            {
+                root = new JsonObject();
+            }
+
+            root[model] = ratio;
+            File.WriteAllText(_promptTokenRatioPath, root.ToJsonString(new JsonSerializerOptions
+            {
+                WriteIndented = true
+            }));
+        }
+        catch
+        {
+            // Best-effort: a ratio-write failure must not break the gateway turn.
+        }
+    }
+
+    /// <summary>
+    /// Loads the persisted per-model prompt-token ratio. Returns 1.0 (no calibration) when the file
+    /// is missing, unreadable, or has no entry for the model.
+    /// </summary>
+    public static double LoadPromptTokenRatio(string logDirectory, string? model)
+    {
+        if (string.IsNullOrWhiteSpace(model))
+        {
+            return 1.0;
+        }
+
+        try
+        {
+            string path = Path.Combine(logDirectory, "prompt_token_ratio.json");
+            if (!File.Exists(path))
+            {
+                return 1.0;
+            }
+
+            var root = JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
+            if (root is null || !root.TryGetPropertyValue(model, out var value))
+            {
+                return 1.0;
+            }
+
+            double ratio = value.GetValue<double>();
+            return ratio > 0 ? ratio : 1.0;
+        }
+        catch
+        {
+            return 1.0;
+        }
+    }
+
+    /// <summary>
+    /// Public static entry point for persisting the per-model prompt-token ratio, used by the
+    /// validate speed probe (which runs in the RuntimeService, not the gateway) to establish the
+    /// ratio at profile-setup time. Delegates to the same prompt_token_ratio.json file.
+    /// </summary>
+    public static void SavePromptTokenRatioPublic(string logDirectory, string? model, double ratio)
+    {
+        if (string.IsNullOrWhiteSpace(model) || ratio <= 0)
+        {
+            return;
+        }
+
+        try
+        {
+            string path = Path.Combine(logDirectory, "prompt_token_ratio.json");
+            JsonObject root;
+            if (File.Exists(path))
+            {
+                root = JsonNode.Parse(File.ReadAllText(path)) as JsonObject ?? new JsonObject();
+            }
+            else
+            {
+                root = new JsonObject();
+            }
+
+            root[model] = ratio;
+            File.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions
+            {
+                WriteIndented = true
+            }));
+        }
+        catch
+        {
+            // Best-effort: a ratio-write failure must not break the validate flow.
+        }
+    }
 
     private static bool FitsContext(JsonObject trial, int context, int headroom, double ratio)
         => (int)(LocalRequestOverlayRouting.EstimatePromptTokens(trial) * ratio) + 1 + Math.Max(0, headroom) <= context;

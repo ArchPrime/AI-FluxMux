@@ -10,6 +10,22 @@ Do not restructure `MainViewModel.cs` / `FluxMuxRuntimeService.cs` / `MainWindow
 
 When reasoning about a non-trivial problem, lay out **(a) what you've established** (facts confirmed from the code/logs) and **(b) the unresolved dilemmas** (open decisions), then ask the user to decide — **do not cycle/re-derive the same points indefinitely.** If you find yourself re-arguing a point you already made, stop and present the established facts + the specific dilemma instead. This was requested after the agent cycled on the stress-test graph throughput question.
 
+## Verifying the running binary (always in effect)
+
+The operator builds AI-FluxMux via `build_fluxmux.bat` (or the parent Workspace task). The agent **cannot** build while AI-FluxMux is running (the running process locks the output DLLs, so the build's copy step fails with MSB3027/MSB3021). The agent also **cannot** kill the running AI-FluxMux process to free the lock, because **the running AI-FluxMux hosts the agent's own chat** — killing it ends the session. So:
+
+- **Never** `Stop-Process` / kill the `FluxMux.Avalonia` (or `AI-FluxMux`) process. If a build is needed, ask the operator to close AI-FluxMux, run `build_fluxmux.bat`, and relaunch. Do not attempt to close it yourself.
+- **Do not claim a source edit is "in the running binary" without verifying.** The source on disk and the compiled DLL can diverge: an edit made after the last successful build is on disk but not in the DLL the running app uses. Before asserting a fix is live, check the DLL actually contains the change.
+- **When checking for a string inside a compiled .NET DLL, use the correct encoding.** .NET stores string *literals* in the `#US` heap as **UTF-16 (Unicode)**, while method/field *names* live in the metadata as **UTF-8**. Searching the raw bytes as ASCII (or UTF-8) for a string literal gives **false negatives** — the string is present but the byte pattern doesn't match. To test whether a literal (e.g. `"max-context"`, `"context_length"`, a log tag) is in the DLL, decode the bytes as UTF-16 and search that:
+
+  ```powershell
+  $dll = 'C:\AI_Workbench\Workspace\FluxMux.Avalonia\bin\Debug\net10.0\FluxMux.Avalonia.dll'
+  $t = [System.Text.Encoding]::Unicode.GetString([System.IO.File]::ReadAllBytes($dll))
+  $t.Contains('max-context')   # True only if the literal is in the compiled binary
+  ```
+
+  Method *names* (e.g. `ReadBasaltMaxContext`) can be found via the UTF-8/metadata view, but literals must be checked via UTF-16. A negative result from an ASCII search is **not** evidence the string is absent. This was the cause of a false "stale binary" diagnosis: the agent searched the DLL as ASCII, got `False` for `max-context` / `context_length`, and wrongly concluded the fixes were not compiled in.
+
 ## Documentation (always in effect)
 
 Every code change must be accompanied by a documentation review/update. The reasoning for a non-obvious decision must live in the repo, not only in the chat, because the chat is gone by the time the next maintainer (a stranger, or another AI, possibly long after the author) works on this code.
@@ -257,3 +273,32 @@ GDL MCP (`gdl-rules`) and web-fetch are **opt-in packing**, not part of FluxMux.
 This folder is its own git repository (not the parent `Workspace` tree). Do not commit secrets or `fluxmux_config.json` with keys. `artifacts/`, logs, and `*.gguf` stay gitignored. The first public artifact is a self-contained win-x64 zip on a GitHub Release, not files in the tree.
 
 No commit unless the operator asks.
+
+## llama-server /props & /slots — do not save or read back the raw payload
+
+llama-server launched with vision (`--mmproj`) embeds a live `media_marker`
+(`"<__media_...__>"`) and the raw `chat_template` in the `/props` and `/slots`
+HTTP responses. llama-server regenerates a fresh random marker on every restart.
+
+The self-poisoning trap:
+1. A script/tool polls `http://localhost:<port>/props` (or `/slots`) and dumps the
+   JSON to a file inside the workspace (cache, state, or debug log).
+2. A later agent session indexes/reads that file and echoes its contents back to
+   the SAME running server session.
+3. The server sees its own live `media_marker` in the text, expects an image
+   attachment, and rejects the request ("request rejected").
+
+Rules for every session:
+- **Never** write a raw `/props` or `/slots` response to a file in the workspace.
+  If a dump is needed for debugging, write it to `%TEMP%`, and strip `chat_template`,
+  `media_marker`, and `chat_template_caps` (and any `__media_` token) first.
+- **Never** open/read a saved `/props` or `/slots` dump and send its contents back to
+  the running server. To inspect a dump, scan it by **count only** (regex match counts
+  for `media_marker` / `__media_` / `"chat_template"`), never print the marker text.
+- The AI-FluxMux recorder (`FluxMuxRuntimeService.RecordTemplateTraitsAsync` →
+  `Logs\model_template_traits.json`) persists only DERIVED traits
+  (`thinkOpen`, `thinkClose`, `readsEnableThinking`, `effortLevels`) and runs
+  `StripPoisonFields` before writing, so it is safe. Keep it that way.
+- `Logs/` and the runtime state files are in `.clineignore` so the agent does not
+  index or read them. Do not remove that ignore entry.
+

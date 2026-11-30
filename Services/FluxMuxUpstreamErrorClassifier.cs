@@ -174,8 +174,11 @@ public static class FluxMuxUpstreamErrorClassifier
 
         if (blob.Contains("invalid_request_error"))
         {
+            // Include the actual error detail from Basalt (which "names the length" for context
+            // overflow) so the user can see why the request was rejected.
+            string detailText = string.IsNullOrWhiteSpace(detail) ? string.Empty : " " + detail.Trim();
             return (
-                $"{providerName} rejected the request. Start a fresh chat, or choose a different model.",
+                $"{providerName} rejected the request.{detailText} Start a fresh chat, or choose a different model.",
                 "invalid_request_error",
                 status == 0 ? 400 : status,
                 string.Empty);

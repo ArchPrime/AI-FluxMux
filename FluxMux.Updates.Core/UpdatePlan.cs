@@ -97,4 +97,13 @@ public static class UpdatePlan
 
         return args;
     }
+
+    /// <summary>
+    /// Builds the argument array for the Basalt subcommand.
+    /// </summary>
+    public static IReadOnlyList<string> BasaltArgs(string serverDir)
+    {
+        var args = new List<string> { "basalt", "--server-dir", serverDir };
+        return args;
+    }
 }

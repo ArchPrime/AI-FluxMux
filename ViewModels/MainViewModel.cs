@@ -430,9 +430,14 @@ public partial class MainViewModel : ViewModelBase
         "MeasuredVramImagesOn",
         "LastVramWarning",
         "LastVramWarningUtc",
+        "LastKvHeadroomWarning",
+        "LastKvHeadroomWarningUtc",
         "ValidateTtftMs",
         "ValidateTokensPerSecond",
         "ValidateCompletionTokens",
+        "ValidatePromptTokens",
+        "ValidateVramFreeGiB",
+        "ValidateTokenDensityRatio",
         "ValidateSpeedUpdatedUtc"
     ];
 
@@ -481,6 +486,10 @@ public partial class MainViewModel : ViewModelBase
         _runtimeService.MemoryGuardWarning += message =>
         {
             SafeUiInvoke(() => ShowMemoryGuardWarningBanner(message));
+        };
+        _runtimeService.CapabilityHeuristicWarning += message =>
+        {
+            SafeUiInvoke(() => AppendDiagnosticEntry("CAPABILITY", message, "ModelCapabilityHeuristic"));
         };
         _runtimeService.PortRulesPostMortemNotice += message =>
         {
@@ -935,6 +944,38 @@ public partial class MainViewModel : ViewModelBase
 
     [ObservableProperty]
     public partial string LocalServerExecutablePath { get; set; } = string.Empty;
+
+    // ============ Basalt engine ============
+    // Basalt is a fast Blackwell-optimised engine that exposes the same OpenAI API as
+    // llama-server, so the rest of the app (chat, routing, context) works unchanged; only the
+    // process launch differs. The engine is chosen purely from the model file extension at
+    // launch time: .basalt → Basalt, .gguf → llama-server. There is no user-facing override —
+    // the server that opens is the one the model file needs.
+    [ObservableProperty]
+    public partial string BasaltExecutablePath { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string BasaltKvCache { get; set; } = "int8";
+
+    [ObservableProperty]
+    public partial bool BasaltResidentExperts { get; set; } = true;
+
+    // DSpark drafter (speculative decoding). On by default in Basalt — this is what gives the
+    // 300-600 tok/s. Turning it off drops to ~30-50 tok/s.
+    [ObservableProperty]
+    public partial bool BasaltSpec { get; set; } = true;
+
+    [ObservableProperty]
+    public partial bool BasaltVision { get; set; } = true;
+
+    [ObservableProperty]
+    public partial string BasaltUpdateStatusText { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string BasaltUpdateSource { get; set; } = string.Empty;
+
+    /// <summary>KV cache choices for Basalt.</summary>
+    public IReadOnlyList<string> BasaltKvChoices { get; } = new[] { "int8", "fp8", "bf16" };
 
     [ObservableProperty]
     public partial InstalledLocalServerOption? SelectedInstalledLocalServer { get; set; }
@@ -2586,7 +2627,28 @@ public partial class MainViewModel : ViewModelBase
     {
         try
         {
-            return string.IsNullOrWhiteSpace(SelectedLocalProfile) ? 0 : CurrentLocalHardwareAdvice().ModelMaxCtx;
+            if (string.IsNullOrWhiteSpace(SelectedLocalProfile))
+            {
+                return 0;
+            }
+
+            // For Basalt models, read the native context from the .basalt file's embedded GGUF
+            // metadata. Different Basalt models have different limits (262,144 to 1,048,576), so
+            // the file is the model-agnostic source of truth. Fall back to the hardware advice
+            // when the file can't be read. Check the file extension directly (not IsLocalVariantBasalt)
+            // because that flag may not be set yet when this property is first accessed.
+            var modelPath = ResolveSelectedLocalModelPath();
+            if (!string.IsNullOrWhiteSpace(modelPath) &&
+                modelPath.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase))
+            {
+                int basaltCtx = BasaltEngineService.ReadBasaltMaxContext(modelPath);
+                if (basaltCtx > 0)
+                {
+                    return basaltCtx;
+                }
+            }
+
+            return CurrentLocalHardwareAdvice().ModelMaxCtx;
         }
         catch
         {
@@ -2736,6 +2798,12 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     public partial string LocalVariantVisionHintText { get; set; } =
         "Images are per profile. Text models stay off so they do not pay extra graphics memory.";
+
+    // True when the selected local model is a .basalt file. Basalt embeds its vision projector
+    // inside the model file, so the "Projector file" field is not needed (and is greyed out) for
+    // these models — only the Images on/off toggle matters.
+    [ObservableProperty]
+    public partial bool IsLocalVariantBasalt { get; set; }
 
     [ObservableProperty]
     public partial string LocalVariantImagesHeadroomNote { get; set; } =
@@ -4771,6 +4839,24 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     public partial bool LocalReloadCompactVisible { get; set; }
 
+    // Pre-switch context warning: shown when the user is about to launch a model whose context
+    // is smaller than the active chat's estimated token count. Recommends creating a handover
+    // brief first, then starting a fresh chat on the new model.
+    [ObservableProperty]
+    public partial bool PreSwitchContextWarningVisible { get; set; }
+
+    [ObservableProperty]
+    public partial string PreSwitchContextWarningText { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string PreSwitchContextWarningTooltip { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial bool PreSwitchContextWarningBriefVisible { get; set; }
+
+    [ObservableProperty]
+    public partial bool PreSwitchContextWarningCancelVisible { get; set; }
+
     // Hail Mary banner: shown when a turn 400s on context overflow and the non-destructive
     // prune pipeline (stages 1-4) already ran but the turn still can't fit. The button runs
     // the destructive stage-5 middle-cut and re-sends the turn.
@@ -5564,6 +5650,113 @@ public partial class MainViewModel : ViewModelBase
         StatusMessage = "Keeping the current local profile. Similar reload suggestions are suppressed for 15 minutes.";
         RefreshLocalReloadRecommendBanner();
     }
+
+    // ── Pre-switch context warning ──────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Checks whether the active chat's estimated token count exceeds the target model's context.
+    /// Returns true if the chat won't fit and the warning should be shown.
+    /// </summary>
+    private bool TryShowPreSwitchContextWarning(string model, string variant, bool restart)
+    {
+        // Only warn when switching to a *different* model (not restarting the same one).
+        if (restart) return false;
+        if (_runtimeService.IsManagedLocalProfileLive(model, variant)) return false;
+
+        int newContext = _runtimeService.GetLocalProfileContextLimit(model, variant);
+        if (newContext <= 0) return false;
+
+        // Estimate the active chat's token count. Two sources, in order of preference:
+        //   1. The model's own measured prompt-token count (from Local_Context_Usage.json, written
+        //      by the gateway after each reply). Accurate, but only for the *previous* model — it
+        //      may be stale or 0 (cleared by a launch event).
+        //   2. The calibrated chars/4 estimate (chars/4 × the new model's token-density ratio from
+        //      prompt_token_ratio.json). This is model-agnostic and works even when the measured
+        //      value is unavailable. The ratio is learned from each model's own tokenizer, so it's
+        //      accurate for that model.
+        // Use the measured value when it's valid; otherwise fall back to the calibrated estimate.
+        int estimatedPayloadTokens = ReadMeasuredPromptTokens();
+        if (estimatedPayloadTokens <= 0)
+        {
+            var activeChat = global::FluxMux.Avalonia.Services.SavedChats.Preferred();
+            if (activeChat is null) return false;
+            int rawEstimate = global::FluxMux.Avalonia.Services.LocalRequestOverlayRouting
+                .EstimatePromptTokens(new JsonObject { ["messages"] = activeChat.Messages });
+            if (rawEstimate <= 0) return false;
+            double ratio = global::FluxMux.Avalonia.Services.FluxMuxGatewayHost
+                .LoadPromptTokenRatio(_runtimeService.LogDirectory, model);
+            estimatedPayloadTokens = (int)(rawEstimate * ratio);
+        }
+        if (estimatedPayloadTokens <= 0) return false;
+
+        // Only warn if the estimated payload is significantly over the new context.
+        // Use 80% threshold to avoid false positives on borderline cases.
+        int threshold = (int)(newContext * 0.8);
+        if (estimatedPayloadTokens <= threshold) return false;
+
+        PreSwitchContextWarningText =
+            $"Your active chat is estimated at ~{estimatedPayloadTokens:N0} tokens, " +
+            $"but '{model}' ({variant}) has a context of {newContext:N0}. " +
+            $"The chat likely won't fit. Consider creating a handover brief first, then starting a fresh chat on the new model.";
+        PreSwitchContextWarningTooltip =
+            "The new model's context window is smaller than your active chat's estimated size. " +
+            "Creating a handover brief preserves the key context in a compact form that fits in the new model.";
+        PreSwitchContextWarningBriefVisible = true;
+        PreSwitchContextWarningCancelVisible = true;
+        PreSwitchContextWarningVisible = true;
+        return true;
+    }
+
+    /// <summary>
+    /// Reads the model's measured prompt-token count from Local_Context_Usage.json (written by the
+    /// gateway after each reply). Returns 0 when the file is missing, unreadable, or has no
+    /// positive prompt_tokens value.
+    /// </summary>
+    private int ReadMeasuredPromptTokens()
+    {
+        try
+        {
+            string path = Path.Combine(_runtimeService.LogDirectory, "Local_Context_Usage.json");
+            if (!File.Exists(path)) return 0;
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            if (doc.RootElement.TryGetProperty("prompt_tokens", out var pt) &&
+                pt.ValueKind == System.Text.Json.JsonValueKind.Number)
+            {
+                int tokens = pt.GetInt32();
+                return tokens > 0 ? tokens : 0;
+            }
+        }
+        catch
+        {
+            // Best-effort: a read failure just means we fall back to the estimate.
+        }
+        return 0;
+    }
+
+    [RelayCommand]
+    private async Task PreSwitchCreateBriefAndContinue()
+    {
+        PreSwitchContextWarningVisible = false;
+        // Create the handover brief for the active chat.
+        await MakeHandoverBriefAsync();
+        // Proceed with the launch (the pending launch is stored in _preSwitchPendingLaunch).
+        if (_preSwitchPendingLaunch is not null)
+        {
+            var (slotLabel, model, variant, restart) = _preSwitchPendingLaunch.Value;
+            _preSwitchPendingLaunch = null;
+            await RunLocalRouteAsync(slotLabel, model, variant, restart);
+        }
+    }
+
+    [RelayCommand]
+    private void PreSwitchCancelLaunch()
+    {
+        PreSwitchContextWarningVisible = false;
+        _preSwitchPendingLaunch = null;
+        StatusMessage = "Launch cancelled. Your current model profile is still loaded.";
+    }
+
+    private (string slotLabel, string model, string variant, bool restart)? _preSwitchPendingLaunch;
 
     /// <summary>
     /// Hail Mary, one press (26 Nov). It acts on the most recently failed saved chat, else the most
@@ -7298,6 +7491,13 @@ public partial class MainViewModel : ViewModelBase
 
     private static string InferDiagnosticEntity(string category, string message)
     {
+        // Basalt models are tagged as "Basalt", not "llama-server".
+        if (message.Contains(".basalt", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Basalt", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Basalt";
+        }
+
         if (message.Contains("llama-server", StringComparison.OrdinalIgnoreCase)
             || message.Contains(".gguf", StringComparison.OrdinalIgnoreCase)
             || message.Contains("Last llama-server output", StringComparison.OrdinalIgnoreCase)
@@ -9023,6 +9223,22 @@ public partial class MainViewModel : ViewModelBase
     }
 
     [RelayCommand]
+    private async Task TestBasaltReadinessAsync()
+    {
+        SaveCurrentSelections();
+        StatusMessage = "Checking whether Basalt, the model folder, and ports are ready...";
+
+        var result = await _runtimeService.TestBasaltReadinessAsync(
+            LocalModelDirectory,
+            BasaltExecutablePath,
+            (int)OrchestratorPort);
+
+        _lastHealthDetail = result.Details;
+        ConnectionHealthText = result.Details;
+        StatusMessage = result.Status;
+    }
+
+    [RelayCommand]
     private void CheckUpdatedCloudModelOptions()
     {
         var provider = FirstNonEmpty(SelectedCloudProvider, "Cloud provider");
@@ -9270,6 +9486,25 @@ public partial class MainViewModel : ViewModelBase
     // ------------------------------------------------------------------
 
     [RelayCommand]
+    private async Task InstallFluxMuxAsync()
+    {
+        // Install/reinstall AI-FluxMux to the standard location. Runs the standalone updater's
+        // fluxmux subcommand, which downloads the latest release and installs it. Works whether or
+        // not the app is already installed (idempotent), so this doubles as the install path for a
+        // fresh machine.
+        UpdateCheckStatusText = "Running the standalone updater to install AI-FluxMux...";
+        StatusMessage = "Installing AI-FluxMux...";
+        var feedForUpdater = !string.IsNullOrWhiteSpace(UpdateFeedUrl?.Trim())
+            ? UpdateFeedUrl!.Trim()
+            : string.Empty;
+        await LaunchStandaloneUpdater(
+            "Install AI-FluxMux",
+            "This closes AI-FluxMux, then runs the standalone updater to download and install the latest AI-FluxMux to the standard location. "
+                + "When it finishes, AI-FluxMux will restart.",
+            UpdatePlan.FluxMuxArgs(AppContext.BaseDirectory, feedForUpdater));
+    }
+
+    [RelayCommand]
     private async Task UpdateFluxMuxNowAsync()
     {
         UpdateCheckStatusText = "Checking for a newer AI-FluxMux...";
@@ -9347,11 +9582,54 @@ public partial class MainViewModel : ViewModelBase
             ? UpdateFeedUrl!.Trim()
             : releaseUrl ?? UpdateFeedUrl?.Trim() ?? string.Empty;
 
-        LaunchStandaloneUpdater(
+        await LaunchStandaloneUpdater(
             "Update AI-FluxMux",
             "A newer AI-FluxMux is available. This closes AI-FluxMux, then runs the standalone updater to back up and replace the AI-FluxMux install. "
                 + "When it finishes, AI-FluxMux will restart.",
             UpdatePlan.FluxMuxArgs(AppContext.BaseDirectory, feedForUpdater));
+    }
+
+    [RelayCommand]
+    private async Task InstallLlamaServerAsync()
+    {
+        // Create a default llama-server installation when none exists. Resolves the target
+        // directory (configured path if set, otherwise <workspace>\llama-server) and runs the
+        // standalone updater to download and install the latest build for this hardware.
+        string targetDir = ResolveLlamaServerInstallDir();
+        if (string.IsNullOrWhiteSpace(targetDir))
+        {
+            LlamaServerUpdateProgressText = "Could not determine where to install llama-server.";
+            StatusMessage = LlamaServerUpdateProgressText;
+            return;
+        }
+
+        LlamaServerUpdateStatusText = "Running the standalone updater to install llama-server to " + targetDir + "...";
+        StatusMessage = "Installing llama-server...";
+        await LaunchStandaloneUpdater(
+            "Install llama-server",
+            "This closes AI-FluxMux, then runs the standalone updater to download and install the latest llama-server to " + targetDir +
+            ". When it finishes, AI-FluxMux will restart.",
+            BuildLlamaArgsSafe(targetDir, LlamaCudaMinor));
+    }
+
+    /// <summary>
+    /// Resolves the target directory for a llama-server install. Uses the configured executable's
+    /// directory when set and it exists; otherwise the standard location (&lt;workspace&gt;\llama-server).
+    /// </summary>
+    private string ResolveLlamaServerInstallDir()
+    {
+        if (!string.IsNullOrWhiteSpace(LocalServerExecutablePath))
+        {
+            string? dir = Path.GetDirectoryName(LocalServerExecutablePath);
+            if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+            {
+                return Path.GetFullPath(dir);
+            }
+        }
+        string configDir = Path.GetDirectoryName(_configService.ConfigPath) ?? AppContext.BaseDirectory;
+        string configParent = Directory.GetParent(configDir)?.FullName ?? configDir;
+        string path = Directory.GetParent(configParent)?.FullName ?? configParent;
+        return Path.Combine(path, "llama-server");
     }
 
     [RelayCommand]
@@ -9439,7 +9717,7 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
-        LaunchStandaloneUpdater(
+        await LaunchStandaloneUpdater(
             "Update llama-server",
             "A newer llama-server is available. This closes AI-FluxMux, then runs the standalone updater to back up and replace your llama-server folder. "
                 + "When it finishes, AI-FluxMux will restart.",
@@ -9447,11 +9725,484 @@ public partial class MainViewModel : ViewModelBase
     }
 
     // ------------------------------------------------------------------
+    // Basalt engine: browse, check for updates, update
+    // ------------------------------------------------------------------
+
+    [RelayCommand]
+    private async Task BrowseBasaltPathAsync()
+    {
+        var desktop = Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime;
+        var owner = desktop?.MainWindow;
+        if (owner is null || owner.StorageProvider is null)
+        {
+            BasaltUpdateStatusText = "Basalt executable picker unavailable in current session.";
+            StatusMessage = BasaltUpdateStatusText;
+            return;
+        }
+
+        IStorageFolder? startLocation = null;
+        try
+        {
+            var currentDirectory = Path.GetDirectoryName(BasaltExecutablePath);
+            if (!string.IsNullOrWhiteSpace(currentDirectory) && Directory.Exists(currentDirectory))
+            {
+                startLocation = await owner.StorageProvider.TryGetFolderFromPathAsync(currentDirectory);
+            }
+        }
+        catch
+        {
+        }
+
+        var selected = await owner.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "Select basalt.exe",
+            SuggestedStartLocation = startLocation,
+            AllowMultiple = false,
+            FileTypeFilter =
+            [
+                new FilePickerFileType("Basalt executable")
+                {
+                    Patterns = ["basalt.exe"]
+                },
+                new FilePickerFileType("Executable files")
+                {
+                    Patterns = ["*.exe"]
+                }
+            ]
+        });
+
+        var file = selected.FirstOrDefault();
+        if (file is null)
+        {
+            return;
+        }
+
+        try
+        {
+            BasaltExecutablePath = file.Path.LocalPath;
+            BasaltUpdateStatusText = "Basalt executable set to: " + BasaltExecutablePath;
+            StatusMessage = BasaltUpdateStatusText;
+            _config.SetString("BasaltExecutablePath", BasaltExecutablePath);
+        }
+        catch (Exception ex)
+        {
+            BasaltUpdateStatusText = "Could not set the Basalt path: " + ex.Message;
+            StatusMessage = BasaltUpdateStatusText;
+        }
+    }
+
+    [RelayCommand]
+    private async Task CheckForBasaltUpdatesAsync()
+    {
+        BasaltUpdateStatusText = "Checking Basalt releases...";
+        StatusMessage = "Checking Basalt updates...";
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(25) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd(FluxMuxAppInfo.UserAgent);
+        try
+        {
+            var result = await BasaltUpdateCheck.CheckAsync(http, BasaltExecutablePath, BasaltUpdateSource, CancellationToken.None);
+            BasaltUpdateStatusText = result.StatusText;
+            StatusMessage = result.StatusText;
+        }
+        catch (Exception ex)
+        {
+            BasaltUpdateStatusText = "Basalt update check failed: " + ex.Message;
+            StatusMessage = BasaltUpdateStatusText;
+        }
+    }
+
+    [RelayCommand]
+    private async Task UpdateBasaltNowAsync()
+    {
+        BasaltLog("UpdateBasaltNowAsync: start");
+        string targetExe = ResolveBasaltInstallTarget();
+        BasaltLog("UpdateBasaltNowAsync: targetExe=" + targetExe);
+        if (string.IsNullOrWhiteSpace(targetExe))
+        {
+            BasaltUpdateStatusText = "No Basalt installation found. Click Install to create one.";
+            StatusMessage = BasaltUpdateStatusText;
+            return;
+        }
+
+        BasaltUpdateStatusText = "Checking for a newer Basalt...";
+        StatusMessage = BasaltUpdateStatusText;
+        BasaltLog("UpdateBasaltNowAsync: before CheckAsync");
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd(FluxMuxAppInfo.UserAgent);
+
+        BasaltUpdateResult result;
+        try
+        {
+            result = await BasaltUpdateCheck.CheckAsync(http, targetExe, BasaltUpdateSource, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            BasaltLog("UpdateBasaltNowAsync: CheckAsync threw: " + ex.Message);
+            BasaltUpdateStatusText = "Could not check Basalt releases: " + ex.Message;
+            StatusMessage = BasaltUpdateStatusText;
+            return;
+        }
+        BasaltLog("UpdateBasaltNowAsync: after CheckAsync, NewerAvailable=" + result.NewerAvailable + " Url=" + (result.DownloadUrl ?? "(null)"));
+
+        if (!result.NewerAvailable || string.IsNullOrWhiteSpace(result.DownloadUrl))
+        {
+            BasaltUpdateStatusText = result.StatusText;
+            StatusMessage = result.StatusText;
+            return;
+        }
+
+        // Same method as the other updaters (llama-server, AI-FluxMux, DeepSeek Harness):
+        // close AI-FluxMux and run the standalone updater, which does the download, backup,
+        // and replace in its own process. No UI freeze because the app is closed.
+        string serverDir = Path.GetDirectoryName(targetExe);
+        await LaunchStandaloneUpdater(
+            "Update Basalt",
+            "A newer Basalt is available. This closes AI-FluxMux, then runs the standalone updater to back up and replace basalt.exe. "
+                + "When it finishes, AI-FluxMux will restart.",
+            UpdatePlan.BasaltArgs(serverDir));
+    }
+
+    /// <summary>
+    /// Writes a timestamped line to a diagnostic log file so we can trace exactly which
+    /// step of the Basalt update path is blocking the UI. Read-only side effect.
+    /// </summary>
+    private static void BasaltLog(string message)
+    {
+        try
+        {
+            string logDir = Path.Combine(AppContext.BaseDirectory, "logs");
+            Directory.CreateDirectory(logDir);
+            string logPath = Path.Combine(logDir, "basalt-update.log");
+            File.AppendAllText(logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + message + Environment.NewLine);
+        }
+        catch
+        {
+        }
+    }
+
+    [RelayCommand]
+    private async Task InstallBasaltAsync()
+    {
+        string targetExe = ResolveBasaltInstallTarget();
+        if (string.IsNullOrWhiteSpace(targetExe))
+        {
+            BasaltUpdateStatusText = "Could not determine where to install Basalt.";
+            StatusMessage = BasaltUpdateStatusText;
+            return;
+        }
+
+        BasaltUpdateStatusText = "Looking up the latest Basalt release...";
+        StatusMessage = BasaltUpdateStatusText;
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd(FluxMuxAppInfo.UserAgent);
+
+        BasaltUpdateResult result;
+        try
+        {
+            result = await BasaltUpdateCheck.CheckAsync(http, targetExe, BasaltUpdateSource, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            BasaltUpdateStatusText = "Could not check Basalt releases: " + ex.Message;
+            StatusMessage = BasaltUpdateStatusText;
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(result.DownloadUrl))
+        {
+            BasaltUpdateStatusText = "No Windows zip found on the latest Basalt release. " + result.StatusText;
+            StatusMessage = BasaltUpdateStatusText;
+            return;
+        }
+
+        // Same method as the other updaters: close AI-FluxMux and run the standalone
+        // updater, which does the download and install in its own process.
+        string serverDir = Path.GetDirectoryName(targetExe);
+        await LaunchStandaloneUpdater(
+            "Install Basalt",
+            "This closes AI-FluxMux, then runs the standalone updater to install Basalt. "
+                + "When it finishes, AI-FluxMux will restart.",
+            UpdatePlan.BasaltArgs(serverDir));
+    }
+
+    /// <summary>
+    /// Resolves the target basalt.exe path for install/update. Uses the configured path when set
+    /// and its directory exists; otherwise the standard location (&lt;workspace&gt;\basalt\basalt.exe).
+    /// </summary>
+    private string ResolveBasaltInstallTarget()
+    {
+        if (!string.IsNullOrWhiteSpace(BasaltExecutablePath))
+        {
+            string? dir = Path.GetDirectoryName(BasaltExecutablePath);
+            if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+            {
+                return Path.GetFullPath(BasaltExecutablePath);
+            }
+        }
+        string configDir = Path.GetDirectoryName(_configService.ConfigPath) ?? AppContext.BaseDirectory;
+        string configParent = Directory.GetParent(configDir)?.FullName ?? configDir;
+        string path = Directory.GetParent(configParent)?.FullName ?? configParent;
+        return Path.Combine(path, "basalt", "basalt.exe");
+    }
+
+    private async Task DownloadAndInstallBasaltAsync(
+        HttpClient http,
+        string downloadUrl,
+        string? version,
+        string targetExe,
+        bool isUpdate)
+    {
+        try
+        {
+            BasaltLog("DownloadAndInstallBasaltAsync: start, url=" + downloadUrl);
+            BasaltUpdateStatusText = (isUpdate ? "Downloading" : "Installing") + " Basalt " + (version ?? "latest") + "...";
+            StatusMessage = BasaltUpdateStatusText;
+            string tempZip = Path.Combine(Path.GetTempPath(), "basalt_update_" + Guid.NewGuid().ToString("N") + ".zip");
+            BasaltLog("DownloadAndInstallBasaltAsync: before http.GetAsync");
+            using (var response = await http.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None))
+            {
+                response.EnsureSuccessStatusCode();
+                await using var stream = await response.Content.ReadAsStreamAsync(CancellationToken.None);
+                await using var fileStream = File.Create(tempZip);
+                await stream.CopyToAsync(fileStream, CancellationToken.None);
+            }
+            BasaltLog("DownloadAndInstallBasaltAsync: download complete, tempZip=" + tempZip);
+
+            // Run the blocking file operations (extract, copy, CUDA DLL copy) on a background
+            // thread so the UI stays responsive. The zip extract of a 71 MB archive and the
+            // 164 MB exe copy + ~530 MB CUDA DLL copy would otherwise freeze the UI.
+            // Status updates are marshaled to the UI thread via Dispatcher.
+            await Task.Run(() =>
+            {
+                BasaltLog("DownloadAndInstallBasaltAsync: Task.Run started (background thread)");
+                SetBasaltStatus("Extracting and installing basalt.exe...");
+                string targetDir = Path.GetDirectoryName(targetExe) ?? Path.GetTempPath();
+                Directory.CreateDirectory(targetDir);
+                string backupExe = targetExe + ".bak";
+
+                if (isUpdate && File.Exists(targetExe))
+                {
+                    BasaltLog("DownloadAndInstallBasaltAsync: backing up existing basalt.exe");
+                    File.Copy(targetExe, backupExe, overwrite: true);
+                }
+
+                string extractDir = Path.Combine(Path.GetTempPath(), "basalt_extract_" + Guid.NewGuid().ToString("N"));
+                BasaltLog("DownloadAndInstallBasaltAsync: before ExtractToDirectory");
+                System.IO.Compression.ZipFile.ExtractToDirectory(tempZip, extractDir);
+                BasaltLog("DownloadAndInstallBasaltAsync: after ExtractToDirectory");
+                string? newExe = FindBasaltExe(extractDir);
+                if (string.IsNullOrWhiteSpace(newExe) || !File.Exists(newExe))
+                {
+                    SetBasaltStatus("Could not find basalt.exe inside the downloaded zip." +
+                                     (isUpdate ? " The original was restored." : " Nothing was installed."));
+                    if (isUpdate && File.Exists(backupExe))
+                    {
+                        File.Copy(backupExe, targetExe, overwrite: true);
+                    }
+                    CleanupBasaltUpdate(tempZip, extractDir);
+                    return;
+                }
+
+                BasaltLog("DownloadAndInstallBasaltAsync: before File.Copy newExe->targetExe");
+                File.Copy(newExe, targetExe, overwrite: true);
+                BasaltLog("DownloadAndInstallBasaltAsync: after File.Copy newExe->targetExe");
+                BasaltExecutablePath = targetExe;
+                _config.SetString("BasaltExecutablePath", targetExe);
+
+                // Basalt is a single-binary engine that expects the CUDA 13 runtime to be present on
+                // the system. The Basalt release zip does NOT ship the CUDA DLLs (cublas64_13.dll,
+                // cublasLt64_13.dll, cudart64_13.dll, etc.) — it only ships basalt.exe. However,
+                // llama-server's CUDA build DOES ship those DLLs alongside it. So after installing
+                // basalt.exe, we check the llama-server folder for the CUDA 13 runtime DLLs and copy
+                // any that are missing or older into the basalt folder. This makes Basalt work without
+                // requiring a separate CUDA toolkit install.
+                BasaltLog("DownloadAndInstallBasaltAsync: before CopyCudaRuntimeDllsForBasalt");
+                CopyCudaRuntimeDllsForBasalt(targetDir);
+                BasaltLog("DownloadAndInstallBasaltAsync: after CopyCudaRuntimeDllsForBasalt");
+
+                SetBasaltStatus(isUpdate
+                    ? "Basalt updated to " + (version ?? "latest") + ". Backup saved as " + Path.GetFileName(backupExe) + "."
+                    : "Basalt installed to " + targetExe + ".");
+                CleanupBasaltUpdate(tempZip, extractDir);
+                BasaltLog("DownloadAndInstallBasaltAsync: Task.Run complete");
+            });
+        }
+        catch (Exception ex)
+        {
+            BasaltLog("DownloadAndInstallBasaltAsync: EXCEPTION: " + ex);
+            BasaltUpdateStatusText = "Basalt " + (isUpdate ? "update" : "install") + " failed: " + ex.Message;
+            StatusMessage = BasaltUpdateStatusText;
+        }
+    }
+
+    /// <summary>
+    /// Sets the Basalt status text from a background thread by marshaling to the UI thread.
+    /// </summary>
+    private void SetBasaltStatus(string message)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            BasaltUpdateStatusText = message;
+            StatusMessage = message;
+        });
+    }
+
+    private static string? FindBasaltExe(string extractDir)
+    {
+        try
+        {
+            var files = Directory.GetFiles(extractDir, "basalt.exe", SearchOption.AllDirectories);
+            return files.Length > 0 ? files[0] : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void CleanupBasaltUpdate(string tempZip, string extractDir)
+    {
+        try
+        {
+            if (File.Exists(tempZip))
+            {
+                File.Delete(tempZip);
+            }
+        }
+        catch
+        {
+        }
+        try
+        {
+            if (Directory.Exists(extractDir))
+            {
+                Directory.Delete(extractDir, recursive: true);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    /// <summary>
+    /// Copies the CUDA 13 runtime DLLs from the llama-server folder into the basalt folder.
+    /// Basalt is a single-binary engine that does not ship the CUDA runtime DLLs (cublas64_13.dll,
+    /// cublasLt64_13.dll, cudart64_13.dll) in its release zip — it expects them to be present on
+    /// the system. However, llama-server's CUDA build ships those DLLs alongside it. This method
+    /// finds the llama-server folder (by looking for llama-server.exe in known locations), checks
+    /// for the CUDA 13 runtime DLLs there, and copies any that are missing or older into the
+    /// basalt folder. This makes Basalt work without requiring a separate CUDA toolkit install.
+    /// </summary>
+    private void CopyCudaRuntimeDllsForBasalt(string basaltDir)
+    {
+        try
+        {
+            // The CUDA 13 runtime DLLs that Basalt needs. These are the ones that llama-server's
+            // CUDA build ships alongside it.
+            string[] cudaDlls = { "cublas64_13.dll", "cublasLt64_13.dll", "cudart64_13.dll" };
+
+            // Find the llama-server folder. We look for llama-server.exe in known locations:
+            // 1. The folder of the currently selected llama-server installation (if any).
+            // 2. The default llama-server location (workspace\llama-server\llama-server).
+            // 3. Any llama-server.exe under the AI_Workbench root.
+            string? llamaDir = FindLlamaServerDirectory();
+            if (string.IsNullOrWhiteSpace(llamaDir))
+            {
+                // No llama-server found — nothing to copy. Basalt will need the CUDA toolkit
+                // installed separately, or the user will get a DLL-missing error at launch.
+                return;
+            }
+
+            int copied = 0;
+            foreach (string dll in cudaDlls)
+            {
+                string srcPath = Path.Combine(llamaDir, dll);
+                string dstPath = Path.Combine(basaltDir, dll);
+                if (!File.Exists(srcPath))
+                {
+                    continue;
+                }
+                // Copy if the destination is missing or older than the source.
+                if (!File.Exists(dstPath) || File.GetLastWriteTimeUtc(srcPath) > File.GetLastWriteTimeUtc(dstPath))
+                {
+                    File.Copy(srcPath, dstPath, overwrite: true);
+                    copied++;
+                }
+            }
+
+            if (copied > 0)
+            {
+                SetBasaltStatus("Copied " + copied + " CUDA runtime DLL(s) from llama-server to the Basalt folder.");
+            }
+        }
+        catch
+        {
+            // Non-fatal: if we can't copy the DLLs, Basalt will report the missing DLL at launch.
+        }
+    }
+
+    /// <summary>
+    /// Finds the directory containing llama-server.exe. Checks the currently selected llama-server
+    /// installation first, then the default location, then searches under the AI_Workbench root.
+    /// Returns null if not found.
+    /// </summary>
+    private string? FindLlamaServerDirectory()
+    {
+        // 1. The currently selected llama-server installation (if any).
+        if (SelectedInstalledLocalServer != null && !string.IsNullOrWhiteSpace(SelectedInstalledLocalServer.ExecutablePath))
+        {
+            string dir = Path.GetDirectoryName(SelectedInstalledLocalServer.ExecutablePath);
+            if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+            {
+                return dir;
+            }
+        }
+
+        // 2. The default llama-server location.
+        string defaultDir = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "llama-server", "llama-server");
+        if (Directory.Exists(defaultDir) && File.Exists(Path.Combine(defaultDir, "llama-server.exe")))
+        {
+            return defaultDir;
+        }
+
+        // 3. Search under the AI_Workbench root (one level deep to avoid slow recursive search).
+        try
+        {
+            string? workbenchRoot = Path.GetPathRoot(AppContext.BaseDirectory);
+            if (!string.IsNullOrWhiteSpace(workbenchRoot))
+            {
+                string aiWorkbench = Path.Combine(workbenchRoot, "AI_Workbench");
+                if (Directory.Exists(aiWorkbench))
+                {
+                    foreach (string sub in Directory.GetDirectories(aiWorkbench))
+                    {
+                        string candidate = Path.Combine(sub, "llama-server", "llama-server");
+                        if (Directory.Exists(candidate) && File.Exists(Path.Combine(candidate, "llama-server.exe")))
+                        {
+                            return candidate;
+                        }
+                        string candidate2 = Path.Combine(sub, "llama-server");
+                        if (Directory.Exists(candidate2) && File.Exists(Path.Combine(candidate2, "llama-server.exe")))
+                        {
+                            return candidate2;
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    // ------------------------------------------------------------------
     // Standalone updater launch (close AI-FluxMux, run FluxMux.Updates, restart)
     // ------------------------------------------------------------------
 
     [RelayCommand]
-    private void RunLlamaUpdater()
+    private async Task RunLlamaUpdater()
     {
         if (string.IsNullOrWhiteSpace(LocalServerExecutablePath))
         {
@@ -9468,7 +10219,7 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
-        LaunchStandaloneUpdater(
+        await LaunchStandaloneUpdater(
             "Update llama-server",
             "This closes AI-FluxMux, then runs the standalone updater to back up and replace your llama-server folder. "
                 + "When it finishes, AI-FluxMux will restart.",
@@ -9476,7 +10227,7 @@ public partial class MainViewModel : ViewModelBase
     }
 
     [RelayCommand]
-    private void RunFluxMuxUpdater()
+    private async Task RunFluxMuxUpdater()
     {
         if (string.IsNullOrWhiteSpace(UpdateFeedUrl?.Trim()))
         {
@@ -9486,7 +10237,7 @@ public partial class MainViewModel : ViewModelBase
         }
 
         var installDir = AppContext.BaseDirectory;
-        LaunchStandaloneUpdater(
+        await LaunchStandaloneUpdater(
             "Update AI-FluxMux",
             "This closes AI-FluxMux, then runs the standalone updater to back up and replace the AI-FluxMux install. "
                 + "When it finishes, AI-FluxMux will restart.",
@@ -9494,9 +10245,9 @@ public partial class MainViewModel : ViewModelBase
     }
 
     [RelayCommand]
-    private void RunHarnessUpdater()
+    private async Task RunHarnessUpdater()
     {
-        LaunchStandaloneUpdater(
+        await LaunchStandaloneUpdater(
             "Update DeepSeek Harness",
             "This closes AI-FluxMux, then runs the standalone updater to back up your DeepSeek Harness config and update it via npm. "
                 + "When it finishes, AI-FluxMux will restart.",
@@ -9554,9 +10305,45 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
-        LaunchStandaloneUpdater(
+        await LaunchStandaloneUpdater(
             "Update DeepSeek Harness",
             "A newer DeepSeek Harness is available. This closes AI-FluxMux, then runs the standalone updater to back up your DeepSeek Harness config and update dsh via npm. "
+                + "When it finishes, AI-FluxMux will restart.",
+            UpdatePlan.HarnessArgs());
+    }
+
+    [RelayCommand]
+    private async Task InstallDeepSeekHarnessAsync()
+    {
+        // Install the DeepSeek Harness when it is not present. Runs "npm install -g @deepseek-ai/dsh"
+        // via the standalone updater. Works whether or not dsh is already installed (npm -g is
+        // idempotent), so this doubles as the install path for a fresh machine.
+        HarnessUpdateStatusText = "Checking prerequisites for the DeepSeek Harness install...";
+        StatusMessage = "Installing DeepSeek Harness...";
+
+        // Prerequisite: Node.js (npm) must be present.
+        if (!DeepSeekHarnessUpdateCheck.IsNodeAvailable())
+        {
+            var installUrl = "https://nodejs.org/";
+            var wantsInstall = ThemedDialog.Confirm(
+                "Node.js is required",
+                "The DeepSeek Harness install uses npm (part of Node.js), which was not found on this PC.\n\n"
+                + "Install Node.js, then run the install again.\n\n"
+                + "Click \"Open Node.js\" to go to the download page (" + installUrl + ").",
+                confirmLabel: "Open Node.js",
+                cancelLabel: "Cancel");
+            if (wantsInstall)
+            {
+                TryOpenUrl(installUrl);
+            }
+            HarnessUpdateStatusText = "Install not started: Node.js (npm) is required for the DeepSeek Harness.";
+            StatusMessage = HarnessUpdateStatusText;
+            return;
+        }
+
+        await LaunchStandaloneUpdater(
+            "Install DeepSeek Harness",
+            "This closes AI-FluxMux, then runs the standalone updater to install the DeepSeek Harness (dsh) via npm. "
                 + "When it finishes, AI-FluxMux will restart.",
             UpdatePlan.HarnessArgs());
     }
@@ -9684,7 +10471,7 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
-    private void LaunchStandaloneUpdater(string title, string confirmMessage, IReadOnlyList<string> args)
+    private async Task LaunchStandaloneUpdater(string title, string confirmMessage, IReadOnlyList<string> args)
     {
         var updaterExe = UpdatePlan.ResolveUpdaterExe(AppContext.BaseDirectory);
         if (updaterExe is null)
@@ -9734,8 +10521,8 @@ public partial class MainViewModel : ViewModelBase
         }
 
         // Give the updater a moment to show its progress window before we shut down,
-        // so it isn't killed mid-startup.
-        System.Threading.Thread.Sleep(1500);
+        // so it isn't killed mid-startup. Use Task.Delay to avoid blocking the UI thread.
+        await Task.Delay(1500);
 
         // Close AI-FluxMux so the updater can take over. The window-close path already
         // runs the managed-runtime shutdown; we mirror it here and exit.
@@ -10182,7 +10969,11 @@ public partial class MainViewModel : ViewModelBase
             FirstNonEmpty(SelectedLocalVariant, FirstNonEmpty(SelectedSelection1LocalVariant, BaseVariantDisplayName)));
 
     private async Task LaunchLocalRouteAsync(string slotLabel, string model, string variant)
-        => await RunLocalRouteAsync(slotLabel, model, variant, restart: false);
+    {
+        // The context-fit check now happens AFTER launch (in ApplyLocalPublicEndpointSuccess),
+        // using the new model's real token count instead of a stale estimate.
+        await RunLocalRouteAsync(slotLabel, model, variant, restart: false);
+    }
 
     private async Task RestartLocalRouteAsync(string slotLabel, string model, string variant)
         => await RunLocalRouteAsync(slotLabel, model, variant, restart: true);
@@ -10807,6 +11598,73 @@ public partial class MainViewModel : ViewModelBase
         ApplyLiveLocalRequestSettingsFor(model, variant);
         UpdateRoutingPoolStatus();
         RefreshLocalProfilePresentationAfterRuntimeChange(model, variant);
+
+        // Clear the telemetry graphs so the new model starts with a clean X-axis.
+        // Without this, the old model's bars linger and new bars overlap them,
+        // causing the "floating base" and "two overlaid bars" corruption.
+        SafeUiInvoke(() =>
+        {
+            TelemetryGraph.Clear();
+            TelemetryGraphThroughput.Clear();
+        });
+
+        // Post-launch context-fit check: now that the new model is live, query its real
+        // token count for the active chat and warn if it won't fit. This replaces the
+        // pre-launch estimate (which used a stale Local_Context_Usage.json or chars/4).
+        _ = CheckPostLaunchContextFitAsync(model, variant);
+    }
+
+    /// <summary>
+    /// After a local model has been launched and verified, queries the new model's real
+    /// token count for the active chat and shows a warning if the chat won't fit in the
+    /// model's context. This is more accurate than the pre-launch estimate because it uses
+    /// the new model's own tokenizer.
+    /// </summary>
+    private async Task CheckPostLaunchContextFitAsync(string model, string variant)
+    {
+        try
+        {
+            int newContext = _runtimeService.GetLocalProfileContextLimit(model, variant);
+            if (newContext <= 0) return;
+
+            // Use the measured prompt_tokens from Local_Context_Usage.json (written by the
+            // gateway after each reply). This is the real token count from the last reply,
+            // which is what the context gauge shows. Querying the token counter with the raw
+            // messages array overcounts because it doesn't apply the gateway's payload
+            // preparation (template translation, reasoning policy, image normalization, etc.).
+            int measuredTokens = ReadMeasuredPromptTokens();
+            if (measuredTokens <= 0)
+            {
+                System.Diagnostics.Debug.WriteLine($"[ContextFit] No measured tokens available, skipping warning");
+                return;
+            }
+
+            System.Diagnostics.Debug.WriteLine(
+                $"[ContextFit] model={model} variant={variant} context={newContext} " +
+                $"measuredTokens={measuredTokens} threshold={(int)(newContext * 0.8)} " +
+                $"ratio={measuredTokens / (double)newContext:F3}");
+
+            // Only warn if the measured payload is significantly over the new context.
+            // Use 80% threshold to avoid false positives on borderline cases.
+            int threshold = (int)(newContext * 0.8);
+            if (measuredTokens <= threshold) return;
+
+            PreSwitchContextWarningText =
+                $"Your active chat is {measuredTokens:N0} tokens, " +
+                $"but '{model}' ({variant}) has a context of {newContext:N0}. " +
+                $"The chat likely won't fit. Consider creating a handover brief first, then starting a fresh chat on the new model.";
+            PreSwitchContextWarningTooltip =
+                "The new model's context window is smaller than your active chat's size. " +
+                "Creating a handover brief preserves the key context in a compact form that fits in the new model.";
+            PreSwitchContextWarningBriefVisible = true;
+            PreSwitchContextWarningCancelVisible = true;
+            PreSwitchContextWarningVisible = true;
+        }
+        catch (Exception ex)
+        {
+            // Best-effort: a context-fit check failure must not break the launch.
+            System.Diagnostics.Debug.WriteLine($"[ContextFit] Exception: {ex}");
+        }
     }
 
     private bool TryAttachCompatibleLocalOverlay(string slotLabel, string model, string variant)
@@ -12003,6 +12861,12 @@ public partial class MainViewModel : ViewModelBase
         if (!IsLocalVariantEditable)
         {
             StatusMessage = "Use Make New Variant, then choose a projector on the editable model profile variant.";
+            return;
+        }
+
+        if (IsLocalVariantBasalt)
+        {
+            StatusMessage = "Not needed for Basalt — the model file already carries its picture helper.";
             return;
         }
 
@@ -14981,6 +15845,12 @@ public partial class MainViewModel : ViewModelBase
         LlamaUpdateSource = FirstNonEmpty(_config.GetString("LlamaUpdateSource", LlamaUpdateSource), LlamaUpdateSource);
         HarnessUpdateSource = FirstNonEmpty(_config.GetString("HarnessUpdateSource", HarnessUpdateSource), HarnessUpdateSource);
         LlamaCudaMinor = FirstNonEmpty(_config.GetString("LlamaCudaMinor", LlamaCudaMinor), LlamaCudaMinor);
+        BasaltExecutablePath = FirstNonEmpty(_config.GetString("BasaltExecutablePath", BasaltExecutablePath), BasaltExecutablePath);
+        BasaltKvCache = FirstNonEmpty(_config.GetString("BasaltKvCache", BasaltKvCache), BasaltKvCache);
+        BasaltResidentExperts = _config.GetBool("BasaltResidentExperts", BasaltResidentExperts);
+        BasaltSpec = _config.GetBool("BasaltSpec", BasaltSpec);
+        BasaltVision = _config.GetBool("BasaltVision", BasaltVision);
+        BasaltUpdateSource = FirstNonEmpty(_config.GetString("BasaltUpdateSource", BasaltUpdateSource), BasaltUpdateSource);
 
         var port = _config.GetInt("OrchestratorPort", (int)OrchestratorPort);
         if (port < 1 || port > 65535)
@@ -16767,6 +17637,12 @@ public partial class MainViewModel : ViewModelBase
         _config.SetString("UpdateFeedUrl", UpdateFeedUrl?.Trim() ?? string.Empty);
         _config.SetString("FluxMuxUpdateSource", FluxMuxUpdateSource?.Trim() ?? string.Empty);
         _config.SetString("LlamaUpdateSource", LlamaUpdateSource?.Trim() ?? string.Empty);
+        _config.SetString("BasaltExecutablePath", BasaltExecutablePath?.Trim() ?? string.Empty);
+        _config.SetString("BasaltKvCache", BasaltKvCache?.Trim() ?? "int8");
+        _config.SetBool("BasaltResidentExperts", BasaltResidentExperts);
+        _config.SetBool("BasaltSpec", BasaltSpec);
+        _config.SetBool("BasaltVision", BasaltVision);
+        _config.SetString("BasaltUpdateSource", BasaltUpdateSource?.Trim() ?? string.Empty);
         _config.SetString("HarnessUpdateSource", HarnessUpdateSource?.Trim() ?? string.Empty);
         _config.SetString("LlamaCudaMinor", LlamaCudaMinor?.Trim() ?? string.Empty);
         _config.SetInt("OrchestratorPort", (int)OrchestratorPort);
@@ -17952,7 +18828,9 @@ public partial class MainViewModel : ViewModelBase
             var hasModelFiles = false;
             try
             {
-                hasModelFiles = Directory.EnumerateFiles(candidate, "*.gguf", SearchOption.AllDirectories).Any();
+                // Check for both .gguf (llama-server) and .basalt (Basalt engine) model files.
+                hasModelFiles = Directory.EnumerateFiles(candidate, "*.gguf", SearchOption.AllDirectories).Any()
+                    || Directory.EnumerateFiles(candidate, "*.basalt", SearchOption.AllDirectories).Any();
             }
             catch
             {
@@ -21861,7 +22739,13 @@ public partial class MainViewModel : ViewModelBase
             return _ggufPathCache;
         }
 
-        _ggufPathCache = Directory.EnumerateFiles(directory, "*.gguf", SearchOption.AllDirectories).ToArray();
+        // Discover both .gguf (llama-server) and .basalt (Basalt engine) model files.
+        // The engine is chosen purely from the file extension at launch time
+        // (.basalt → Basalt, .gguf → llama-server), so both must be listed here for
+        // the model selector to offer them.
+        var ggufFiles = Directory.EnumerateFiles(directory, "*.gguf", SearchOption.AllDirectories).ToArray();
+        var basaltFiles = Directory.EnumerateFiles(directory, "*.basalt", SearchOption.AllDirectories).ToArray();
+        _ggufPathCache = ggufFiles.Concat(basaltFiles).ToArray();
         _ggufPathCacheDirectory = directory;
         return _ggufPathCache;
     }
@@ -22998,7 +23882,13 @@ public partial class MainViewModel : ViewModelBase
         try
         {
         var advice = CurrentLocalHardwareAdvice();
-        LocalVariantContext = ParseInt(settings["OverrideContext"]?.ToString() ?? string.Empty, advice.ContextSafeDefault);
+        var loadedContext = ParseInt(settings["OverrideContext"]?.ToString() ?? string.Empty, advice.ContextSafeDefault);
+        // Clamp to the model's native window (or YaRN ceiling) so a stale OverrideContext that
+        // exceeds the selector's max does not silently launch with more context than the UI shows.
+        // Without this, the gauge (which reads the actual OverrideContext) and the profile tab's
+        // Context field (capped by LocalVariantContextMax) disagree.
+        var ctxMax = LocalVariantContextMax;
+        LocalVariantContext = ctxMax > 0 ? Math.Min(loadedContext, ctxMax) : loadedContext;
         LocalVariantOverrideThreads = CoerceLocalOption(settings["OverrideThreads"]?.ToString(), LocalThreadOptions, DefaultLocalThreadCount());
         LocalVariantThreadsBatch = CoerceLocalOption(settings["LocalThreadsBatch"]?.ToString(), LocalThreadBatchOptions, DefaultLocalBatchThreadCount());
         LocalVariantTemperature = (decimal)ParseDouble(settings["LocalTemperature"]?.ToString() ?? string.Empty, 0.3);
@@ -23973,12 +24863,68 @@ public partial class MainViewModel : ViewModelBase
         try
         {
             ApplyLocalPriorityPresetToDetailedSettings(settings);
+            // Validate the resulting combination before it is treated as a working profile. A
+            // combination that fits in memory can still stall at runtime (huge context + offload +
+            // RAM extension + YaRN + MTP + paging = KV thrashing -> first-token stall). Surface
+            // the findings so the wizard/autotune does not silently produce a profile that hangs.
+            ValidateLocalProfileCombinationAfterWizard();
         }
         finally
         {
             _isApplyingLocalPriorityWizard = false;
             RefreshProfileEndpointStatusSurfaces();
             UpdateProfileFootprintIndicators();
+        }
+    }
+
+    /// <summary>
+    /// Runs the combination validator against the current form values (just filled by the
+    /// wizard/autotune) and surfaces any findings. Blocking findings are reported prominently so
+    /// the operator knows the profile will not function as configured; warnings are reported so
+    /// the operator can decide whether to proceed.
+    /// </summary>
+    private void ValidateLocalProfileCombinationAfterWizard()
+    {
+        var advice = CurrentLocalHardwareAdvice();
+        var input = new LocalProfileCombinationInput
+        {
+            Context = (int)LocalVariantContext,
+            ModelMaxCtx = advice.ModelMaxCtx,
+            GpuOffloadMode = LocalVariantGpuOffloadMode,
+            ExtendContextIntoRam = LocalVariantExtendContextIntoRam,
+            UseYarn = LocalVariantUseYarn,
+            YarnMaxContext = LocalVariantYarnMaxContext,
+            SpecType = LocalVariantSpecType,
+            ContextPagingEnabled = false,
+            KvBytesPerToken = ComputeEffectiveKvBytesPerToken(),
+            TotalRamGb = advice.TotalRamGb,
+            KvComputeBudgetGb = advice.KvComputeBudgetGb,
+            GpuAvailable = advice.NvidiaAvailable,
+            HybridKv = advice.HybridKv,
+        };
+
+        var findings = LocalProfileCombinationValidator.Validate(input);
+        if (findings.Count == 0)
+        {
+            return;
+        }
+
+        var blocking = findings.Where(f => f.IsBlocking).ToList();
+        var warnings = findings.Where(f => !f.IsBlocking).ToList();
+
+        if (blocking.Count > 0)
+        {
+            var message = string.Join(" ", blocking.Select(f => f.Message));
+            LocalQuickAutoTuneInfoText =
+                "AutoTune produced a combination that will not function at this context: " + message +
+                " Lower the context or disable the flagged options, then Save profile.";
+            ReportTuneProgress("AutoTune blocked: " + message);
+        }
+
+        if (warnings.Count > 0)
+        {
+            var message = string.Join(" ", warnings.Select(f => f.Message));
+            ReportTuneProgress("AutoTune warning: " + message);
         }
     }
 
@@ -24762,7 +25708,9 @@ public partial class MainViewModel : ViewModelBase
 
     private void ApplyLocalPriorityPresetToDetailedSettings(IReadOnlyDictionary<string, string> settings)
     {
-        LocalVariantContext = ParseInt(settings["OverrideContext"], (int)LocalVariantContext);
+        var presetContext = ParseInt(settings["OverrideContext"], (int)LocalVariantContext);
+        var ctxMax = LocalVariantContextMax;
+        LocalVariantContext = ctxMax > 0 ? Math.Min(presetContext, ctxMax) : presetContext;
         LocalVariantOverrideThreads = settings["OverrideThreads"];
         LocalVariantThreadsBatch = settings["LocalThreadsBatch"];
         LocalVariantTemperature = (decimal)ParseDouble(settings["LocalTemperature"], (double)LocalVariantTemperature);
@@ -25427,6 +26375,12 @@ public partial class MainViewModel : ViewModelBase
 
     private void RefreshLocalVisionHint()
     {
+        // Basalt's .basalt file embeds its vision projector, so the "Projector file" field does
+        // not apply to these models. Recompute from the selected model's extension here so the
+        // XAML can grey out the projector controls and show a "not needed" hint.
+        var selectedModelPath = ResolveSelectedLocalModelPath() ?? string.Empty;
+        IsLocalVariantBasalt = selectedModelPath.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase);
+
         RefreshLocalVisionProjectorChoices();
         RefreshImagesHeadroomNote();
         var rec = CurrentLocalVisionRecommendation();
@@ -25436,6 +26390,13 @@ public partial class MainViewModel : ViewModelBase
             LocalVariantVisionHintText = rec.Enabled
                 ? "Images are off on this profile, so picture turns cannot use it while it is loaded. A matching projector file is available if you turn Images on and Launch again (uses more graphics memory)."
                 : rec.Hint;
+            return;
+        }
+
+        if (IsLocalVariantBasalt)
+        {
+            // No projector file to pick — the .basalt model already carries it.
+            LocalVariantVisionHintText = "This profile loads images. Basalt models carry their own picture helper, so no projector file is needed.";
             return;
         }
 

@@ -94,4 +94,16 @@ public sealed class LocalModelCapabilityRow
     public string Guidance { get; init; } = string.Empty;
 
     public string RowBackground { get; set; } = string.Empty;
+
+    /// <summary>Detected tool-calling support (from the heuristic).</summary>
+    public string Tools { get; init; } = string.Empty;
+
+    /// <summary>Detected reasoning-effort support (from the heuristic).</summary>
+    public string Reasoning { get; init; } = string.Empty;
+
+    /// <summary>Detected thinking/reasoning-block support (from the heuristic).</summary>
+    public string Thinking { get; init; } = string.Empty;
+
+    /// <summary>How confident the detection is (High/Medium/Low/Unknown).</summary>
+    public string Confidence { get; init; } = string.Empty;
 }

@@ -235,6 +235,15 @@ public sealed class FluxMuxRuntimeService
 		public long FileLength { get; init; }
 
 		public DateTime LastWriteUtc { get; init; }
+
+		/// <summary>
+		/// The model's own <c>tokenizer.chat_template</c> (Jinja), read in memory from the GGUF header
+		/// for capability heuristics. NEVER written to disk: the raw template (and the live
+		/// <c>media_marker</c> / <c>__media_</c> tokens a vision build embeds in it) must not be persisted
+		/// into the workspace, where the coding agent could read it back and self-poison the running
+		/// llama-server session. Empty when the header has no template or it could not be read.
+		/// </summary>
+		public string ChatTemplate { get; init; } = string.Empty;
 	}
 
 	private sealed class GpuInventoryRow
@@ -411,9 +420,9 @@ public sealed class FluxMuxRuntimeService
 
 	private readonly object _jsonCacheLock = new object();
 
-	private readonly object _ggufShapeLock = new object();
+	private static readonly object _ggufShapeLock = new object();
 
-	private readonly Dictionary<string, GgufModelShape> _ggufShapeCache = new Dictionary<string, GgufModelShape>(StringComparer.OrdinalIgnoreCase);
+	private static readonly Dictionary<string, GgufModelShape> _ggufShapeCache = new Dictionary<string, GgufModelShape>(StringComparer.OrdinalIgnoreCase);
 
 	private readonly object _nvidiaGpuInventoryLock = new object();
 
@@ -549,6 +558,14 @@ public sealed class FluxMuxRuntimeService
 	/// describing the current free-RAM level and the recommended actions.
 	/// </summary>
 	public event Action<string>? MemoryGuardWarning;
+
+	/// <summary>
+	/// Raised (on the UI thread) when the model capability heuristic falls back to safe defaults
+	/// for a model it could not confidently recognize, or when it detects a model that supports
+	/// tools but the template did not declare tool-call markers. The message is a diagnostics line
+	/// suggesting the capability heuristics may need updating.
+	/// </summary>
+	public event Action<string>? CapabilityHeuristicWarning;
 
 	/// <summary>
 	/// Raised when a turn 400s on context overflow and the non-destructive Hail Mary prune
@@ -965,6 +982,7 @@ public sealed class FluxMuxRuntimeService
 		host.ReportPortRulesTelemetry = snap => PortRulesTelemetryNotice?.Invoke(snap);
 		host.ReportContextUsage = WriteLocalContextUsage;
 		host.ReportServedContextUsage = WriteServedContextUsage;
+		host.BackfillTokenDensityRatio = BackfillProfileTokenDensityRatio;
 		host.ReportHailMaryOffer = line => OfferHailMary(line);
 		host.ReportLog = line =>
 		{
@@ -1509,6 +1527,12 @@ public sealed class FluxMuxRuntimeService
 		return localServerProcess != null && !localServerProcess.HasExited && _managedLocalPort > 0;
 	}
 
+	/// <summary>
+	/// The port of the currently managed local backend process, or -1 if none is running.
+	/// Used by the post-launch context-fit check to query the new model's real token count.
+	/// </summary>
+	public int ManagedLocalPort => _managedLocalPort;
+
 	public int? GetLocalIdleStopMinutesRemaining()
 	{
 		if (!_idleTimeoutEnabled || _idleTimeoutMinutes <= 0 || !IsManagedLocalAlive())
@@ -1717,6 +1741,64 @@ public sealed class FluxMuxRuntimeService
 		CancellationToken cancellationToken = default)
 		=> await LocalValidateSpeedProbe.ProbePublicEndpointAsync(ProbeHttpClient, publicGatewayPort, model, cancellationToken);
 
+	/// <summary>
+	/// Backfills the per-profile token-density ratio (ValidateTokenDensityRatio) from a real
+	/// reply's measured ratio, for profiles that don't have a validated value yet. This lets
+	/// existing profiles (created before the ratio was saved per-profile) get calibrated
+	/// automatically on their next use, without requiring a re-validate. Only writes if the
+	/// profile doesn't already have a ValidateTokenDensityRatio value.
+	/// </summary>
+	private void BackfillProfileTokenDensityRatio(string model, double ratio)
+	{
+		if (string.IsNullOrWhiteSpace(model) || ratio <= 0)
+		{
+			return;
+		}
+
+		try
+		{
+			JsonObject root = LoadJsonCached(_configPath);
+			if (root["LocalProfiles"] is not JsonObject profiles)
+			{
+				return;
+			}
+
+			// Find the profile for this model (any variant).
+			JsonObject? profile = null;
+			foreach (var entry in profiles)
+			{
+				if (entry.Value is JsonObject p &&
+					string.Equals(p["Model"]?.ToString() ?? string.Empty, model, StringComparison.Ordinal))
+				{
+					profile = p;
+					break;
+				}
+			}
+
+			if (profile is null)
+			{
+				return;
+			}
+
+			// Only backfill if the profile doesn't already have a validated ratio.
+			if (profile["ValidateTokenDensityRatio"] is not null)
+			{
+				return;
+			}
+
+			profile["ValidateTokenDensityRatio"] = Math.Round(ratio, 4);
+			profile["ValidateTokenDensityRatioBackfilledUtc"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+			File.WriteAllText(_configPath, root.ToJsonString(new JsonSerializerOptions
+			{
+				WriteIndented = true
+			}));
+		}
+		catch
+		{
+			// Best-effort: a backfill failure must not break the gateway turn.
+		}
+	}
+
 	public void RecordLocalValidateSpeedMetrics(string model, string variant, LocalValidateSpeedMetrics metrics)
 	{
 		if (!metrics.IsSuccess)
@@ -1724,13 +1806,46 @@ public sealed class FluxMuxRuntimeService
 			return;
 		}
 
+		// Capture the free VRAM at validate time as the baseline for the launch-time KV-headroom
+		// re-check. This is a perishable finding: VRAM availability depends on what else is running,
+		// so it must be re-measured at each launch and compared against this baseline.
+		double vramFreeGiB = 0;
+		if (LocalGpuVramSample.TryRead(out double totalGiB, out double usedGiB, out _))
+		{
+			vramFreeGiB = Math.Max(0, totalGiB - usedGiB);
+		}
+
 		TryUpdateLocalProfileSettings(model, variant, settings =>
 		{
 			settings["ValidateTtftMs"] = metrics.TtftMs;
 			settings["ValidateTokensPerSecond"] = metrics.TokensPerSecond.ToString(CultureInfo.InvariantCulture);
 			settings["ValidateCompletionTokens"] = metrics.CompletionTokens;
+			settings["ValidatePromptTokens"] = metrics.PromptTokens;
+			settings["ValidateVramFreeGiB"] = Math.Round(vramFreeGiB, 2);
+			// Durable, memory-independent characteristic: the token-density ratio (measured tokens
+			// / chars-4 estimate) is intrinsic to the model's tokenizer, not to the environment.
+			// Save it per-profile at validate time so it survives restarts and is available to the
+			// pre-switch context warning and live tokens/sec telemetry without depending on the
+			// volatile shared prompt_token_ratio.json file.
+			if (metrics.PromptTokens > 0)
+			{
+				const string probePrompt = "Reply with exactly: OK";
+				int chars4Estimate = Math.Max(1, probePrompt.Length / 4);
+				double ratio = Math.Clamp(metrics.PromptTokens / (double)chars4Estimate, 0.5, 3.0);
+				settings["ValidateTokenDensityRatio"] = Math.Round(ratio, 4);
+			}
 			settings["ValidateSpeedUpdatedUtc"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
 		});
+
+		// Also mirror the ratio into the volatile shared file so the gateway's in-memory smoothing
+		// starts from the validated value rather than 1.0.
+		if (metrics.PromptTokens > 0)
+		{
+			const string probePrompt = "Reply with exactly: OK";
+			int chars4Estimate = Math.Max(1, probePrompt.Length / 4);
+			double ratio = Math.Clamp(metrics.PromptTokens / (double)chars4Estimate, 0.5, 3.0);
+			FluxMuxGatewayHost.SavePromptTokenRatioPublic(LogDirectory, model, ratio);
+		}
 	}
 
 	public LocalVramVariantSuggestion? FindValidatedVramAlternative(
@@ -2206,7 +2321,14 @@ public sealed class FluxMuxRuntimeService
 
 	public bool IsSupportedManagedLocalServer(string executablePath)
 	{
-		return File.Exists(executablePath) && Path.GetFileName(executablePath).Equals("llama-server.exe", StringComparison.OrdinalIgnoreCase) && IsCompatibleLocalServerExecutable(executablePath);
+		string fileName = Path.GetFileName(executablePath);
+		bool isLlama = fileName.Equals("llama-server.exe", StringComparison.OrdinalIgnoreCase);
+		bool isBasalt = fileName.Equals("basalt.exe", StringComparison.OrdinalIgnoreCase);
+		if (!isLlama && !isBasalt)
+		{
+			return false;
+		}
+		return File.Exists(executablePath) && IsCompatibleLocalServerExecutable(executablePath);
 	}
 
 	public async Task ShutdownManagedRuntimesAsync(bool shutdownGateway = false)
@@ -2860,6 +2982,87 @@ public sealed class FluxMuxRuntimeService
 			IsSuccess = true,
 			Status = "Local server ready to mount a model",
 			Details = (managedServerCanBeRestarted ? $"llama-server at '{serverPath}' is working. AI-FluxMux already owns daemon port {localBackendPort} (private listen port for llama-server) behind Port {port} and can replace that llama-server when you launch a Model Profiles entry. {folderNote}" : $"llama-server at '{serverPath}' is working. Port {port} can use daemon port {localBackendPort} (private listen port for llama-server, usually Port+1). This check does not start llama-server or load a model. {folderNote}")
+		};
+	}
+
+	/// <summary>
+	/// Checks that Basalt is installed (executable exists), the model folder exists, and the
+	/// ports from Endpoint settings are free. Does not start Basalt or load a model. Mirrors
+	/// <see cref="TestLocalServerReadinessAsync"/> but for the Basalt engine.
+	/// </summary>
+	public async Task<RuntimeActionResult> TestBasaltReadinessAsync(string modelDirectory, string basaltExecutablePath, int port, CancellationToken cancellationToken = default(CancellationToken))
+	{
+		if (string.IsNullOrWhiteSpace(basaltExecutablePath) || !File.Exists(basaltExecutablePath))
+		{
+			return new RuntimeActionResult
+			{
+				IsSuccess = false,
+				Status = "Basalt readiness failed",
+				Details = "Basalt executable not found at the configured path: " + (string.IsNullOrWhiteSpace(basaltExecutablePath) ? "(not set)" : basaltExecutablePath) + ". Set the Basalt installation path on the Servers tab, or install Basalt from the Environment tab."
+			};
+		}
+		if (string.IsNullOrWhiteSpace(modelDirectory) || !Directory.Exists(modelDirectory))
+		{
+			return new RuntimeActionResult
+			{
+				IsSuccess = false,
+				Status = "Basalt readiness failed",
+				Details = "Local model directory is missing or not accessible. Select a valid folder; local models can be added later."
+			};
+		}
+		if (port < 1 || port > 65535)
+		{
+			return new RuntimeActionResult
+			{
+				IsSuccess = false,
+				Status = "Basalt readiness failed",
+				Details = $"Invalid Port: {port}."
+			};
+		}
+		int localBackendPort = port + 1;
+		if (localBackendPort > 65535)
+		{
+			return new RuntimeActionResult
+			{
+				IsSuccess = false,
+				Status = "Basalt readiness failed",
+				Details = $"Port {port} cannot reserve its daemon port (private listen port for Basalt, usually Port+1)."
+			};
+		}
+		bool portIsOccupied = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any((IPEndPoint endpoint) => endpoint.Port == localBackendPort);
+		bool managedServerCanBeRestarted;
+		if (_managedLocalPort == localBackendPort)
+		{
+			Process localServerProcess = _localServerProcess;
+			managedServerCanBeRestarted = localServerProcess != null && !localServerProcess.HasExited;
+		}
+		else
+		{
+			managedServerCanBeRestarted = false;
+		}
+		if (portIsOccupied && !managedServerCanBeRestarted)
+		{
+			return new RuntimeActionResult
+			{
+				IsSuccess = false,
+				Status = "Basalt readiness blocked",
+				Details = $"Basalt is installed, but daemon port {localBackendPort} (private listen port for Basalt, usually Port+1) is already occupied by another listener. Choose a different Port or stop that listener before launching a model."
+			};
+		}
+		int basaltCount = 0;
+		try
+		{
+			basaltCount = Directory.GetFiles(modelDirectory, "*.basalt").Length;
+		}
+		catch
+		{
+		}
+		string folderNote = ((basaltCount == 0) ? ("The model folder '" + modelDirectory + "' is reachable but does not yet contain local models in its top level. Copy models there before creating a local profile.") : $"The model folder '{modelDirectory}' currently has {basaltCount} top-level local model(s).");
+		return new RuntimeActionResult
+		{
+			IsSuccess = true,
+			Status = "Basalt ready to mount a model",
+			Details = (managedServerCanBeRestarted ? $"Basalt at '{basaltExecutablePath}' is installed. AI-FluxMux already owns daemon port {localBackendPort} (private listen port for Basalt) behind Port {port} and can replace that Basalt when you launch a Model Profiles entry. {folderNote}" : $"Basalt at '{basaltExecutablePath}' is installed. Port {port} can use daemon port {localBackendPort} (private listen port for Basalt, usually Port+1). This check does not start Basalt or load a model. {folderNote}")
 		};
 	}
 
@@ -3926,6 +4129,30 @@ public sealed class FluxMuxRuntimeService
 			_unmanagedLocalEndpointPort = -1;
 			_localRequestOverlays.Clear();
 			ClearLocalRuntimeState("local-stop");
+			// Clear the stale context usage gauge so the UI doesn't show the previous
+			// model's token count after the switch. The new model starts with zero context.
+			try
+			{
+				if (File.Exists(_localContextUsagePath))
+				{
+					File.Delete(_localContextUsagePath);
+				}
+			}
+			catch
+			{
+				// Best-effort: a gauge-clear failure must not break the stop flow.
+			}
+			// Reset the generation speed tracker so the graph doesn't plot stale data
+			// from the previous model (e.g., basalt's tok/s/TTFT values bleeding into
+			// the next model's graph).
+			try
+			{
+				_gatewayHost?.ResetGenerationSpeedTracker();
+			}
+			catch
+			{
+				// Best-effort: a tracker-reset failure must not break the stop flow.
+			}
 			if (IsDualHotRouting() && IsCloudRouteActive())
 			{
 				DemoteLocalFromProxyState("local-stop");
@@ -3938,6 +4165,10 @@ public sealed class FluxMuxRuntimeService
 			{
 				await WaitForPortToCloseAsync(stoppedPort, CancellationToken.None, 4000);
 			}
+			// Wait for VRAM to be freed after the process is killed. Killing a process
+			// doesn't immediately release GPU memory — the driver takes a moment. This
+			// ensures the next model (Basalt or llama-server) has VRAM available.
+			await WaitForVramToFreeAsync();
 			return new RuntimeActionResult
 			{
 				IsSuccess = true,
@@ -4095,6 +4326,31 @@ public sealed class FluxMuxRuntimeService
 			};
 		}
 
+		// Clear the stale context usage gauge from the previous model before launching.
+		// The new model starts with zero context; the gauge should reflect that.
+		try
+		{
+			if (File.Exists(_localContextUsagePath))
+			{
+				File.Delete(_localContextUsagePath);
+			}
+		}
+		catch
+		{
+			// Best-effort: a gauge-clear failure must not break the launch.
+		}
+		// Reset the generation speed tracker so the graph doesn't plot stale data
+		// from the previous model. This is a safety net in case the stop path didn't
+		// run (e.g., the user launched a new model without stopping the old one first).
+		try
+		{
+			_gatewayHost?.ResetGenerationSpeedTracker();
+		}
+		catch
+		{
+			// Best-effort: a tracker-reset failure must not break the launch.
+		}
+
 		// Create the llama-server output log file at the start of the launch, so we can capture
 		// stderr/stdout even if the launch fails early (e.g., during the launch prep phase).
 		// The file is overwritten on each launch (new launch = new diagnosis).
@@ -4139,17 +4395,22 @@ public sealed class FluxMuxRuntimeService
 
 		int launchBudgetMs = GetLocalLaunchWarmupBudgetMs(selectedLocalModel, selectedVariant);
 		int estimatedLaunchMs = GetLocalLaunchEstimateMs(selectedLocalModel, selectedVariant);
-		string serverPath = ResolveLlamaServerPath();
+		string modelPath = ResolveModelPath(selectedLocalModel, modelDirectory);
+		// Resolve the engine purely from the model file extension: .basalt → Basalt, anything
+		// else (.gguf, .bin, etc.) → llama-server. No user-facing engine override — the server
+		// that opens is the one the model file needs.
+		bool useBasalt = BasaltEngineService.ResolveEngine(modelPath);
+		string engineName = useBasalt ? "Basalt" : "llama-server";
+		string serverPath = useBasalt ? BasaltEngineService.ResolveBasaltPath(root, _configPath) : ResolveLlamaServerPath();
 		if (!File.Exists(serverPath))
 		{
 			return new RuntimeActionResult
 			{
 				IsSuccess = false,
 				Status = "Local launch failed",
-				Details = "llama-server executable not found at resolved path: " + serverPath
+				Details = (useBasalt ? "basalt" : "llama-server") + " executable not found at resolved path: " + serverPath
 			};
 		}
-		string modelPath = ResolveModelPath(selectedLocalModel, modelDirectory);
 		if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath))
 		{
 			return new RuntimeActionResult
@@ -4242,17 +4503,17 @@ public sealed class FluxMuxRuntimeService
 					{
 						IsSuccess = true,
 						Status = "Local route ready",
-						Details = $"llama-server is already running {selectedLocalModel} / {FirstNonEmpty(selectedVariant, "(defaults)")}. The AI-FluxMux public endpoint replied in {reuseProbe.LatencyMs} ms."
+						Details = $"{engineName} is already running {selectedLocalModel} / {FirstNonEmpty(selectedVariant, "(defaults)")}. The AI-FluxMux public endpoint replied in {reuseProbe.LatencyMs} ms."
 					};
 				}
 				return new RuntimeActionResult
 				{
 					IsSuccess = true,
 					Status = LocalLaunchStatus.BackendReady,
-					Details = "llama-server is already running, but a short check on Port (the public AI-FluxMux address) did not succeed. " + FirstNonEmpty(reuseProbe.Details, "Port check failed.")
+					Details = $"{engineName} is already running, but a short check on Port (the public AI-FluxMux address) did not succeed. " + FirstNonEmpty(reuseProbe.Details, "Port check failed.")
 				};
 			}
-			WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "transitioning", "Preparing llama-server on the daemon port.", GetGatewayPid());
+			WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "transitioning", $"Preparing {engineName} on the daemon port.", GetGatewayPid());
 			if (await IsLlamaEndpointReadyAsync(localBackendPort, launchToken))
 			{
 				localServerProcess = _localServerProcess;
@@ -4302,7 +4563,10 @@ public sealed class FluxMuxRuntimeService
 		{
 			return prepResult;
 		}
-		string helpText = GetLlamaHelpText(serverPath);
+		// Basalt does not use a --help-driven arg builder, so skip the (potentially slow/failing)
+		// help-text retrieval when the engine is Basalt. helpText is only consumed by the
+		// llama-server arg builders.
+		string helpText = useBasalt ? string.Empty : GetLlamaHelpText(serverPath);
 		_lastLocalStderrTail = string.Empty;
 		JsonObject profile = (ResolveLocalProfile(root, selectedLocalModel, selectedVariant).DeepClone() as JsonObject) ?? new JsonObject();
 		ApplyRecommendedAutoLaunchSettings(profile, modelPath, selectedVariant);
@@ -4317,8 +4581,39 @@ public sealed class FluxMuxRuntimeService
 		string effectiveOffload = (gpuGuardrail.UseConservativeLocalLaunch ? "Auto" : configuredOffload);
 		ApplyVisionLaunchOverlay(profile, localVisionEnabled, localVisionProjectorPath, localVisionMaxImageEdge);
 		(bool Enabled, string ProjectorPath, int MaxImageEdge) vision = ResolveProfileVision(profile, modelPath);
+		// Basalt's .basalt file embeds the vision projector, so there is no separate mmproj file
+		// to find on disk. ResolveProfileVision gates Enabled on a projector being present, which
+		// is always false for a .basalt model and silently swallowed the "Images: Enable" toggle.
+		// For Basalt, vision is on whenever the profile says so — the engine just needs --vision.
+		if (useBasalt)
+		{
+			bool basaltVisionOn = GetString(profile, "LocalVisionEnabled").Equals("Enabled", StringComparison.OrdinalIgnoreCase);
+			vision = (Enabled: basaltVisionOn, ProjectorPath: vision.ProjectorPath, MaxImageEdge: vision.MaxImageEdge);
+		}
 		_managedLocalVisionEnabled = vision.Enabled;
 		_managedLocalContext = GetProfileInt(profile, "OverrideContext", 0);
+		// If OverrideContext is not explicitly set (0), fall back to the model's native
+		// context window so the gateway's blocking check uses the correct limit. Without
+		// this, a profile with no OverrideContext would report local_context=0 to the
+		// gateway, which either skips the check (if 0) or uses a stale value from a
+		// previous model (if the state file wasn't cleared).
+		if (_managedLocalContext <= 0)
+		{
+			try
+			{
+				var launchAdvice = GetLocalHardwareLaunchAdvice(
+					selectedLocalModel,
+					modelDirectory,
+					_managedLocalVisionEnabled,
+					vision.ProjectorPath,
+					vision.MaxImageEdge);
+				_managedLocalContext = launchAdvice.ModelMaxCtx > 0 ? launchAdvice.ModelMaxCtx : launchAdvice.ContextSafeDefault;
+			}
+			catch
+			{
+				_managedLocalContext = 0;
+			}
+		}
 		// Diagnostic: log the OverrideContext value so we can see if it's set too low (which would
 		// cause the gateway to report a smaller context window to Cline, triggering false
 		// "prompt already fills the window" blocks).
@@ -4362,14 +4657,47 @@ public sealed class FluxMuxRuntimeService
 		{
 			launchVramFootprintGiB = launchVramEstimateGiB;
 		}
-		List<string> args = BuildLocalServerArgs(modelPath, localBackendPort, profile, helpText, effectiveOffload, vision.Enabled, vision.ProjectorPath, vision.MaxImageEdge, launchVramTotalGiB, launchVramFootprintGiB);
-		_managedLocalMaxTokens = ReadIntArg(args, "-n");
-		List<string> multiGpuArgs = BuildMultiGpuArgs(helpText, effectiveOffload, gpuGuardrail.UseConservativeLocalLaunch, profile);
-		if (multiGpuArgs.Count > 0)
+		List<string> args;
+		string argString;
+		if (useBasalt)
 		{
-			args.AddRange(multiGpuArgs);
+			// Basalt is driven by a JSON config file, not a CLI arg string. Generate the config and
+			// the "serve --config <path> ..." arg string. The OpenAI-compatible API is identical to
+			// llama-server, so the rest of the launch (process mgmt, /v1/chat/completions, /props)
+			// works unchanged.
+			try
+			{
+				argString = BasaltEngineService.BuildBasaltArgs(
+					modelPath,
+					localBackendPort,
+					profile,
+					root,
+					_logDirectory,
+					vision.Enabled);
+			}
+			catch (BasaltEngineService.BasaltConfigException ex)
+			{
+				return new RuntimeActionResult
+				{
+					IsSuccess = false,
+					Status = "Local launch failed",
+					Details = "Basalt configuration error: " + ex.Message
+				};
+			}
+			args = new List<string>(argString.Split(' '));
+			_managedLocalMaxTokens = 0;
 		}
-		string argString = string.Join(" ", args.Select(QuoteArg));
+		else
+		{
+			args = BuildLocalServerArgs(modelPath, localBackendPort, profile, helpText, effectiveOffload, vision.Enabled, vision.ProjectorPath, vision.MaxImageEdge, launchVramTotalGiB, launchVramFootprintGiB);
+			_managedLocalMaxTokens = ReadIntArg(args, "-n");
+			List<string> multiGpuArgs = BuildMultiGpuArgs(helpText, effectiveOffload, gpuGuardrail.UseConservativeLocalLaunch, profile);
+			if (multiGpuArgs.Count > 0)
+			{
+				args.AddRange(multiGpuArgs);
+			}
+			argString = string.Join(" ", args.Select(QuoteArg));
+		}
 		LocalVramPressureAssessment launchVramWarning = LocalVramPressureAdvisor.Assess(
 			launchVramEstimateGiB,
 			launchVramFreeGiB,
@@ -4396,6 +4724,36 @@ public sealed class FluxMuxRuntimeService
 				settings["LastVramWarning"] = launchVramWarning.Message + variantHint;
 				settings["LastVramWarningUtc"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
 			});
+		}
+
+		// Cause-aware KV-headroom re-check (pre-launch). Compares the current free VRAM against
+		// the validate-time baseline and distinguishes two different causes:
+		//   1. External VRAM contention — free VRAM dropped significantly vs. validate time
+		//      (something else is using the GPU). Advice: close other GPU apps, then launch.
+		//   2. Intrinsic profile pressure — free VRAM is roughly the same as at validate time,
+		//      but still below the KV footprint (the profile itself is too big for this card).
+		//      Advice: lower the context, enable Flash Attention, or disable offload/RAM
+		//      extension. Closing apps won't help.
+		// This runs BEFORE the model loads, so the user can act on it (free VRAM, adjust the
+		// profile) and then launch cleanly — no restart needed.
+		string kvHeadroomWarning = CheckPreLaunchKvHeadroom(selectedLocalModel, selectedVariant, profile, launchVramFreeGiB);
+		if (!string.IsNullOrEmpty(kvHeadroomWarning))
+		{
+			TryUpdateLocalProfileSettings(selectedLocalModel, selectedVariant, settings =>
+			{
+				settings["LastKvHeadroomWarning"] = kvHeadroomWarning;
+				settings["LastKvHeadroomWarningUtc"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+			});
+		}
+
+		// Initialize the gateway's in-memory token-density ratio from the profile's validated
+		// value, so the live tokens/sec telemetry is calibrated from the start rather than from
+		// the default 1.0. This is a durable, memory-independent characteristic saved at validate
+		// time.
+		double validatedRatio = GetProfileDouble(profile, "ValidateTokenDensityRatio", 0);
+		if (validatedRatio > 0 && _gatewayHost is not null)
+		{
+			_gatewayHost.SetPromptTokenRatioFromProfile(validatedRatio);
 		}
 
 		// RAM overflow risk: warn if the model + KV cache footprint is likely to overflow into
@@ -4483,9 +4841,9 @@ public sealed class FluxMuxRuntimeService
 						port,
 						localBackendPort,
 						"transitioning",
-						"llama-server exited during startup; AI-FluxMux is waiting for the GPU, then trying once more.",
+						engineName + " exited during startup; AI-FluxMux is waiting for the GPU, then trying once more.",
 						GetGatewayPid());
-					progressReporter?.Invoke("AI-FluxMux is waiting for the GPU after llama-server stopped");
+					progressReporter?.Invoke("AI-FluxMux is waiting for the GPU after " + engineName + " stopped");
 					await SettleAfterFailedLocalStartupAsync(localBackendPort, launchToken);
 					_lastLocalStderrTail = string.Empty;
 					try
@@ -4500,12 +4858,12 @@ public sealed class FluxMuxRuntimeService
 				}
 
 				ClearLocalRuntimeState("local-exited-during-startup");
-				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "failed", "llama-server exited during startup.", GetGatewayPid());
+				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "failed", engineName + " exited during startup.", GetGatewayPid());
 				return new RuntimeActionResult
 				{
 					IsSuccess = false,
 					Status = "Local launch failed",
-					Details = "llama-server exited during startup." + (string.IsNullOrWhiteSpace(_lastLocalStderrTail) ? string.Empty : (" Last llama-server output: " + _lastLocalStderrTail))
+					Details = engineName + " exited during startup." + (string.IsNullOrWhiteSpace(_lastLocalStderrTail) ? string.Empty : (" Last " + engineName + " output: " + _lastLocalStderrTail))
 				};
 			}
 			if (await IsLlamaEndpointReadyAsync(localBackendPort, launchToken))
@@ -4516,7 +4874,7 @@ public sealed class FluxMuxRuntimeService
 				// for the model to finish loading instead of routing requests to a 503-
 				// returning llama-server. This prevents the concurrent 503 retry storm that
 				// occurs when the user submits replies while the model is still loading.
-				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "warming", "llama-server is responding on the daemon port; the model is still loading.", GetGatewayPid());
+				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "warming", $"{engineName} is responding on the daemon port; the model is still loading.", GetGatewayPid());
 				LogLaunchMonitor($"daemon port {localBackendPort} is up; setting local_phase=warming");
 				if (!modelLoadWaitActive)
 				{
@@ -4569,7 +4927,7 @@ public sealed class FluxMuxRuntimeService
 						var elapsedSinceFirstFail = (DateTime.UtcNow - publicProbeFirstFailUtc).TotalSeconds;
 						if (elapsedSinceFirstFail > 30)
 						{
-							WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "warming", "llama-server is responding on the daemon port; the public endpoint has been failing for over 30 seconds.");
+							WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "warming", $"{engineName} is responding on the daemon port; the public endpoint has been failing for over 30 seconds.");
 							WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "warming", probeDetails, GetGatewayPid());
 							return new RuntimeActionResult
 							{
@@ -4579,7 +4937,7 @@ public sealed class FluxMuxRuntimeService
 							};
 						}
 
-						WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "warming", "llama-server is responding on the daemon port; the local model is still loading.");
+						WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "warming", $"{engineName} is responding on the daemon port; the local model is still loading.");
 						WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "warming", probeDetails, GetGatewayPid());
 						consecutivePollFails++;
 						pollIntervalMs = consecutivePollFails >= 10 ? 2000 : 500;
@@ -4589,7 +4947,7 @@ public sealed class FluxMuxRuntimeService
 
 					modelLoadWaitActive = false;
 
-					WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "ready", "llama-server is responding on the daemon port; Port check failed.");
+					WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "ready", $"{engineName} is responding on the daemon port; Port check failed.");
 					WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "ready", probeDetails, GetGatewayPid());
 					return new RuntimeActionResult
 					{
@@ -4605,7 +4963,7 @@ public sealed class FluxMuxRuntimeService
 				pollIntervalMs = 500;
 				int readyMs = (int)Math.Min(2147483647L, launchStopwatch.ElapsedMilliseconds);
 				LogLaunchMonitor($"launch SUCCESS in {readyMs}ms; local_phase=ready");
-				WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "ready", "llama-server on the daemon port and Port are both responding.");
+				WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "ready", $"{engineName} on the daemon port and Port are both responding.");
 				_ = RecordTemplateTraitsAsync(modelPath, localBackendPort);
 				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "ready", "Port is ready.", GetGatewayPid());
 				SeedForwardCompactFromProfile(selectedLocalModel, selectedVariant);
@@ -4746,14 +5104,14 @@ public sealed class FluxMuxRuntimeService
 		{
 			IsSuccess = false,
 			Status = "Local launch timeout",
-			Details = "llama-server did not finish launching within its previous manual launch timeframe for this model profile (" + FormatDurationMs((estimatedLaunchMs > 0) ? estimatedLaunchMs : launchBudgetMs) + " observed baseline); VRAM availability or other conditions may have changed. " + (string.IsNullOrWhiteSpace(_lastLocalStderrTail) ? string.Empty : (" Last llama-server output: " + _lastLocalStderrTail))
+			Details = engineName + " did not finish launching within its previous manual launch timeframe for this model profile (" + FormatDurationMs((estimatedLaunchMs > 0) ? estimatedLaunchMs : launchBudgetMs) + " observed baseline); VRAM availability or other conditions may have changed. " + (string.IsNullOrWhiteSpace(_lastLocalStderrTail) ? string.Empty : (" Last " + engineName + " output: " + _lastLocalStderrTail))
 		};
 		}
 		return new RuntimeActionResult
 		{
 			IsSuccess = false,
 			Status = "Local launch failed",
-			Details = "llama-server exited during startup." + (string.IsNullOrWhiteSpace(_lastLocalStderrTail) ? string.Empty : (" Last llama-server output: " + _lastLocalStderrTail))
+			Details = engineName + " exited during startup." + (string.IsNullOrWhiteSpace(_lastLocalStderrTail) ? string.Empty : (" Last " + engineName + " output: " + _lastLocalStderrTail))
 		};
 		}
 		finally
@@ -5915,6 +6273,7 @@ public sealed class FluxMuxRuntimeService
 		out Process process)
 	{
 		progressReporter?.Invoke("AI-FluxMux is starting llama-server");
+		string serverDir = Path.GetDirectoryName(serverPath) ?? AppContext.BaseDirectory;
 		process = new Process
 		{
 			StartInfo = new ProcessStartInfo
@@ -5924,10 +6283,26 @@ public sealed class FluxMuxRuntimeService
 				RedirectStandardOutput = true,
 				RedirectStandardError = true,
 				UseShellExecute = false,
-				CreateNoWindow = true
+				CreateNoWindow = true,
+				// Set the working directory to the server's folder so that:
+				// - basalt.exe can find its serve/ Python module (it runs "python serve.server")
+				// - llama-server can find its config files and CUDA DLLs
+				WorkingDirectory = serverDir
 			},
 			EnableRaisingEvents = true
 		};
+		// For Basalt: set PYTHONPATH so the embedded Python can find the serve/ module.
+		// basalt.exe is a compiled binary that invokes "python.exe serve.server", and Python
+		// needs to know where to look for the serve/ module. The serve/ directory is in the
+		// same folder as basalt.exe.
+		if (BasaltEngineService.ResolveEngine(modelPath))
+		{
+			string existingPythonPath = Environment.GetEnvironmentVariable("PYTHONPATH") ?? string.Empty;
+			string newPythonPath = string.IsNullOrEmpty(existingPythonPath)
+				? serverDir
+				: serverDir + Path.PathSeparator + existingPythonPath;
+			process.StartInfo.Environment["PYTHONPATH"] = newPythonPath;
+		}
 		// Append the server path and args to the existing log file (created at the start of
 		// LaunchLocalAsync). This way, the log file captures the launch context even if the
 		// process fails to start.
@@ -6068,6 +6443,63 @@ public sealed class FluxMuxRuntimeService
 			catch
 			{
 			}
+		}
+	}
+
+	/// <summary>
+	/// Waits for GPU VRAM to be freed after a local model process is killed.
+	/// Killing a process doesn't immediately release GPU memory — the driver takes a
+	/// moment to reclaim it. This polls nvidia-smi (or falls back to a short delay)
+	/// until VRAM usage drops below a threshold, ensuring the next model has VRAM.
+	/// Works symmetrically for both llama-server and Basalt.
+	/// </summary>
+	private static async Task WaitForVramToFreeAsync(int timeoutMs = 10000, int pollMs = 500)
+	{
+		DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+		// Poll nvidia-smi for free VRAM. If nvidia-smi is unavailable, fall back to a
+		// fixed short delay (the driver usually reclaims VRAM within 2-3 seconds).
+		bool usedNvidiaSmi = false;
+		while (DateTime.UtcNow < deadline)
+		{
+			try
+			{
+				var process = new Process
+				{
+					StartInfo = new ProcessStartInfo
+					{
+						FileName = "nvidia-smi",
+						Arguments = "--query-gpu=memory.free --format=csv,noheader,nounits",
+						UseShellExecute = false,
+						CreateNoWindow = true,
+						RedirectStandardOutput = true
+					}
+				};
+				process.Start();
+				string output = process.StandardOutput.ReadToEnd().Trim();
+				process.WaitForExit(3000);
+				if (int.TryParse(output.Split('\n')[0].Trim(), out int freeMib))
+				{
+					usedNvidiaSmi = true;
+					// Consider VRAM "freed" when at least 80% of total is free (i.e. < 20% in use).
+					// This is a heuristic — the exact threshold depends on the GPU and other processes.
+					if (freeMib > 20000) // ~20 GB free is enough for most models
+					{
+						return;
+					}
+				}
+			}
+			catch
+			{
+				// nvidia-smi unavailable — fall through to the delay fallback.
+				break;
+			}
+			await Task.Delay(pollMs);
+		}
+		// Fallback: if nvidia-smi wasn't usable, wait a fixed short delay for the driver
+		// to reclaim VRAM.
+		if (!usedNvidiaSmi)
+		{
+			await Task.Delay(3000);
 		}
 	}
 
@@ -6849,11 +7281,33 @@ public sealed class FluxMuxRuntimeService
 		}
 		string chatParser = GetString(profile, "LocalChatParser");
 		string jinja = GetString(profile, "LocalJinja");
+
+		// Heuristic capability detection (29 Nov): derive tool-calling / reasoning / vision from the
+		// model's own GGUF header (architecture + tokenizer.chat_template) and filename, instead of
+		// relying only on hardcoded family names. The template is read in memory only (never to disk),
+		// so the live media_marker / raw chat_template can't self-poison the running server.
+		//
+		// The result is used as an ADDITIVE signal for --jinja: the previous name-based condition is
+		// kept (OR'd in) so the known models (Qwen 3.x, Inkling 2) can never regress, while an
+		// unrecognized model whose template declares tool calling still gets --jinja. When the
+		// heuristic falls back to safe defaults (or flags a missing tool-call marker) it raises a
+		// diagnostics warning that the heuristics may need updating.
+		ModelCapabilityProfile capability = DetectModelCapability(modelPath);
+		if (!string.IsNullOrWhiteSpace(capability.DiagnosticsNote))
+		{
+			CapabilityHeuristicWarning?.Invoke(capability.DiagnosticsNote);
+		}
+
+		bool jinjaFromName = IsQwen3Family(modelPath)
+			|| chatParser.Equals("Jinja", StringComparison.OrdinalIgnoreCase)
+			|| jinja.Equals("Enabled", StringComparison.OrdinalIgnoreCase);
+		bool jinjaFromHeuristic = capability.SupportsToolCalls;
 		if ((chatParser.Equals("No Jinja", StringComparison.OrdinalIgnoreCase) || jinja.Equals("Disabled", StringComparison.OrdinalIgnoreCase)) && SupportsArg(helpText, "--no-jinja"))
 		{
+			// An explicit user "No Jinja" / "Disabled" choice always wins over the heuristic.
 			list.Add("--no-jinja");
 		}
-		else if (SupportsArg(helpText, "--jinja") && (IsQwen3Family(modelPath) || chatParser.Equals("Jinja", StringComparison.OrdinalIgnoreCase) || jinja.Equals("Enabled", StringComparison.OrdinalIgnoreCase)))
+		else if (SupportsArg(helpText, "--jinja") && (jinjaFromName || jinjaFromHeuristic))
 		{
 			list.Add("--jinja");
 		}
@@ -6936,6 +7390,51 @@ public sealed class FluxMuxRuntimeService
 		// File-derived: any Qwen 3.x GGUF declares an architecture starting with "qwen3".
 		var info = GgufFileRole.Read(modelPathOrFile);
 		return info is not null && info.Architecture.Contains("qwen3", StringComparison.OrdinalIgnoreCase);
+	}
+
+	/// <summary>
+	/// Runs the heuristic capability detection for <paramref name="modelPath"/>, reading the model's
+	/// GGUF header (architecture + tokenizer.chat_template) from the cached shape. The chat template
+	/// is inspected in memory only and is never written to disk, so the live media_marker / raw
+	/// template can't self-poison the running llama-server session.
+	///
+	/// Best-effort: when the file can't be read (or has no template), the heuristic returns a safe
+	/// fallback profile whose <see cref="ModelCapabilityProfile.DiagnosticsNote"/> explains that the
+	/// heuristics may need updating.
+	/// </summary>
+	private ModelCapabilityProfile DetectModelCapability(string modelPath)
+	{
+		string architecture = string.Empty;
+		string chatTemplate = string.Empty;
+		GgufModelShape? shape = TryReadGgufModelShape(modelPath);
+		if (shape is not null)
+		{
+			architecture = shape.Architecture;
+			chatTemplate = shape.ChatTemplate;
+		}
+
+		return ModelCapabilityHeuristic.Detect(modelPath, architecture, chatTemplate);
+	}
+
+	/// <summary>
+	/// Public entry point for the heuristic capability detection, usable by other services (e.g. the
+	/// Environment-tab capability table). Reads the model's GGUF header (architecture +
+	/// tokenizer.chat_template) in memory only and returns the detected capability profile. The raw
+	/// template is never written to disk, so the live media_marker can't self-poison the server.
+	/// Best-effort: returns a safe fallback profile when the file can't be read.
+	/// </summary>
+	public static ModelCapabilityProfile DetectModelCapabilities(string modelPath)
+	{
+		string architecture = string.Empty;
+		string chatTemplate = string.Empty;
+		GgufModelShape? shape = TryReadGgufModelShape(modelPath);
+		if (shape is not null)
+		{
+			architecture = shape.Architecture;
+			chatTemplate = shape.ChatTemplate;
+		}
+
+		return ModelCapabilityHeuristic.Detect(modelPath, architecture, chatTemplate);
 	}
 
 	public static string RecommendStoredChatTemplate(string modelPathOrFile)
@@ -7795,6 +8294,13 @@ public sealed class FluxMuxRuntimeService
 	/// After a model loads, records what its chat template says (llama-server /props: thinking
 	/// markers, effort levels) under the model file, so the wizard knows it before the next load.
 	/// Best-effort.
+	///
+	/// SAFETY: only the DERIVED traits are persisted, never the raw /props payload. llama-server
+	/// launched with vision (--mmproj) embeds a live "media_marker" ("<__media_...__>") and the raw
+	/// "chat_template" in /props; if that payload were ever written to a file inside the workspace
+	/// and later read back and echoed to the same running server session, the server would see its
+	/// own live marker, expect an image attachment, and reject the request. StripPoisonFields is a
+	/// defense-in-depth guard so even a future change to the record shape cannot persist those fields.
 	/// </summary>
 	private async Task RecordTemplateTraitsAsync(string modelPath, int port)
 	{
@@ -7818,12 +8324,61 @@ public sealed class FluxMuxRuntimeService
 					["effortLevels"] = new JsonArray(traits.EffortLevels.Select(level => (JsonNode?)JsonValue.Create(level)).ToArray()),
 					["updatedUtc"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
 				};
+				StripPoisonFields(store);
 				File.WriteAllText(ModelTemplateTraitsPath, store.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
 			}
 		}
 		catch
 		{
 			// Recording is best-effort; the gateway reads /props itself when it serves the model.
+		}
+	}
+
+	/// <summary>
+	/// Removes parser-breaking / self-poisoning fields from a JSON object before it is written to a
+	/// file inside the workspace: the raw llama-server "chat_template" and "media_marker" keys, and
+	/// any string value containing a live media marker ("<__media_...__>"). Recurses into nested
+	/// objects/arrays. This guarantees a persisted state/cache file can never carry the payload that
+	/// makes the running llama-server reject a request when the agent reads the file back.
+	/// </summary>
+	private static void StripPoisonFields(JsonNode? node)
+	{
+		if (node is null)
+		{
+			return;
+		}
+
+		if (node is JsonObject obj)
+		{
+			var doomed = new List<string>();
+			foreach (var (key, value) in obj)
+			{
+				if (key is "chat_template" or "media_marker" or "chat_template_caps")
+				{
+					doomed.Add(key);
+					continue;
+				}
+
+				if (value is JsonValue jv && jv.TryGetValue<string>(out var s) && s.Contains("__media_", StringComparison.Ordinal))
+				{
+					doomed.Add(key);
+					continue;
+				}
+
+				StripPoisonFields(value);
+			}
+
+			foreach (var key in doomed)
+			{
+				obj.Remove(key);
+			}
+		}
+		else if (node is JsonArray arr)
+		{
+			foreach (var item in arr)
+			{
+				StripPoisonFields(item);
+			}
 		}
 	}
 
@@ -7923,7 +8478,11 @@ public sealed class FluxMuxRuntimeService
 		{
 			profile["OverrideContext"] = localHardwareLaunchAdvice.ContextSafeDefault.ToString(CultureInfo.InvariantCulture);
 		}
-		if (isDefaultVariant || IsAutoOrMissing(profile, "LocalGpuOffloadMode"))
+		// Only override the GPU offload mode when the user did NOT explicitly set it. An explicit
+		// "GPU only" / "GPU + CPU" / "CPU only" choice is respected even on the default variant, so a
+		// user who knows their hardware (e.g. a MoE model that fits fully in VRAM) is not silently
+		// demoted to "GPU + CPU" by the hardware advice.
+		if (IsAutoOrMissing(profile, "LocalGpuOffloadMode"))
 		{
 			profile["LocalGpuOffloadMode"] = localHardwareLaunchAdvice.OffloadMode;
 			if (localHardwareLaunchAdvice.OffloadMode.Equals("GPU + CPU", StringComparison.OrdinalIgnoreCase) && IsAutoOrMissing(profile, "GpuLayers"))
@@ -7931,15 +8490,9 @@ public sealed class FluxMuxRuntimeService
 				profile["GpuLayers"] = localHardwareLaunchAdvice.GpuLayers;
 			}
 		}
-		else if (isDefaultVariant && GetString(profile, "LocalGpuOffloadMode").Equals("GPU only", StringComparison.OrdinalIgnoreCase) && !localHardwareLaunchAdvice.OffloadMode.Equals("GPU only", StringComparison.OrdinalIgnoreCase))
-		{
-			profile["LocalGpuOffloadMode"] = localHardwareLaunchAdvice.OffloadMode;
-			if (IsAutoOrMissing(profile, "GpuLayers"))
-			{
-				profile["GpuLayers"] = localHardwareLaunchAdvice.GpuLayers;
-			}
-		}
-		if (isDefaultVariant || IsAutoOrMissing(profile, "LocalSpecType"))
+		// Respect an explicit user choice of speculative-decode type (e.g. "Disabled" for a model
+		// without MTP heads, where ngram-simple is slower than none). Only fill in when Auto/missing.
+		if (IsAutoOrMissing(profile, "LocalSpecType"))
 		{
 			profile["LocalSpecType"] = localHardwareLaunchAdvice.SpecType;
 		}
@@ -8013,6 +8566,14 @@ public sealed class FluxMuxRuntimeService
 		var drafter = FindDrafterFor(modelPath);
 		bool hybridKv = (ggufModelShape?.HasSsm ?? false) || IsHybridLinearAttentionArchitecture(ggufModelShape);
 		int reportedCtx = ((ggufModelShape != null && ggufModelShape.ContextLength > 0) ? ggufModelShape.ContextLength : 0);
+        // For Basalt models the .basalt file embeds the source GGUF metadata in its "meta" section
+        // (e.g. "inkling2.context_length"). That is the model-agnostic source of truth for the
+        // context limit — different Basalt models have different limits (262,144 to 1,048,576).
+        if (reportedCtx <= 0 &&
+            string.Equals(Path.GetExtension(modelPath), ".basalt", StringComparison.OrdinalIgnoreCase))
+        {
+            reportedCtx = BasaltEngineService.ReadBasaltMaxContext(modelPath);
+        }
 		int modelMaxCtx = LocalVramFootprintEstimate.AdviseModelMaxContext(reportedCtx);
 		// The model's TRUE native trained window (from the GGUF), used for YaRN extension
 		// comparisons. AdviseModelMaxContext caps at the editor max, which would make
@@ -8221,7 +8782,7 @@ public sealed class FluxMuxRuntimeService
 		return fallbackKvGb * hybridKvScale;
 	}
 
-	private GgufModelShape? TryReadGgufModelShape(string modelPath)
+	private static GgufModelShape? TryReadGgufModelShape(string modelPath)
 	{
 		if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath))
 		{
@@ -8280,6 +8841,7 @@ public sealed class FluxMuxRuntimeService
 			double? samplingTemperature = null;
 			int nextnPredictLayers = 0;
 			bool hasSsm = false;
+			string chatTemplate = string.Empty;
 			for (ulong metadataIndex = 0uL; metadataIndex < metadataCount; metadataIndex++)
 			{
 				string keyName = ReadGgufString(binaryReader);
@@ -8288,6 +8850,14 @@ public sealed class FluxMuxRuntimeService
 				if (keyName.Equals("general.architecture", StringComparison.Ordinal))
 				{
 					architecture = ReadGgufValueAsString(binaryReader, type);
+				}
+				// The model's own Jinja chat template (29 Nov): read in memory for capability
+				// heuristics. Cached in memory only (never written to disk), so the raw template /
+				// live media_marker never reach the workspace where the coding agent could read it
+				// back and self-poison the running llama-server session.
+				else if (keyName.Equals("tokenizer.chat_template", StringComparison.Ordinal))
+				{
+					chatTemplate = ReadGgufValueAsString(binaryReader, type);
 				}
 				// Per-layer arrays (28 Nov): Inkling 2 gives head counts per layer and a sliding-window
 				// flag per layer. Read as scalars they were skipped, the head count stayed 0, and the
@@ -8393,7 +8963,8 @@ public sealed class FluxMuxRuntimeService
 				HasSsm = hasSsm,
 				LoopEnd = loopEnd,
 				FileLength = fileInfo.Length,
-				LastWriteUtc = fileInfo.LastWriteTimeUtc
+				LastWriteUtc = fileInfo.LastWriteTimeUtc,
+				ChatTemplate = chatTemplate
 			};
 			lock (_ggufShapeLock)
 			{
@@ -9120,6 +9691,84 @@ public sealed class FluxMuxRuntimeService
 			settings["MeasuredVramUpdatedUtc"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
 			settings["MeasuredVramImagesOn"] = imagesOn;
 		});
+	}
+
+	/// <summary>
+	/// Pre-launch, cause-aware KV-headroom re-check. Compares the current free VRAM against the
+	/// validate-time baseline and distinguishes two different causes, giving different advice for
+	/// each:
+	///   1. External VRAM contention — free VRAM dropped significantly vs. validate time
+	///      (something else is using the GPU). Advice: close other GPU apps, then launch.
+	///   2. Intrinsic profile pressure — free VRAM is roughly the same as at validate time, but
+	///      still below the KV footprint (the profile itself is too big for this card). Advice:
+	///      lower the context, enable Flash Attention, or disable offload/RAM extension. Closing
+	///      apps won't help.
+	/// Returns an empty string when no warning is needed.
+	/// </summary>
+	private string CheckPreLaunchKvHeadroom(string model, string variant, JsonObject profile, double currentFreeGiB)
+	{
+		try
+		{
+			if (currentFreeGiB <= 0)
+			{
+				return string.Empty;
+			}
+
+			double validateFreeGiB = GetProfileDouble(profile, "ValidateVramFreeGiB", 0);
+			double measuredKvGiB = GetProfileDouble(profile, "MeasuredVramGiB", 0);
+
+			// If there's no validate-time baseline, fall back to a simple check: is the free VRAM
+			// below the measured KV footprint? If so, it's intrinsic profile pressure.
+			if (validateFreeGiB <= 0)
+			{
+				if (measuredKvGiB > 0 && currentFreeGiB < measuredKvGiB)
+				{
+					return FormatIntrinsicPressureWarning(model, variant, currentFreeGiB, measuredKvGiB, validateFreeGiB);
+				}
+
+				return string.Empty;
+			}
+
+			// Free VRAM dropped significantly vs. validate time → external contention.
+			bool droppedSignificantly = currentFreeGiB < validateFreeGiB * 0.5;
+			if (droppedSignificantly)
+			{
+				return FormatExternalContentionWarning(model, variant, currentFreeGiB, validateFreeGiB, measuredKvGiB);
+			}
+
+			// Free VRAM is roughly the same as at validate time, but still below the KV footprint
+			// → intrinsic profile pressure (the profile is too big for this card, not a
+			// contention issue).
+			if (measuredKvGiB > 0 && currentFreeGiB < measuredKvGiB)
+			{
+				return FormatIntrinsicPressureWarning(model, variant, currentFreeGiB, measuredKvGiB, validateFreeGiB);
+			}
+
+			return string.Empty;
+		}
+		catch
+		{
+			// Best-effort: a headroom-check failure must not break the launch.
+			return string.Empty;
+		}
+	}
+
+	private static string FormatExternalContentionWarning(string model, string variant, double currentFreeGiB, double validateFreeGiB, double measuredKvGiB)
+	{
+		string kvHint = measuredKvGiB > 0 ? $" (measured KV footprint: {measuredKvGiB:0.#} GiB)" : string.Empty;
+		return $"KV headroom: free VRAM dropped from {validateFreeGiB:0.#} GiB at validate time to {currentFreeGiB:0.#} GiB now{kvHint}. " +
+			"Something else is using the GPU. Close other GPU apps, then launch. " +
+			"If you already assign apps to the iGPU, check for dGPU processes (browsers with hardware acceleration, video editors, etc.).";
+	}
+
+	private static string FormatIntrinsicPressureWarning(string model, string variant, double currentFreeGiB, double measuredKvGiB, double validateFreeGiB)
+	{
+		string baselineHint = validateFreeGiB > 0
+			? $" (free VRAM is roughly the same as at validate time: {validateFreeGiB:0.#} GiB, so this is not a contention issue)"
+			: string.Empty;
+		return $"KV headroom: free VRAM ({currentFreeGiB:0.#} GiB) is below the measured KV footprint ({measuredKvGiB:0.#} GiB){baselineHint}. " +
+			"This profile's context is too large for the available VRAM. Lower the context, enable Flash Attention, " +
+			"or disable GPU+CPU offload / RAM extension. Closing other apps will not help.";
 	}
 
 	private void TryUpdateLocalProfileSettings(string model, string variant, Action<JsonObject> update)
@@ -11241,6 +11890,17 @@ private List<GpuProcessUse> CollectGpuProcessUses()
 				{
 					root["served_tokens"] = previous["served_tokens"]?.DeepClone();
 					root["served_utc"] = previous["served_utc"]?.DeepClone();
+				}
+				// Preserve the last measured prompt_tokens across a launch (prompt 0) event when the
+				// model and context are unchanged. This keeps the accurate value available for the
+				// pre-switch context warning after a restart, instead of falling back to the
+				// over-estimating chars/4 heuristic.
+				if (promptTokens == 0
+					&& string.Equals(previous["model"]?.ToString() ?? string.Empty, model ?? string.Empty, StringComparison.Ordinal)
+					&& ParseInt(previous["context_limit"]?.ToString() ?? string.Empty, 0) == contextLimit
+					&& ParseInt(previous["prompt_tokens"]?.ToString() ?? string.Empty, 0) > 0)
+				{
+					root["prompt_tokens"] = previous["prompt_tokens"]?.DeepClone();
 				}
 				File.WriteAllText(_localContextUsagePath, root.ToJsonString(new JsonSerializerOptions
 				{

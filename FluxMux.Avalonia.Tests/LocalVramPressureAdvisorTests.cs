@@ -157,6 +157,44 @@ public sealed class LocalVramPressureAdvisorTests
     }
 
     [Fact]
+    public void Assess_unloaded_profile_with_measured_fit_skips_warning_on_resume_after_restart()
+    {
+        // Regression: resuming a chat after a FluxMux restart used to show a spurious VRAM
+        // warning because the profile was not yet loaded (profileCurrentlyLoaded: false), so the
+        // measured-VRAM suppression did not fire and the full-context estimate was compared
+        // against the current free VRAM. The measured value is a persisted, reliable signal that
+        // the profile fits, so it must suppress the warning even when the profile is not loaded.
+        var assessment = LocalVramPressureAdvisor.Assess(
+            footprintGiB: 31.0,
+            freeGiB: 4.0,
+            totalGiB: 31.8,
+            offloadMode: "GPU + CPU",
+            imagesOn: false,
+            profileCurrentlyLoaded: false,
+            measuredGiB: 31.19);
+
+        Assert.False(assessment.ShowWarning);
+        Assert.Equal(string.Empty, assessment.Message);
+    }
+
+    [Fact]
+    public void Assess_unloaded_profile_with_measured_too_large_still_warns()
+    {
+        // A measured value that exceeds the card's total VRAM (minus headroom) is not a valid
+        // "it fits" signal, so the warning must still show.
+        var assessment = LocalVramPressureAdvisor.Assess(
+            footprintGiB: 31.0,
+            freeGiB: 4.0,
+            totalGiB: 31.8,
+            offloadMode: "GPU + CPU",
+            imagesOn: false,
+            profileCurrentlyLoaded: false,
+            measuredGiB: 31.5);
+
+        Assert.True(assessment.ShowWarning);
+    }
+
+    [Fact]
     public void FormatMeasuredFootnote_includes_delta_and_timestamp()
     {
         var text = LocalVramPressureAdvisor.FormatMeasuredFootnote(14.2, new DateTimeOffset(2026, 9, 1, 12, 0, 0, TimeSpan.Zero));

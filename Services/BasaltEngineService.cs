@@ -1,0 +1,459 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text.Json.Nodes;
+
+namespace FluxMux.Avalonia.Services
+{
+	/// <summary>
+	/// Basalt engine support. Basalt (https://basalt.jgulfo.com, github.com/jesdga95/basalt) is a
+	/// fast local inference engine for NVIDIA Blackwell GPUs that exposes the same OpenAI- and
+	/// Anthropic-compatible HTTP API as llama-server. Because the API surface is identical, the rest
+	/// of AI-FluxMux (chat, routing, context management, updater) works unchanged; only the process
+	/// launch differs.
+	///
+	/// Unlike llama-server (driven by a long CLI arg string), Basalt is driven by a JSON config file:
+	///   bin/basalt serve --config basalt_config.json
+	///
+	/// Config schema (version 2):
+	///   {
+	///     "version": 2,
+	///     "models": [ { "model": "path/to/model.basalt", "gpu": "0", "kv": "int8" } ],
+	///     "engine": { "resident-experts": true },
+	///     "server": { "port": 8080 }
+	///   }
+	///
+	/// Additional CLI flags (passed after --config):
+	///   --max-context N      context length (up to 1048576)
+	///   --kv fp8|int8|bf16   KV cache precision
+	///   --vision dynamic     dynamic vision (no VRAM held at rest)
+	///   --spec 1             turn the DSpark drafter OFF (on by default)
+	/// </summary>
+	public static class BasaltEngineService
+	{
+		/// <summary>The engine identifier for Basalt (used in error messages and config keys).</summary>
+		public const string EngineId = "basalt";
+
+		/// <summary>
+		/// True when the configured engine is Basalt. Defaults to false (llama-server) when the key
+		/// is missing, so existing installs are unaffected.
+		/// </summary>
+		/// <summary>
+		/// Resolves which engine to use for a given model file. The engine is determined purely by
+		/// the model file extension: ".basalt" → Basalt, anything else (".gguf", ".bin", etc.) →
+		/// llama-server. This lets mixed profiles (some .gguf, some .basalt) work without any
+		/// user-facing engine selection — the server that opens is the one the model file needs.
+		/// </summary>
+		public static bool ResolveEngine(string modelPath)
+		{
+			string ext = Path.GetExtension(modelPath ?? string.Empty);
+			return string.Equals(ext, ".basalt", StringComparison.OrdinalIgnoreCase);
+		}
+
+		/// <summary>
+		/// Reads the model's native context length from a .basalt file's embedded GGUF metadata.
+		/// The .basalt file has a 64 KiB header (magic "BASALTMF", version 2) followed by a table of
+		/// named sections. The "meta" section holds JSON with a "gguf_kv" object containing the source
+		/// GGUF metadata, including "n_ctx" (the model's trained context window). This is the
+		/// model-agnostic source of truth for the max context — different Basalt models have different
+		/// limits (262,144 to 1,048,576), so we read it from the file rather than hardcoding.
+		/// Returns 0 when the file can't be read or the metadata is missing.
+		/// </summary>
+		public static int ReadBasaltMaxContext(string modelPath)
+		{
+			if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath))
+			{
+				System.Diagnostics.Debug.WriteLine($"[Basalt] ReadBasaltMaxContext: no file at {modelPath}");
+				return 0;
+			}
+
+			try
+			{
+				using var fs = new FileStream(modelPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+				var header = new byte[64];
+				if (fs.Read(header, 0, 64) != 64)
+				{
+					System.Diagnostics.Debug.WriteLine($"[Basalt] ReadBasaltMaxContext: short read on {modelPath}");
+					return 0;
+				}
+
+				// Verify magic: "BASALTMF"
+				if (header[0] != (byte)'B' || header[1] != (byte)'A' || header[2] != (byte)'S' ||
+				    header[3] != (byte)'A' || header[4] != (byte)'L' || header[5] != (byte)'T' ||
+				    header[6] != (byte)'M' || header[7] != (byte)'F')
+				{
+					return 0;
+				}
+
+				// n_sections is at offset 12 (after magic[8] + version[4])
+				int nSections = BitConverter.ToInt32(header, 12);
+				if (nSections <= 0 || nSections > 511)
+				{
+					return 0;
+				}
+
+				// Each SectionEntry is 128 bytes: name[64] + offset[8] + bytes[8] + sha256[32] + reserved[16]
+				// The section table starts at offset 64 (after the FileHeader).
+				const int entrySize = 128;
+				int tableBytes = nSections * entrySize;
+				if (tableBytes > 64 * 1024)
+				{
+					return 0;
+				}
+
+				var table = new byte[tableBytes];
+				int read = 0;
+				fs.Seek(64, SeekOrigin.Begin);
+				while (read < tableBytes)
+				{
+					int n = fs.Read(table, read, tableBytes - read);
+					if (n <= 0)
+					{
+						break;
+					}
+					read += n;
+				}
+
+				// Find the "meta" section
+				int metaOffset = -1;
+				int metaBytes = -1;
+				for (int i = 0; i < nSections; i++)
+				{
+					int entryStart = i * entrySize;
+					// name is the first 64 bytes (NUL-padded)
+					int nameEnd = entryStart;
+					while (nameEnd < entryStart + 64 && table[nameEnd] != 0)
+					{
+						nameEnd++;
+					}
+					string name = System.Text.Encoding.UTF8.GetString(table, entryStart, nameEnd - entryStart);
+					if (name == "meta")
+					{
+						metaOffset = (int)BitConverter.ToInt64(table, entryStart + 64);
+						metaBytes = (int)BitConverter.ToInt64(table, entryStart + 72);
+						break;
+					}
+				}
+
+				if (metaOffset < 0 || metaBytes <= 0)
+				{
+					return 0;
+				}
+
+				// Read the meta section
+				var metaBuf = new byte[metaBytes];
+				fs.Seek(metaOffset, SeekOrigin.Begin);
+				int metaRead = 0;
+				while (metaRead < metaBytes)
+				{
+					int n = fs.Read(metaBuf, metaRead, metaBytes - metaRead);
+					if (n <= 0)
+					{
+						break;
+					}
+					metaRead += n;
+				}
+
+				string metaJson = System.Text.Encoding.UTF8.GetString(metaBuf, 0, metaRead);
+				var metaNode = JsonNode.Parse(metaJson);
+				if (metaNode is not JsonObject metaObj)
+				{
+					return 0;
+				}
+
+				// The context length is in gguf_kv. Basalt models use a model-prefixed key
+				// (e.g. "inkling2.context_length"), but some may use the standard "n_ctx" or
+				// "context_length". Check all three, preferring the model-prefixed key.
+				if (metaObj["gguf_kv"] is JsonObject ggufKv)
+				{
+					// 1. Standard keys first (n_ctx, context_length)
+					if (ggufKv["n_ctx"] is JsonValue ctxVal && ctxVal.TryGetValue(out int ctx))
+					{
+						return ctx > 0 ? ctx : 0;
+					}
+					if (ggufKv["context_length"] is JsonValue ctxLenVal && ctxLenVal.TryGetValue(out int ctxLen))
+					{
+						return ctxLen > 0 ? ctxLen : 0;
+					}
+
+					// 2. Model-prefixed key (e.g. "inkling2.context_length", "flash-next.context_length")
+					// Scan all keys for one ending in ".context_length" or ".n_ctx".
+					foreach (var kvp in ggufKv)
+					{
+						if (kvp.Value is not JsonValue val)
+						{
+							continue;
+						}
+						string key = kvp.Key ?? string.Empty;
+						if ((key.EndsWith(".context_length", StringComparison.OrdinalIgnoreCase) ||
+						     key.EndsWith(".n_ctx", StringComparison.OrdinalIgnoreCase)) &&
+						    val.TryGetValue(out int modelCtx))
+						{
+							System.Diagnostics.Debug.WriteLine($"[Basalt] ReadBasaltMaxContext: found " + key + " = " + modelCtx + " in " + modelPath);
+                    return modelCtx > 0 ? modelCtx : 0;
+						}
+					}
+				}
+
+				return 0;
+			}
+			catch
+			{
+				return 0;
+			}
+		}
+
+		/// <summary>
+		/// Resolves the basalt.exe path. A configured path wins, then a search of the standard
+		/// locations, then a sensible default.
+		/// </summary>
+		public static string ResolveBasaltPath(JsonObject root, string configPath)
+		{
+			string configuredPath = ReadString(root, "BasaltExecutablePath");
+			if (!string.IsNullOrWhiteSpace(configuredPath) && File.Exists(configuredPath))
+			{
+				return Path.GetFullPath(configuredPath);
+			}
+
+			string configDir = Path.GetDirectoryName(configPath) ?? AppContext.BaseDirectory;
+			string configParent = Directory.GetParent(configDir)?.FullName ?? configDir;
+			string path = Directory.GetParent(configParent)?.FullName ?? configParent;
+
+			var candidates = new List<string>();
+			if (!string.IsNullOrWhiteSpace(configuredPath))
+			{
+				string? dir = Path.GetDirectoryName(configuredPath);
+				if (!string.IsNullOrWhiteSpace(dir))
+				{
+					candidates.Add(Path.Combine(dir, "basalt.exe"));
+				}
+			}
+			candidates.Add(Path.Combine(path, "basalt", "basalt.exe"));
+			candidates.Add(Path.Combine(path, "basalt.exe"));
+			candidates.Add(Path.Combine(configDir, "basalt.exe"));
+
+			foreach (string candidate in candidates)
+			{
+				if (File.Exists(candidate))
+				{
+					return Path.GetFullPath(candidate);
+				}
+			}
+
+			return Path.Combine(path, "basalt", "basalt.exe");
+		}
+
+		/// <summary>
+		/// Generates a Basalt config file and returns the CLI arg string to launch the server.
+		/// The config file is written to the log directory (outside the agent workspace) so it is
+		/// never indexed by a coding agent.
+		///
+		/// Returns the arg string (e.g. "serve --config &lt;path&gt; --max-context 262144 --kv int8").
+		/// Throws <see cref="BasaltConfigException"/> when the model file is missing or unusable.
+		/// </summary>
+		public static string BuildBasaltArgs(
+			string modelPath,
+			int port,
+			JsonObject profile,
+			JsonObject root,
+			string logDirectory,
+			bool visionEnabled)
+		{
+			if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath))
+			{
+				throw new BasaltConfigException("Basalt model file not found: " + modelPath);
+			}
+
+			// Basalt models are single .basalt files. A .gguf is a llama-server model and cannot be
+			// loaded by Basalt — fail fast with a clear message.
+			if (!modelPath.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase))
+			{
+				throw new BasaltConfigException(
+					"Basalt requires a .basalt model file, but the selected model is: " +
+					Path.GetFileName(modelPath) +
+					" (a .gguf is for llama-server). Download a Basalt pack (e.g. from Hugging Face) " +
+					"and select it.");
+			}
+
+			string kv = NormalizeKv(ReadString(profile, "LocalKvCacheTypeK"));
+			string gpu = ReadString(profile, "LocalMainGpu");
+			if (string.IsNullOrWhiteSpace(gpu) || gpu.Equals("Auto", StringComparison.OrdinalIgnoreCase))
+			{
+				gpu = "0";
+			}
+
+			bool residentExperts = ReadBool(profile, "BasaltResidentExperts", fallback: true);
+			bool mmapExperts = ReadBool(profile, "BasaltMmapExperts", fallback: false);
+			int maxContext = ReadInt(profile, "OverrideContext", fallback: 262144);
+			bool specOn = ReadBool(profile, "BasaltSpec", fallback: true);
+
+			// NOTE: no auto-enable of mmap-experts here. Basalt already keeps the routed experts
+			// on the card and spills only the least-routed ones to system RAM when the context
+			// needs the room (the model card's "experts spilled to RAM as needed"). Forcing the
+			// whole model through the OS page cache with --mmap-experts is far slower than that,
+			// and the old "model file > 70% of free RAM" heuristic fired for nearly every large
+			// model, silently dropping throughput well below the benchmark's "every expert on the
+			// card" numbers. mmap-experts is now opt-in via the profile only.
+
+			// Write the config to the log directory (runtime state, not part of the workspace).
+			string configPath = Path.Combine(logDirectory, "basalt_config.json");
+			var config = new JsonObject
+			{
+				["version"] = 2,
+				["models"] = new JsonArray
+				{
+					new JsonObject
+					{
+						["model"] = modelPath,
+						["gpu"] = gpu,
+						["kv"] = kv,
+						["max-context"] = maxContext
+					}
+				},
+				["engine"] = new JsonObject
+				{
+					["resident-experts"] = residentExperts,
+					["mmap-experts"] = mmapExperts
+				},
+				["server"] = new JsonObject
+				{
+					["port"] = port
+				}
+			};
+			File.WriteAllText(configPath, config.ToJsonString());
+
+			var args = new List<string> { "serve", "--config", configPath };
+
+			// Pass the .venv Python explicitly so basalt.exe uses the virtual environment
+			// that has the serve/ and tools/ modules installed. Without this, basalt.exe
+			// falls back to python3 (which on Windows is often a Microsoft Store stub) and
+			// can't find the serve/ module.
+			string basaltDir = Path.GetDirectoryName(ResolveBasaltPath(root, configPath: null)) ?? string.Empty;
+			string venvPython = Path.Combine(basaltDir, ".venv", "Scripts", "python.exe");
+			if (!string.IsNullOrWhiteSpace(basaltDir) && File.Exists(venvPython))
+			{
+				args.Add("--python");
+				args.Add(venvPython);
+			}
+
+			if (mmapExperts)
+			{
+				args.Add("--mmap-experts");
+			}
+			if (maxContext > 0)
+			{
+				args.Add("--max-context");
+				args.Add(maxContext.ToString(CultureInfo.InvariantCulture));
+			}
+			if (visionEnabled)
+			{
+				// Basalt's .basalt file already embeds the vision projector, so --vision dynamic
+				// is the complete way to enable images (no separate mmproj file, unlike
+				// llama-server). This is what makes the profile editor's "Images: Enable"
+				// toggle actually take effect on .basalt models.
+				args.Add("--vision");
+				args.Add("dynamic");
+			}
+			if (!specOn)
+			{
+				args.Add("--spec");
+				args.Add("1");
+			}
+
+			return string.Join(" ", args);
+		}
+
+		private static string NormalizeKv(string raw)
+		{
+			// Basalt accepts "int8", "fp8", "bf16". Map llama-style KV types to the nearest Basalt one.
+			switch (raw.Trim().ToLowerInvariant())
+			{
+				case "fp8":
+				case "q8_0":
+				case "q8_1":
+					return "fp8";
+				case "int8":
+					return "int8";
+				case "bf16":
+				case "f16":
+					return "bf16";
+				default:
+					// int8 is the safe default (smaller than bf16, more accurate than fp8).
+					return "int8";
+			}
+		}
+
+		private static string ReadString(JsonObject root, string key)
+		{
+			if (root is null || string.IsNullOrWhiteSpace(key))
+			{
+				return string.Empty;
+			}
+			try
+			{
+				if (root[key] is not JsonNode node)
+				{
+					return string.Empty;
+				}
+				if (node is JsonValue)
+				{
+					try
+					{
+						return node.GetValue<string>()?.Trim() ?? string.Empty;
+					}
+					catch
+					{
+						return string.Empty;
+					}
+				}
+				return string.Empty;
+			}
+			catch
+			{
+				return string.Empty;
+			}
+		}
+
+		private static bool ReadBool(JsonObject root, string key, bool fallback)
+		{
+			string s = ReadString(root, key);
+			if (string.IsNullOrWhiteSpace(s))
+			{
+				return fallback;
+			}
+			return s.Equals("true", StringComparison.OrdinalIgnoreCase) || s == "1";
+		}
+
+		private static int ReadInt(JsonObject root, string key, int fallback)
+		{
+			string s = ReadString(root, key);
+			if (string.IsNullOrWhiteSpace(s))
+			{
+				return fallback;
+			}
+
+			// Handle both integer and decimal values (e.g. "1048576" or "1048576.0").
+			// If the value is a decimal, truncate to the integer part.
+			if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int result))
+			{
+				return result;
+			}
+
+			if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double doubleResult))
+			{
+				return (int)doubleResult;
+			}
+
+			return fallback;
+		}
+
+		/// <summary>Raised when a Basalt launch cannot be prepared (missing/invalid model, etc.).</summary>
+		public sealed class BasaltConfigException : Exception
+		{
+			public BasaltConfigException(string message) : base(message)
+			{
+			}
+		}
+	}
+}
