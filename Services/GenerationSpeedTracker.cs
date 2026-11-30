@@ -121,6 +121,30 @@ public sealed class GenerationSpeedTracker
         }
     }
 
+    /// <summary>
+    /// Clears all state including the last-completed-turn values. Call this when the model
+    /// changes (e.g., switching from basalt to llama-server) so the graph doesn't plot
+    /// stale data from the previous model.
+    /// </summary>
+    public void Reset()
+    {
+        lock (_gate)
+        {
+            _active = false;
+            _routeKind = string.Empty;
+            _turnStartUtc = default;
+            _firstTokenUtc = default;
+            _lastTokenUtc = default;
+            _completionTokens = 0;
+            _liveTokensPerSecond = 0;
+            _lastTokensPerSecond = 0;
+            _lastCompletionTokens = 0;
+            _lastRouteKind = string.Empty;
+            _lastTtftSeconds = 0;
+            _lastUpdatedUtc = DateTimeOffset.MinValue;
+        }
+    }
+
     public GenerationSpeedSnapshot? ReadSnapshot()
     {
         if (!IsEnabled)
@@ -296,6 +320,7 @@ public sealed class GenerationSpeedTracker
 
             var liveRate = _liveTokensPerSecond;
             var completionTokens = _completionTokens;
+            var previousCompletionTokens = _completionTokens;
             _ = TryApplyTimings(root, ref completionTokens, ref liveRate);
             _ = TryApplyUsage(root, ref completionTokens);
             _completionTokens = completionTokens;
@@ -304,6 +329,17 @@ public sealed class GenerationSpeedTracker
                 _liveTokensPerSecond = liveRate;
             }
             else
+            {
+                RecalculateLiveRateLocked(now, useLiveClock: false);
+            }
+
+            // When the final chunk arrives with the accurate usage.completion_tokens, the
+            // chars/4 estimate from CountDeltaTokens may have been significantly off (e.g. for
+            // Basalt models with a different tokenizer density). If the accurate count differs
+            // from the estimated count by more than 20%, recalculate the live rate using the
+            // accurate count so the graph doesn't show a discontinuity.
+            if (completionTokens > 0 && previousCompletionTokens > 0
+                && Math.Abs(completionTokens - previousCompletionTokens) > previousCompletionTokens * 0.2)
             {
                 RecalculateLiveRateLocked(now, useLiveClock: false);
             }

@@ -94,19 +94,27 @@ public static class LlamaServerUpdateService
         CancellationToken cancellationToken = default,
         IReadOnlyList<int>? runningPids = null,
         string? backupIntoFolder = null,
-        Action<long, long>? reportBytes = null)
+        Action<long, long>? reportBytes = null,
+        bool isFreshInstall = false)
     {
         void Report(string message) => reportProgress?.Invoke(message);
 
-        if (string.IsNullOrWhiteSpace(installDir) || !Directory.Exists(installDir))
+        if (string.IsNullOrWhiteSpace(installDir))
         {
-            return Fail("The llama-server folder is not set or does not exist. Choose it on the Servers tab first.");
+            return Fail("The llama-server folder is not set. Choose it on the Servers tab first.");
         }
 
         var exePath = Path.Combine(installDir, "llama-server.exe");
-        if (!File.Exists(exePath))
+        bool hasExistingInstall = Directory.Exists(installDir) && File.Exists(exePath);
+
+        if (!isFreshInstall && !hasExistingInstall)
         {
             return Fail("llama-server.exe was not found in the chosen folder.");
+        }
+
+        if (isFreshInstall && !Directory.Exists(installDir))
+        {
+            Directory.CreateDirectory(installDir);
         }
 
         var running = runningPids ?? GetRunningLlamaPids();
@@ -179,9 +187,17 @@ public static class LlamaServerUpdateService
                     ?? ResolvePayloadDir(rtExtract, "cudart64_11.dll");
             }
 
-            Report("Backing up the current install...");
-            Directory.Move(installDir, backup);
-            Directory.CreateDirectory(installDir);
+            if (hasExistingInstall)
+            {
+                Report("Backing up the current install...");
+                Directory.Move(installDir, backup);
+                Directory.CreateDirectory(installDir);
+            }
+            else
+            {
+                // Fresh install: nothing to back up. Ensure the directory exists.
+                Directory.CreateDirectory(installDir);
+            }
 
             Report("Installing the new llama-server...");
             CopyTree(payload, installDir);

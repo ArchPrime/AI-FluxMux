@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -45,7 +46,7 @@ internal static class Program
             return 0;
         }
 
-        if (command is not ("llama" or "fluxmux" or "harness"))
+        if (command is not ("llama" or "fluxmux" or "harness" or "basalt"))
         {
             Console.Error.WriteLine($"Unknown command '{command}'.");
             Console.WriteLine();
@@ -71,6 +72,7 @@ internal static class Program
                     "llama" => LlamaCommand(options, form),
                     "fluxmux" => FluxMuxCommand(options, form),
                     "harness" => HarnessCommand(options, form),
+                    "basalt" => BasaltCommand(options, form),
                     _ => 2
                 };
             }
@@ -103,6 +105,7 @@ internal static class Program
         "llama" => "Updating llama-server",
         "fluxmux" => "Updating AI-FluxMux",
         "harness" => "Updating DeepSeek Harness",
+        "basalt" => "Updating Basalt",
         _ => "AI-FluxMux Updater"
     };
 
@@ -115,6 +118,8 @@ internal static class Program
         Console.WriteLine("            Requires: --install-dir <folder containing AI-FluxMux.exe> --feed-url <url>");
         Console.WriteLine("  harness   Update DeepSeek Harness via npm (backs up %USERPROFILE%\\.dsh).");
         Console.WriteLine("            Optional: --dsh-path <custom dsh executable>");
+        Console.WriteLine("  basalt    Update Basalt in place (backup + replace basalt.exe).");
+        Console.WriteLine("            Requires: --server-dir <folder containing basalt.exe>");
         Console.WriteLine();
         Console.WriteLine("Always close AI-FluxMux before running. On success, you'll be offered to restart it.");
     }
@@ -147,10 +152,15 @@ internal static class Program
 
         serverDir = Path.GetFullPath(serverDir);
         var exePath = Path.Combine(serverDir, "llama-server.exe");
-        if (!File.Exists(exePath))
+        bool isFreshInstall = !File.Exists(exePath);
+
+        if (isFreshInstall)
         {
-            Console.Error.WriteLine($"llama: llama-server.exe was not found in '{serverDir}'.");
-            return 2;
+            // No existing install: this is a fresh install. Create the directory and pick the
+            // zip by family (CUDA, using --cuda-minor) instead of fingerprinting an existing one.
+            Directory.CreateDirectory(serverDir);
+            Console.WriteLine("llama-server.exe not found — performing a fresh install into: " + serverDir);
+            Console.WriteLine();
         }
 
         Console.WriteLine($"llama-server folder: {serverDir}");
@@ -169,18 +179,37 @@ internal static class Program
             return 1;
         }
 
-        Console.WriteLine("Detecting the current install and the newest matching nightly...");
-        var family = LlamaServerFamilyFingerprint.FromInstallDirectory(exePath);
-        if (!family.CanMatch)
-        {
-            Console.Error.WriteLine("llama: " + family.Summary);
-            Console.Error.WriteLine("Nothing was changed.");
-            return 1;
-        }
+        LlamaServerFamily family;
+        int? installedBuild = null;
 
-        var installedBuild = LlamaCppBuildNumber.TryParse(LlamaServerUpdateCheck.ReadVersionText(exePath));
-        Console.WriteLine($"  install family: {family.Summary}");
-        Console.WriteLine($"  installed build: {(installedBuild is null ? "unknown" : "b" + installedBuild.Value)}");
+        if (isFreshInstall)
+        {
+            // Fresh install: build a CUDA family from the --cuda-minor option. Default to CUDA 12
+            // when unspecified, since that is the most common Windows target.
+            var preferredCudaMinor = options.TryGetValue("cuda-minor", out var cmFresh) ? cmFresh : "12";
+            family = new LlamaServerFamily
+            {
+                Backend = "cuda",
+                CudaMajor = preferredCudaMinor,
+                Summary = "fresh install (CUDA " + preferredCudaMinor + ")"
+            };
+            Console.WriteLine("  install family: " + family.Summary);
+        }
+        else
+        {
+            Console.WriteLine("Detecting the current install and the newest matching nightly...");
+            family = LlamaServerFamilyFingerprint.FromInstallDirectory(exePath);
+            if (!family.CanMatch)
+            {
+                Console.Error.WriteLine("llama: " + family.Summary);
+                Console.Error.WriteLine("Nothing was changed.");
+                return 1;
+            }
+
+            installedBuild = LlamaCppBuildNumber.TryParse(LlamaServerUpdateCheck.ReadVersionText(exePath));
+            Console.WriteLine($"  install family: {family.Summary}");
+            Console.WriteLine($"  installed build: {(installedBuild is null ? "unknown" : "b" + installedBuild.Value)}");
+        }
         Console.WriteLine();
 
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
@@ -227,13 +256,27 @@ internal static class Program
         }
 
         var backupRoot = Path.Combine(Path.GetDirectoryName(serverDir) ?? serverDir, "llama-server-backup");
-        Console.WriteLine($"Updating llama-server: b{(installedBuild ?? 0)} -> b{match.RemoteBuild}");
+        if (isFreshInstall)
+        {
+            Console.WriteLine($"Installing llama-server: b{match.RemoteBuild}");
+        }
+        else
+        {
+            Console.WriteLine($"Updating llama-server: b{(installedBuild ?? 0)} -> b{match.RemoteBuild}");
+        }
         Console.WriteLine($"  new zip: {match.ServerZipName}");
         if (!string.IsNullOrWhiteSpace(match.CudartZipName))
         {
             Console.WriteLine($"  CUDA DLLs zip: {match.CudartZipName}");
         }
-        Console.WriteLine($"  backup folder: {backupRoot} (existing contents will be replaced)");
+        if (isFreshInstall)
+        {
+            Console.WriteLine($"  install folder: {serverDir} (fresh install, no backup)");
+        }
+        else
+        {
+            Console.WriteLine($"  backup folder: {backupRoot} (existing contents will be replaced)");
+        }
         Console.WriteLine();
 
         var outcome = LlamaServerUpdateService.UpdateAsync(
@@ -247,9 +290,10 @@ internal static class Program
                 form?.SetStatus(message);
             },
             backupIntoFolder: backupRoot,
-            reportBytes: (done, total) => form?.SetProgress(done, total)).GetAwaiter().GetResult();
+            reportBytes: (done, total) => form?.SetProgress(done, total),
+            isFreshInstall: isFreshInstall).GetAwaiter().GetResult();
 
-        PrintLlamaReport(outcome, serverDir, backupRoot, match.RemoteBuild, installedBuild, form);
+        PrintLlamaReport(outcome, serverDir, backupRoot, match.RemoteBuild, installedBuild, form, isFreshInstall);
         return outcome.Succeeded ? 0 : 1;
     }
     private static void PrintLlamaReport(
@@ -258,26 +302,37 @@ internal static class Program
         string backupRoot,
         int targetBuild,
         int? installedBuild,
-        UpdaterForm? form)
+        UpdaterForm? form,
+        bool isFreshInstall = false)
     {
         Console.WriteLine();
         Console.WriteLine("=== What happened ===");
         if (outcome.Succeeded)
         {
-            Console.WriteLine($"llama-server was updated to b{targetBuild} in {serverDir}.");
-            Console.WriteLine($"The previous install was backed up to: {outcome.BackupPath}");
+            if (isFreshInstall)
+            {
+                Console.WriteLine($"llama-server was installed (b{targetBuild}) into {serverDir}.");
+            }
+            else
+            {
+                Console.WriteLine($"llama-server was updated to b{targetBuild} in {serverDir}.");
+                Console.WriteLine($"The previous install was backed up to: {outcome.BackupPath}");
+            }
         }
         else
         {
-            Console.WriteLine("The update stopped before finishing. " + outcome.StatusText);
+            Console.WriteLine("The " + (isFreshInstall ? "install" : "update") + " stopped before finishing. " + outcome.StatusText);
         }
 
-        Console.WriteLine();
-        Console.WriteLine("=== How to recover if something is wrong ===");
-        Console.WriteLine("1. Close AI-FluxMux.");
-        Console.WriteLine($"2. Delete the current folder: {serverDir}");
-        Console.WriteLine($"3. Restore the backup: move the folder at {outcome.BackupPath} back to {serverDir}");
-        Console.WriteLine("4. Restart AI-FluxMux and confirm Launch works.");
+        if (!isFreshInstall)
+        {
+            Console.WriteLine();
+            Console.WriteLine("=== How to recover if something is wrong ===");
+            Console.WriteLine("1. Close AI-FluxMux.");
+            Console.WriteLine($"2. Delete the current folder: {serverDir}");
+            Console.WriteLine($"3. Restore the backup: move the folder at {outcome.BackupPath} back to {serverDir}");
+            Console.WriteLine("4. Restart AI-FluxMux and confirm Launch works.");
+        }
         Console.WriteLine();
         if (outcome.Succeeded)
         {
@@ -519,8 +574,659 @@ internal static class Program
     }
 
     // ---------------------------------------------------------------------
-    // shared helpers
+    // Basalt
     // ---------------------------------------------------------------------
+
+    private static int BasaltCommand(Dictionary<string, string> options, UpdaterForm? form)
+    {
+        // Write a log file AND show results in the updater window so the user can see
+        // what happened without hunting for logs. The updater is a GUI app, so
+        // Console.WriteLine output is not visible — SetDetail is the visible channel.
+        string logDir = Path.Combine(AppContext.BaseDirectory, "logs");
+        try { Directory.CreateDirectory(logDir); } catch { }
+        string logPath = Path.Combine(logDir, "basalt-updater.log");
+        var logLines = new List<string>();
+        void Log(string message)
+        {
+            string timestamped = DateTime.Now.ToString("HH:mm:ss") + "  " + message;
+            try
+            {
+                File.AppendAllText(logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + message + Environment.NewLine);
+            }
+            catch { }
+            logLines.Add(timestamped);
+            // Show the last 20 lines in the updater window so the user can follow progress.
+            try
+            {
+                form?.SetDetail(string.Join(Environment.NewLine, logLines.TakeLast(20)));
+            }
+            catch { }
+        }
+
+        Log("=== Basalt updater started ===");
+        Log("server-dir: " + (options.TryGetValue("server-dir", out var sd) ? sd : "(not set)"));
+
+        if (!options.TryGetValue("server-dir", out var serverDir) || string.IsNullOrWhiteSpace(serverDir))
+        {
+            Console.Error.WriteLine("basalt: --server-dir is required (the folder containing basalt.exe).");
+            return 2;
+        }
+
+        serverDir = Path.GetFullPath(serverDir);
+        var exePath = Path.Combine(serverDir, "basalt.exe");
+        bool isFreshInstall = !File.Exists(exePath);
+
+        if (isFreshInstall)
+        {
+            Directory.CreateDirectory(serverDir);
+            Console.WriteLine("basalt.exe not found — performing a fresh install into: " + serverDir);
+            Console.WriteLine();
+        }
+
+        Console.WriteLine("Basalt folder: " + serverDir);
+        Console.WriteLine();
+
+        if (!EnsureAiFluxMuxNotRunning(form, TimeSpan.FromSeconds(60)))
+        {
+            form?.Finish(false, "AI-FluxMux is still running", "Close it, then run the updater again.");
+            return 1;
+        }
+
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd(FluxMuxAppInfo.UserAgent);
+
+        Log("Checking for a newer Basalt...");
+        BasaltUpdateResult result;
+        try
+        {
+            result = BasaltUpdateCheck.CheckAsync(http, exePath, null, CancellationToken.None).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            Log("CheckAsync failed: " + ex);
+            Console.Error.WriteLine("basalt: could not check Basalt releases: " + ex.Message);
+            form?.Finish(false, "Update failed", "Could not check Basalt releases: " + ex.Message);
+            return 1;
+        }
+        Log("Check result: NewerAvailable=" + result.NewerAvailable + " Url=" + (result.DownloadUrl ?? "(null)"));
+
+        if (!result.NewerAvailable || string.IsNullOrWhiteSpace(result.DownloadUrl))
+        {
+            Console.WriteLine("basalt: " + result.StatusText);
+            Console.WriteLine("Nothing to do.");
+            form?.Finish(true, "Up to date", result.StatusText);
+            return 0;
+        }
+
+        var targetVersion = result.LatestVersion ?? "latest";
+        Console.WriteLine(isFreshInstall
+            ? "Installing Basalt " + targetVersion + " into " + serverDir
+            : "Updating Basalt: " + result.InstalledVersion + " -> " + targetVersion);
+        Console.WriteLine("  download: " + result.DownloadUrl);
+        Console.WriteLine();
+
+        form?.SetStatus("Downloading Basalt " + targetVersion + "...");
+        Log("Downloading: " + result.DownloadUrl);
+        string tempZip = Path.Combine(Path.GetTempPath(), "basalt_update_" + Guid.NewGuid().ToString("N") + ".zip");
+        try
+        {
+            using var response = http.GetAsync(result.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None).GetAwaiter().GetResult();
+            response.EnsureSuccessStatusCode();
+            using var stream = response.Content.ReadAsStreamAsync(CancellationToken.None).GetAwaiter().GetResult();
+            using var fileStream = File.Create(tempZip);
+            stream.CopyTo(fileStream);
+        }
+        catch (Exception ex)
+        {
+            Log("Download failed: " + ex);
+            Console.Error.WriteLine("basalt: download failed: " + ex.Message);
+            form?.Finish(false, "Update failed", "Download failed: " + ex.Message);
+            return 1;
+        }
+        Log("Download complete: " + tempZip);
+
+        form?.SetStatus("Extracting and installing basalt.exe...");
+        string extractDir = Path.Combine(Path.GetTempPath(), "basalt_extract_" + Guid.NewGuid().ToString("N"));
+        Log("Extracting to: " + extractDir);
+        string backupExe = exePath + ".bak";
+
+        try
+        {
+            if (!isFreshInstall)
+            {
+                File.Copy(exePath, backupExe, overwrite: true);
+                Console.WriteLine("  backup saved as: " + Path.GetFileName(backupExe));
+                Log("Backup saved: " + backupExe);
+            }
+
+            System.IO.Compression.ZipFile.ExtractToDirectory(tempZip, extractDir);
+            Log("Extract complete. Looking for basalt.exe...");
+            string? newExe = FindBasaltExeInExtract(extractDir);
+            if (string.IsNullOrWhiteSpace(newExe) || !File.Exists(newExe))
+            {
+                Log("basalt.exe NOT found in extract dir: " + extractDir);
+                Console.Error.WriteLine("basalt: could not find basalt.exe inside the downloaded zip.");
+                form?.Finish(false, "Update failed", "Could not find basalt.exe inside the downloaded zip.");
+                return 1;
+            }
+
+            File.Copy(newExe, exePath, overwrite: true);
+            Console.WriteLine("  basalt.exe installed to: " + exePath);
+            Log("basalt.exe installed to: " + exePath);
+
+            // Write the version to a sidecar file so the update check can read it later.
+            // The Basalt binary has no --version flag, so this is the only reliable way to
+            // know the installed version.
+            string sidecarPath = Path.Combine(serverDir, "basalt.version");
+            try
+            {
+                File.WriteAllText(sidecarPath, targetVersion);
+                Log("Version sidecar written: " + sidecarPath + " = " + targetVersion);
+            }
+            catch (Exception sidecarEx)
+            {
+                Log("Warning: could not write version sidecar: " + sidecarEx.Message);
+            }
+
+            Log("Copying CUDA runtime DLLs...");
+            CopyCudaRuntimeDllsForBasalt(serverDir);
+            Log("CUDA DLL copy complete. Installing Python dependencies...");
+            InstallBasaltPythonDependencies(serverDir, http, Log);
+            Log("Python dependencies install complete.");
+
+            Console.WriteLine();
+            Console.WriteLine("=== What happened ===");
+            if (isFreshInstall)
+            {
+                Console.WriteLine("Basalt " + targetVersion + " was installed into " + serverDir + ".");
+            }
+            else
+            {
+                Console.WriteLine("Basalt was updated to " + targetVersion + " in " + serverDir + ".");
+                Console.WriteLine("The previous basalt.exe was backed up to: " + backupExe);
+            }
+            Console.WriteLine();
+            form?.Finish(true, "Update complete", isFreshInstall
+                ? "Basalt " + targetVersion + " installed successfully."
+                : "Basalt updated to " + targetVersion + ". Previous basalt.exe backed up as " + Path.GetFileName(backupExe) + ".");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("basalt: install failed: " + ex.Message);
+            if (!isFreshInstall && File.Exists(backupExe))
+            {
+                try { File.Copy(backupExe, exePath, overwrite: true); Console.WriteLine("  original basalt.exe restored from backup."); } catch { }
+            }
+            form?.Finish(false, "Update failed", "Install failed: " + ex.Message);
+            return 1;
+        }
+        finally
+        {
+            try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
+            try { if (Directory.Exists(extractDir)) Directory.Delete(extractDir, true); } catch { }
+        }
+    }
+
+    private static void InstallBasaltPythonDependencies(string basaltDir, HttpClient http, Action<string> log)
+    {
+        try
+        {
+            log("InstallBasaltPythonDependencies: start");
+            Console.WriteLine("  Setting up Basalt Python environment...");
+
+            string pythonExe = FindPythonExe();
+            if (string.IsNullOrWhiteSpace(pythonExe))
+            {
+                log("Python not found. Attempting to install Python automatically...");
+                Console.WriteLine("  Python not found. Installing Python automatically...");
+                pythonExe = InstallPythonAutomatically(http, log);
+                if (string.IsNullOrWhiteSpace(pythonExe))
+                {
+                    log("Could not install Python automatically. Basalt requires Python 3.11+ to run.");
+                    Console.WriteLine("  Could not install Python automatically.");
+                    Console.WriteLine("  Install Python from https://www.python.org/downloads/ and try again.");
+                    return;
+                }
+                log("Python installed automatically at: " + pythonExe);
+                Console.WriteLine("  Python installed at: " + pythonExe);
+            }
+
+            log("Using Python: " + pythonExe);
+            Console.WriteLine("  Using Python: " + pythonExe);
+
+            // basalt.exe is a compiled binary that runs the Python server (serve/) over itself.
+            // It looks for Python at .venv/bin/python (Linux) or falls back to python3.
+            // On Windows, we create a .venv and pass --python explicitly so basalt.exe uses it.
+            // The .venv must contain:
+            //   - the Python dependencies (numpy, jinja2, etc.)
+            //   - the serve/ module (the Python server)
+            //   - the tools/ module (model_file.py and other top-level imports)
+            string venvDir = Path.Combine(basaltDir, ".venv");
+            string venvPython = Path.Combine(venvDir, "Scripts", "python.exe");
+
+            // 1. Create the .venv if it doesn't exist.
+            if (!File.Exists(venvPython))
+            {
+                log("Creating .venv at " + venvDir);
+                Console.WriteLine("  Creating .venv...");
+                bool venvOk = RunPython(pythonExe, "-m venv \"" + venvDir + "\"", out _, out string venvErr, timeoutMs: 120000);
+                if (!venvOk || !File.Exists(venvPython))
+                {
+                    log("Could not create .venv: " + (venvErr ?? "unknown error"));
+                    Console.WriteLine("  Could not create .venv: " + (venvErr ?? "unknown error"));
+                    return;
+                }
+                log(".venv created successfully.");
+                Console.WriteLine("  .venv created.");
+            }
+            else
+            {
+                log(".venv already exists at " + venvDir);
+                Console.WriteLine("  .venv already exists.");
+            }
+
+            // 2. Install Python dependencies into the .venv.
+            log("Installing Python dependencies into .venv...");
+            Console.WriteLine("  Installing Python dependencies...");
+            string pipArgs = "-m pip install --quiet numpy jinja2 markupsafe regex pyyaml tqdm pillow pypdf psutil";
+            bool pipOk = RunPython(venvPython, pipArgs, out string pipOutput, out string pipError, timeoutMs: 300000);
+            if (!pipOk)
+            {
+                log("pip install failed: " + (pipError ?? pipOutput));
+                Console.WriteLine("  pip install failed: " + (pipError ?? pipOutput));
+            }
+            else
+            {
+                log("Python dependencies installed successfully.");
+                Console.WriteLine("  Python dependencies installed.");
+            }
+
+            // 3. Copy serve/ and tools/ into the .venv so the Python server can find them.
+            log("Copying serve/ and tools/ into .venv...");
+            InstallBasaltServeModule(basaltDir, http, log, venvDir);
+            log("InstallBasaltPythonDependencies: complete");
+            Console.WriteLine("  Basalt Python environment ready.");
+        }
+        catch (Exception ex)
+        {
+            log("InstallBasaltPythonDependencies failed: " + ex);
+            Console.WriteLine("  Could not set up Basalt Python environment: " + ex.Message);
+        }
+    }
+
+    private static void InstallBasaltServeModule(string basaltDir, HttpClient http, Action<string> log, string venvDir)
+    {
+        try
+        {
+            log("InstallBasaltServeModule: downloading Basalt source...");
+            string serveDirUrl = "https://github.com/jesdga95/basalt/archive/refs/heads/main.zip";
+            string tempSourceZip = Path.Combine(Path.GetTempPath(), "basalt_source_" + Guid.NewGuid().ToString("N") + ".zip");
+            using var srcResponse = http.GetAsync(serveDirUrl, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None).GetAwaiter().GetResult();
+            srcResponse.EnsureSuccessStatusCode();
+            using var srcStream = srcResponse.Content.ReadAsStreamAsync(CancellationToken.None).GetAwaiter().GetResult();
+            using var srcFile = File.Create(tempSourceZip);
+            srcStream.CopyTo(srcFile);
+
+            string extractDir = Path.Combine(Path.GetTempPath(), "basalt_source_extract_" + Guid.NewGuid().ToString("N"));
+            System.IO.Compression.ZipFile.ExtractToDirectory(tempSourceZip, extractDir);
+
+            // Find the source root (basalt-main/ or similar).
+            string sourceRoot = null;
+            foreach (string sub in Directory.GetDirectories(extractDir))
+            {
+                if (Directory.Exists(Path.Combine(sub, "serve")))
+                {
+                    sourceRoot = sub;
+                    break;
+                }
+            }
+
+            if (sourceRoot is null)
+            {
+                log("Could not find the Basalt source root in the extracted zip.");
+                Console.WriteLine("  Could not find the Basalt source root.");
+                try { File.Delete(tempSourceZip); } catch { }
+                try { Directory.Delete(extractDir, true); } catch { }
+                return;
+            }
+
+            // Copy serve/ into the .venv so the Python server can find it.
+            string sourceServeDir = Path.Combine(sourceRoot, "serve");
+            string targetServeDir = Path.Combine(venvDir, "serve");
+            if (Directory.Exists(targetServeDir))
+            {
+                Directory.Delete(targetServeDir, true);
+            }
+            CopyDirectory(sourceServeDir, targetServeDir);
+            log("Copied serve/ module to " + targetServeDir);
+            Console.WriteLine("  Copied serve/ module into .venv.");
+
+            // Copy tools/ into the .venv so model_file.py and other top-level imports are found.
+            string sourceToolsDir = Path.Combine(sourceRoot, "tools");
+            if (Directory.Exists(sourceToolsDir))
+            {
+                string targetToolsDir = Path.Combine(venvDir, "tools");
+                if (Directory.Exists(targetToolsDir))
+                {
+                    Directory.Delete(targetToolsDir, true);
+                }
+                CopyDirectory(sourceToolsDir, targetToolsDir);
+                log("Copied tools/ module to " + targetToolsDir);
+                Console.WriteLine("  Copied tools/ module into .venv.");
+
+                // Copy ALL .py files from tools/ directly into the .venv root.
+                // The serve/ module does top-level imports like "import tokenizer" and
+                // "from model_file import ModelFile", which expect these modules to be
+                // directly in a Python path directory (not inside tools/).
+                foreach (string pyFile in Directory.GetFiles(sourceToolsDir, "*.py"))
+                {
+                    File.Copy(pyFile, Path.Combine(venvDir, Path.GetFileName(pyFile)), overwrite: true);
+                }
+                log("Copied all tools/*.py files into .venv root.");
+                Console.WriteLine("  Copied all tools/*.py files into .venv root.");
+            }
+            else
+            {
+                log("Could not find tools/ directory in the Basalt source.");
+                Console.WriteLine("  Could not find tools/ directory in the Basalt source.");
+            }
+
+            try { File.Delete(tempSourceZip); } catch { }
+            try { Directory.Delete(extractDir, true); } catch { }
+        }
+        catch (Exception ex)
+        {
+            log("InstallBasaltServeModule failed: " + ex);
+            Console.WriteLine("  Could not download the Basalt source (serve/ module): " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Runs a Python command and returns whether it exited with code 0.
+    /// Captures stdout and stderr. Kills the process if it exceeds the timeout.
+    /// </summary>
+    private static bool RunPython(string pythonExe, string arguments, out string stdout, out string stderr, int timeoutMs)
+    {
+        stdout = string.Empty;
+        stderr = string.Empty;
+        try
+        {
+            var process = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = pythonExe,
+                    Arguments = arguments,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                }
+            };
+            process.Start();
+            stdout = process.StandardOutput.ReadToEnd();
+            stderr = process.StandardError.ReadToEnd();
+            bool exited = process.WaitForExit(timeoutMs);
+            if (!exited)
+            {
+                try { process.Kill(entireProcessTree: true); } catch { }
+                stderr = "Timed out after " + (timeoutMs / 1000) + "s.";
+                return false;
+            }
+            return process.ExitCode == 0;
+        }
+        catch (Exception ex)
+        {
+            stderr = ex.Message;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Downloads and installs Python 3.12 silently from python.org if it's not already installed.
+    /// Returns the path to python.exe, or null if the install failed.
+    /// </summary>
+    private static string? InstallPythonAutomatically(HttpClient http, Action<string> log)
+    {
+        try
+        {
+            // Download the Python 3.12 Windows installer (64-bit).
+            string installerUrl = "https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe";
+            string installerPath = Path.Combine(Path.GetTempPath(), "python_installer_" + Guid.NewGuid().ToString("N") + ".exe");
+            log("Downloading Python installer from " + installerUrl);
+            Console.WriteLine("  Downloading Python installer...");
+
+            using var response = http.GetAsync(installerUrl, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None).GetAwaiter().GetResult();
+            response.EnsureSuccessStatusCode();
+            using var stream = response.Content.ReadAsStreamAsync(CancellationToken.None).GetAwaiter().GetResult();
+            using var fileStream = File.Create(installerPath);
+            stream.CopyTo(fileStream);
+            log("Python installer downloaded to " + installerPath);
+            Console.WriteLine("  Python installer downloaded.");
+
+            // Run the installer silently. /quiet = no UI, PrependPath=1 = add to PATH.
+            log("Running Python installer silently...");
+            Console.WriteLine("  Running Python installer...");
+            var installerProcess = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = installerPath,
+                    Arguments = "/quiet InstallAllUsers=0 PrependPath=1 Include_test=0",
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }
+            };
+            installerProcess.Start();
+            bool exited = installerProcess.WaitForExit(300000); // 5 minute timeout
+            if (!exited)
+            {
+                try { installerProcess.Kill(entireProcessTree: true); } catch { }
+                log("Python installer timed out after 300s.");
+                Console.WriteLine("  Python installer timed out.");
+                try { File.Delete(installerPath); } catch { }
+                return null;
+            }
+            if (installerProcess.ExitCode != 0)
+            {
+                log("Python installer failed with exit code " + installerProcess.ExitCode);
+                Console.WriteLine("  Python installer failed with exit code " + installerProcess.ExitCode);
+                try { File.Delete(installerPath); } catch { }
+                return null;
+            }
+
+            log("Python installer completed successfully.");
+            Console.WriteLine("  Python installed successfully.");
+            try { File.Delete(installerPath); } catch { }
+
+            // Find the newly installed Python.
+            string? newPython = FindPythonExe();
+            if (!string.IsNullOrWhiteSpace(newPython))
+            {
+                log("Found Python at: " + newPython);
+                return newPython;
+            }
+
+            // Fallback: check the default install location.
+            string localAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(localAppData))
+            {
+                string defaultPython = Path.Combine(localAppData, @"Programs\Python\Python312\python.exe");
+                if (File.Exists(defaultPython))
+                {
+                    log("Found Python at default location: " + defaultPython);
+                    return defaultPython;
+                }
+            }
+
+            log("Python installer completed but python.exe was not found.");
+            Console.WriteLine("  Python installer completed but python.exe was not found.");
+            return null;
+        }
+        catch (Exception ex)
+        {
+            log("InstallPythonAutomatically failed: " + ex);
+            Console.WriteLine("  Could not install Python automatically: " + ex.Message);
+            return null;
+        }
+    }
+
+    private static string? FindPythonExe()
+    {
+        string[] candidates =
+        {
+            @"C:\Users\paulk\AppData\Local\Programs\Python\Python312\python.exe",
+            @"C:\Python312\python.exe",
+            @"C:\Python311\python.exe",
+            @"C:\Python310\python.exe",
+        };
+        string localAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(localAppData))
+        {
+            candidates = candidates.Append(Path.Combine(localAppData, @"Programs\Python\Python312\python.exe")).ToArray();
+        }
+        foreach (string candidate in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(candidate) && File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        try
+        {
+            var process = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = "where",
+                    Arguments = "python",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true
+                }
+            };
+            process.Start();
+            string output = process.StandardOutput.ReadToEnd().Trim();
+            process.WaitForExit(5000);
+            if (!string.IsNullOrWhiteSpace(output))
+            {
+                string firstLine = output.Split('\n')[0].Trim();
+                if (File.Exists(firstLine))
+                {
+                    return firstLine;
+                }
+            }
+        }
+        catch { }
+
+        return null;
+    }
+
+    private static void CopyDirectory(string sourceDir, string targetDir)
+    {
+        Directory.CreateDirectory(targetDir);
+        foreach (string file in Directory.GetFiles(sourceDir))
+        {
+            File.Copy(file, Path.Combine(targetDir, Path.GetFileName(file)), overwrite: true);
+        }
+        foreach (string subDir in Directory.GetDirectories(sourceDir))
+        {
+            CopyDirectory(subDir, Path.Combine(targetDir, Path.GetFileName(subDir)));
+        }
+    }
+
+    private static string? FindBasaltExeInExtract(string extractDir)
+    {
+        try
+        {
+            // The Basalt zip nests basalt.exe under a versioned folder, e.g.
+            //   basalt-v0.6.0-windows-x64/bin/basalt.exe
+            // so it can be two or more levels deep. Search recursively for basalt.exe.
+            foreach (string file in Directory.GetFiles(extractDir, "basalt.exe", SearchOption.AllDirectories))
+            {
+                return file;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static void CopyCudaRuntimeDllsForBasalt(string basaltDir)
+    {
+        try
+        {
+            string[] cudaDlls = { "cublas64_13.dll", "cublasLt64_13.dll", "cudart64_13.dll" };
+            string? llamaDir = FindLlamaServerDirectory();
+            if (string.IsNullOrWhiteSpace(llamaDir))
+            {
+                Console.WriteLine("  CUDA runtime DLLs: llama-server folder not found; skipping CUDA DLL copy.");
+                return;
+            }
+
+            int copied = 0;
+            foreach (string dll in cudaDlls)
+            {
+                string srcPath = Path.Combine(llamaDir, dll);
+                string dstPath = Path.Combine(basaltDir, dll);
+                if (!File.Exists(srcPath)) continue;
+                if (!File.Exists(dstPath) || File.GetLastWriteTimeUtc(srcPath) > File.GetLastWriteTimeUtc(dstPath))
+                {
+                    File.Copy(srcPath, dstPath, overwrite: true);
+                    copied++;
+                }
+            }
+
+            if (copied > 0)
+            {
+                Console.WriteLine("  Copied " + copied + " CUDA runtime DLL(s) from llama-server to the Basalt folder.");
+            }
+            else
+            {
+                Console.WriteLine("  CUDA runtime DLLs already up to date in the Basalt folder.");
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("  Could not copy CUDA runtime DLLs: " + ex.Message);
+        }
+    }
+
+    private static string? FindLlamaServerDirectory()
+    {
+        try
+        {
+            string? workbenchRoot = Path.GetPathRoot(AppContext.BaseDirectory);
+            if (!string.IsNullOrWhiteSpace(workbenchRoot))
+            {
+                string aiWorkbench = Path.Combine(workbenchRoot, "AI_Workbench");
+                if (Directory.Exists(aiWorkbench))
+                {
+                    string standard = Path.Combine(aiWorkbench, "llama-server", "llama-server");
+                    if (Directory.Exists(standard) && File.Exists(Path.Combine(standard, "llama-server.exe")))
+                    {
+                        return standard;
+                    }
+                    foreach (string sub in Directory.GetDirectories(aiWorkbench))
+                    {
+                        string candidate = Path.Combine(sub, "llama-server", "llama-server");
+                        if (Directory.Exists(candidate) && File.Exists(Path.Combine(candidate, "llama-server.exe")))
+                        {
+                            return candidate;
+                        }
+                        string candidate2 = Path.Combine(sub, "llama-server");
+                        if (Directory.Exists(candidate2) && File.Exists(Path.Combine(candidate2, "llama-server.exe")))
+                        {
+                            return candidate2;
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
 
     private static string FetchReleasesJson(HttpClient http)
     {

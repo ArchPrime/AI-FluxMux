@@ -16,7 +16,9 @@ public readonly record struct LocalValidateSpeedMetrics(
     long TotalMs,
     double TokensPerSecond,
     int CompletionTokens,
-    string Details);
+    string Details,
+    int PromptTokens = 0,
+    double VramFreeGiB = 0);
 
 public static class LocalValidateSpeedProbe
 {
@@ -58,6 +60,7 @@ public static class LocalValidateSpeedProbe
         long ttftMs = 0;
         var completionChars = 0;
         var usageCompletionTokens = 0;
+        var usagePromptTokens = 0;
         try
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -100,7 +103,7 @@ public static class LocalValidateSpeedProbe
                     break;
                 }
 
-                if (!TryExtractDeltaText(data, out var delta, out var usageTokens))
+                if (!TryExtractDeltaText(data, out var delta, out var usageTokens, out var promptTokens))
                 {
                     continue;
                 }
@@ -108,6 +111,11 @@ public static class LocalValidateSpeedProbe
                 if (usageTokens > 0)
                 {
                     usageCompletionTokens = usageTokens;
+                }
+
+                if (promptTokens > 0)
+                {
+                    usagePromptTokens = promptTokens;
                 }
 
                 if (delta.Length == 0)
@@ -133,7 +141,8 @@ public static class LocalValidateSpeedProbe
                 sw.ElapsedMilliseconds,
                 Math.Round(tokPerSec, 1),
                 completionTokens,
-                $"Validate speed: TTFT {ttftMs} ms, {tokPerSec:0.#} tok/s over {completionTokens} tokens.");
+                $"Validate speed: TTFT {ttftMs} ms, {tokPerSec:0.#} tok/s over {completionTokens} tokens.",
+                usagePromptTokens);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -159,10 +168,11 @@ public static class LocalValidateSpeedProbe
         }
     }
 
-    private static bool TryExtractDeltaText(string data, out string delta, out int usageCompletionTokens)
+    private static bool TryExtractDeltaText(string data, out string delta, out int usageCompletionTokens, out int usagePromptTokens)
     {
         delta = string.Empty;
         usageCompletionTokens = 0;
+        usagePromptTokens = 0;
         try
         {
             if (JsonNode.Parse(data) is not JsonObject root)
@@ -174,6 +184,12 @@ public static class LocalValidateSpeedProbe
                 && usage.TryGetValue<int>(out var tokens))
             {
                 usageCompletionTokens = tokens;
+            }
+
+            if (root["usage"]?["prompt_tokens"] is JsonValue promptUsage
+                && promptUsage.TryGetValue<int>(out var promptTokens))
+            {
+                usagePromptTokens = promptTokens;
             }
 
             var choice = root["choices"]?[0] as JsonObject;
