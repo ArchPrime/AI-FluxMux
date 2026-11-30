@@ -1003,6 +1003,12 @@ public sealed class FluxMuxRuntimeService
 				GatewayLogLine?.Invoke(line);
 			}
 		};
+		// Surface tool-heal diagnostics to the UI terminal so the user can see exactly what
+		// the healing layer is doing (declared tools, markup detection, heal failures).
+		LocalToolCallHealSession.OnDiagLog = msg =>
+		{
+			GatewayLogLine?.Invoke("[turn] tool-heal: " + msg);
+		};
 		// Fix 3 — prefill progress indicator: forward the gateway's prefill-start / first-byte
 		// signals to the UI so it can show "Prefilling context… elapsed Xs" with an ETA based
 		// on the prompt size.
@@ -2972,7 +2978,7 @@ public sealed class FluxMuxRuntimeService
 		int ggufCount = 0;
 		try
 		{
-			ggufCount = Directory.GetFiles(modelDirectory, "*.gguf").Length;
+			ggufCount = Directory.GetFiles(modelDirectory, "*.gguf", SearchOption.AllDirectories).Length;
 		}
 		catch
 		{
@@ -3053,7 +3059,7 @@ public sealed class FluxMuxRuntimeService
 		int basaltCount = 0;
 		try
 		{
-			basaltCount = Directory.GetFiles(modelDirectory, "*.basalt").Length;
+			basaltCount = Directory.GetFiles(modelDirectory, "*.basalt", SearchOption.AllDirectories).Length;
 		}
 		catch
 		{
@@ -4460,7 +4466,7 @@ public sealed class FluxMuxRuntimeService
 				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "failed", gateway.Details, GetGatewayPid());
 				return gateway;
 			}
-			progressReporter?.Invoke("AI-FluxMux is checking the previous llama-server");
+			progressReporter?.Invoke("AI-FluxMux is checking the previous " + engineName);
 			int stoppedLeftover = StopStaleManagedLocalFromRuntimeState(clearStateIfStopped: true);
 			stoppedPrevious = stoppedLeftover > 0;
 			// Also kill any process on the target port that is NOT in the runtime state.
@@ -4499,7 +4505,7 @@ public sealed class FluxMuxRuntimeService
 				LocalGenerationTimingResult reuseProbe = await ProbePublicEndpointWithShortRetriesAsync(port, selectedLocalModel, launchToken);
 				if (reuseProbe.IsSuccess)
 				{
-					progressReporter?.Invoke("AI-FluxMux and llama-server are ready");
+					progressReporter?.Invoke("AI-FluxMux and " + engineName + " are ready");
 					return new RuntimeActionResult
 					{
 						IsSuccess = true,
@@ -4533,7 +4539,7 @@ public sealed class FluxMuxRuntimeService
 			if (localServerProcess != null && !localServerProcess.HasExited)
 			{
 				reclaimableVramGiB = EstimateManagedLocalReclaimableVramGiB(modelDirectory);
-				progressReporter?.Invoke("AI-FluxMux is stopping the previous llama-server");
+				progressReporter?.Invoke("AI-FluxMux is stopping the previous " + engineName);
 				try
 				{
 					_localServerProcess.Kill(entireProcessTree: true);
@@ -4794,7 +4800,7 @@ public sealed class FluxMuxRuntimeService
 			&& LocalLaunchStartupRetry.VramLooksBusy(busyUsedGiB, busyTotalGiB);
 		if (stoppedPrevious || vramBusyBeforeStart)
 		{
-			progressReporter?.Invoke("AI-FluxMux is waiting for the GPU after the previous llama-server");
+			progressReporter?.Invoke("AI-FluxMux is waiting for the GPU after the previous " + engineName);
 			await SettleAfterFailedLocalStartupAsync(localBackendPort, launchToken);
 		}
 		Process process = null;
@@ -4934,7 +4940,7 @@ public sealed class FluxMuxRuntimeService
 							{
 								IsSuccess = true,
 								Status = LocalLaunchStatus.BackendReady,
-								Details = "llama-server is running on the daemon port, but the public endpoint has been failing for over 30 seconds. The model may be ready, but the gateway's public endpoint is not responding. Try using Check Connection Health to verify, or restart the gateway."
+								Details = engineName + " is running on the daemon port, but the public endpoint has been failing for over 30 seconds. The model may be ready, but the gateway's public endpoint is not responding. Try using Check Connection Health to verify, or restart the gateway."
 							};
 						}
 
@@ -4954,7 +4960,7 @@ public sealed class FluxMuxRuntimeService
 					{
 						IsSuccess = true,
 						Status = LocalLaunchStatus.BackendReady,
-						Details = "llama-server is running on the daemon port, but a short reply through Port (the public AI-FluxMux address) did not succeed. " + probeDetails
+						Details = engineName + " is running on the daemon port, but a short reply through Port (the public AI-FluxMux address) did not succeed. " + probeDetails
 					};
 				}
 				// Reset the public probe fail counter on success.
@@ -5010,7 +5016,7 @@ public sealed class FluxMuxRuntimeService
 					? $"context {launchCtxForDetails:N0} (YaRN, {ManagedLocalVramContext:N0} on VRAM)"
 					: $"context {launchCtxForDetails:N0}")
 				: string.Empty;
-			string readyDetails = $"Port is available on http://127.0.0.1:{port}; llama-server is ready on daemon port {localBackendPort} (private listen port for llama-server, usually Port+1) with local model {Path.GetFileName(modelPath)} (model profile variant {FirstNonEmpty(selectedVariant, "Variant 1")}, vision {(vision.Enabled ? "on" : "off")}, max-edge {vision.MaxImageEdge}, offload {effectiveOffload}, guardrail {gpuGuardrail.ShortLabel}{(ctxLabel.Length > 0 ? ", " + ctxLabel : string.Empty)}). Port replied in {publicProbe.LatencyMs} ms. Launch to endpoint took {readyMs} ms.";
+			string readyDetails = $"Port is available on http://127.0.0.1:{port}; {engineName} is ready on daemon port {localBackendPort} (private listen port for {engineName}, usually Port+1) with local model {Path.GetFileName(modelPath)} (model profile variant {FirstNonEmpty(selectedVariant, "Variant 1")}, vision {(vision.Enabled ? "on" : "off")}, max-edge {vision.MaxImageEdge}, offload {effectiveOffload}, guardrail {gpuGuardrail.ShortLabel}{(ctxLabel.Length > 0 ? ", " + ctxLabel : string.Empty)}). Port replied in {publicProbe.LatencyMs} ms. Launch to endpoint took {readyMs} ms.";
 				if (launchVramWarning.ShowWarning)
 				{
 					readyDetails += " " + launchVramWarning.Message;
@@ -5130,7 +5136,10 @@ public sealed class FluxMuxRuntimeService
 		ClearPrefillEstimate();
 		int previousPid = ManagedLocalServerPid;
 		int backendPort = port + 1;
-		progressReporter?.Invoke("AI-FluxMux is stopping llama-server");
+		string modelPath = ResolveModelPath(selectedLocalModel, modelDirectory);
+		bool useBasalt = BasaltEngineService.ResolveEngine(modelPath);
+		string engineName = useBasalt ? "Basalt" : "llama-server";
+		progressReporter?.Invoke("AI-FluxMux is stopping " + engineName);
 		await StopLocalAsync();
 		if (backendPort > 0 && backendPort <= 65535)
 		{
@@ -5149,7 +5158,7 @@ public sealed class FluxMuxRuntimeService
 				};
 			}
 		}
-		progressReporter?.Invoke("AI-FluxMux is starting llama-server");
+		progressReporter?.Invoke("AI-FluxMux is starting " + engineName);
 		RuntimeActionResult launch = await LaunchLocalAsync(selectedLocalModel, selectedVariant, modelDirectory, port, localVisionEnabled, localVisionProjectorPath, localVisionMaxImageEdge, cancellationToken, progressReporter);
 		if (!launch.IsSuccess)
 		{
@@ -5162,14 +5171,14 @@ public sealed class FluxMuxRuntimeService
 			{
 				IsSuccess = false,
 				Status = "Local launch failed",
-				Details = "Reload reused the same llama-server process, so the trial settings and timings would not be trustworthy."
+				Details = "Reload reused the same " + engineName + " process, so the trial settings and timings would not be trustworthy."
 			};
 		}
 		return new RuntimeActionResult
 		{
 			IsSuccess = true,
 			Status = launch.Status,
-			Details = launch.Details + ((previousPid > 0) ? $" Reloaded from PID {previousPid} to PID {((newPid > 0) ? newPid.ToString() : "unknown")}." : ((newPid > 0) ? $" Started llama-server PID {newPid}." : string.Empty))
+			Details = launch.Details + ((previousPid > 0) ? $" Reloaded from PID {previousPid} to PID {((newPid > 0) ? newPid.ToString() : "unknown")}." : ((newPid > 0) ? $" Started {engineName} PID {newPid}." : string.Empty))
 		};
 	}
 
@@ -7447,6 +7456,14 @@ public sealed class FluxMuxRuntimeService
 			return "Auto";
 		}
 		var arch = info.Architecture.ToLowerInvariant();
+		// If the GGUF header has a chat template, let the model use its own built-in template.
+		// This is the heuristic-correct approach: the template is the authoritative signal.
+		// Only fall back to a named template when the header has no template.
+		var shape = TryReadGgufModelShape(modelPathOrFile);
+		if (shape is not null && !string.IsNullOrWhiteSpace(shape.ChatTemplate))
+		{
+			return "Auto";
+		}
 		if (arch.Contains("qwen3", StringComparison.Ordinal))
 		{
 			return "Auto";
@@ -7490,9 +7507,13 @@ public sealed class FluxMuxRuntimeService
 		var info = GgufFileRole.Read(modelPath);
 		var arch = info?.Architecture.ToLowerInvariant() ?? string.Empty;
 		string configured = (configuredTemplate ?? string.Empty).Trim();
-		if (arch.Contains("qwen3", StringComparison.Ordinal) && (string.IsNullOrWhiteSpace(configured) || configured.Equals("Auto", StringComparison.OrdinalIgnoreCase) || configured.Equals("qwen", StringComparison.OrdinalIgnoreCase)))
+		// If the GGUF header has a chat template, let the model use its own built-in template.
+		// This is the heuristic-correct approach: the template is the authoritative signal.
+		// Only fall back to a named template when the header has no template.
+		var shape = TryReadGgufModelShape(modelPath);
+		if (shape is not null && !string.IsNullOrWhiteSpace(shape.ChatTemplate))
 		{
-			return "chatml";
+			return string.Empty;
 		}
 		if (!string.IsNullOrWhiteSpace(configured) && !configured.Equals("Auto", StringComparison.OrdinalIgnoreCase))
 		{
@@ -8126,8 +8147,10 @@ public sealed class FluxMuxRuntimeService
 			{
 				return new DirectoryIndex(_cachedGgufFiles, _cachedMmprojFiles);
 			}
-			List<string> cachedGgufFiles = (Directory.Exists(directory) ? Directory.EnumerateFiles(directory, "*.gguf", SearchOption.TopDirectoryOnly).Select(Path.GetFullPath).ToList() : new List<string>());
-			List<string> cachedMmprojFiles = (Directory.Exists(directory) ? Directory.EnumerateFiles(directory, "*mmproj*", SearchOption.TopDirectoryOnly).Select(Path.GetFullPath).ToList() : new List<string>());
+			List<string> cachedGgufFiles = (Directory.Exists(directory) ? Directory.EnumerateFiles(directory, "*.gguf", SearchOption.AllDirectories).Select(Path.GetFullPath).ToList() : new List<string>());
+			List<string> cachedBasaltFiles = (Directory.Exists(directory) ? Directory.EnumerateFiles(directory, "*.basalt", SearchOption.AllDirectories).Select(Path.GetFullPath).ToList() : new List<string>());
+			cachedGgufFiles.AddRange(cachedBasaltFiles);
+			List<string> cachedMmprojFiles = (Directory.Exists(directory) ? Directory.EnumerateFiles(directory, "*mmproj*", SearchOption.AllDirectories).Select(Path.GetFullPath).ToList() : new List<string>());
 			_cachedDirectoryIndexPath = directory;
 			_cachedDirectoryIndexStampUtc = dateTime;
 			_cachedGgufFiles = cachedGgufFiles;
@@ -8577,6 +8600,7 @@ public sealed class FluxMuxRuntimeService
 					Architecture = basaltShape.Architecture,
 					BlockCount = basaltShape.BlockCount,
 					EmbeddingLength = basaltShape.EmbeddingLength,
+					ContextLength = basaltShape.ContextLength,
 					HeadCount = basaltShape.HeadCount,
 					HeadCountKv = basaltShape.HeadCountKv,
 					SlidingWindow = basaltShape.SlidingWindow,

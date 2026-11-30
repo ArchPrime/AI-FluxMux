@@ -17,6 +17,38 @@ public static class LocalChatPayloadSignals
         @"<(?<tag>read_file|write_to_file|replace_in_file|search_replace|apply_diff|apply_patch|write|write_file|create_file|read|edit|str_replace|multi_edit|list_files|search_files)\b[\s\S]*?<(?:path|file_path|target_file|target|file)>(?<path>[^<]+)</(?:path|file_path|target_file|target|file)>",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    // XML-style tool call format: <function=name><parameter=key>value</parameter></function>
+    // Used by models that emit tool calls as XML inside <tool_call> blocks.
+    private static readonly Regex XmlFunctionCallRegex = new(
+        @"<function=(?<name>[A-Za-z0-9_\-\.]+)>(?<body>[\s\S]*?)(?:</function>|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex XmlParameterRegex = new(
+        @"<parameter=(?<key>[A-Za-z0-9_\-\.]+)>(?<value>[\s\S]*?)</parameter>",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // XML-style tool call format: <parameter>key</parameter>value
+    private static readonly Regex XmlParameterNoEqualsRegex = new(
+        @"<parameter>(?<key>[^<]+)</parameter>\s*(?<value>[\s\S]*?)(?=</function>|</tool>|</tool_call>|</tool_calls>|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // XML-style tool call format: <tool_calls><tool><tool_name>name</tool_name><parameter>key</parameter>value</tool></tool_calls>
+    private static readonly Regex ToolCallsBlockRegex = new(
+        @"<tool_calls>(?<body>[\s\S]*?)(?:</tool_calls>|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ToolBlockRegex = new(
+        @"<tool>(?<body>[\s\S]*?)(?:</tool>|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ToolNameRegex = new(
+        @"<tool_name>(?<name>[^<]+)</tool_name>",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ToolParameterRegex = new(
+        @"<parameter>(?<key>[^<]+)</parameter>\s*(?<value>[\s\S]*?)(?=</tool>|<tool_name>|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Regex ImageUrlInTextRegex = new(
         @"https?://[^\s""'<>]+?\.(?:png|jpe?g|gif|webp|bmp|svg)(?:\?[^\s""'<>]*)?|data:image/|!\[[^\]]*\]\(\s*https?://|<img\b[^>]*\bsrc\s*=\s*[""']https?://|encrypted-tbn\d*\.gstatic\.com|googleusercontent\.com",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -1627,6 +1659,92 @@ public static class LocalChatPayloadSignals
             if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(path))
             {
                 yield return CollapseWhitespace(name + " " + path);
+            }
+        }
+
+        // XML-style tool calls: <function=name><parameter=key>value</parameter></function>
+        foreach (Match match in XmlFunctionCallRegex.Matches(text))
+        {
+            var name = match.Groups["name"].Value.Trim();
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                continue;
+            }
+
+            var body = match.Groups["body"].Value;
+            var paramList = new List<string>();
+            foreach (Match paramMatch in XmlParameterRegex.Matches(body))
+            {
+                var key = paramMatch.Groups["key"].Value.Trim();
+                var value = CollapseWhitespace(paramMatch.Groups["value"].Value);
+                if (!string.IsNullOrWhiteSpace(key) && !string.IsNullOrWhiteSpace(value))
+                {
+                    paramList.Add(key + "=" + value);
+                }
+            }
+
+            // Also try the no-equals format: <parameter>key</parameter>value
+            if (paramList.Count == 0)
+            {
+                foreach (Match paramMatch in XmlParameterNoEqualsRegex.Matches(body))
+                {
+                    var key = paramMatch.Groups["key"].Value.Trim();
+                    var value = CollapseWhitespace(paramMatch.Groups["value"].Value);
+                    if (!string.IsNullOrWhiteSpace(key) && !string.IsNullOrWhiteSpace(value))
+                    {
+                        paramList.Add(key + "=" + value);
+                    }
+                }
+            }
+
+            if (paramList.Count > 0)
+            {
+                yield return CollapseWhitespace(name + " " + string.Join(" ", paramList));
+            }
+            else
+            {
+                yield return name;
+            }
+        }
+
+        // XML-style tool calls: <tool_calls><tool><tool_name>name</tool_name><parameter>key</parameter>value</tool></tool_calls>
+        foreach (Match blockMatch in ToolCallsBlockRegex.Matches(text))
+        {
+            var blockBody = blockMatch.Groups["body"].Value;
+            foreach (Match toolMatch in ToolBlockRegex.Matches(blockBody))
+            {
+                var toolBody = toolMatch.Groups["body"].Value;
+                var nameMatch = ToolNameRegex.Match(toolBody);
+                if (!nameMatch.Success)
+                {
+                    continue;
+                }
+
+                var name = nameMatch.Groups["name"].Value.Trim();
+                if (string.IsNullOrWhiteSpace(name))
+                {
+                    continue;
+                }
+
+                var paramList = new List<string>();
+                foreach (Match paramMatch in ToolParameterRegex.Matches(toolBody))
+                {
+                    var key = paramMatch.Groups["key"].Value.Trim();
+                    var value = CollapseWhitespace(paramMatch.Groups["value"].Value);
+                    if (!string.IsNullOrWhiteSpace(key) && !string.IsNullOrWhiteSpace(value))
+                    {
+                        paramList.Add(key + "=" + value);
+                    }
+                }
+
+                if (paramList.Count > 0)
+                {
+                    yield return CollapseWhitespace(name + " " + string.Join(" ", paramList));
+                }
+                else
+                {
+                    yield return name;
+                }
             }
         }
     }

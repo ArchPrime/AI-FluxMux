@@ -281,6 +281,7 @@ public sealed class DependencyAuditService
         try
         {
             files = Directory.EnumerateFiles(modelDirectory, "*.gguf", SearchOption.AllDirectories)
+                .Concat(Directory.EnumerateFiles(modelDirectory, "*.basalt", SearchOption.AllDirectories))
                 .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
                 .Take(200)
                 .ToList();

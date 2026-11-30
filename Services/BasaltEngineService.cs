@@ -116,7 +116,7 @@ namespace FluxMux.Avalonia.Services
 				}
 
 				// Find the "meta" section
-				int metaOffset = -1;
+				long metaOffset = -1;
 				int metaBytes = -1;
 				for (int i = 0; i < nSections; i++)
 				{
@@ -130,7 +130,7 @@ namespace FluxMux.Avalonia.Services
 					string name = System.Text.Encoding.UTF8.GetString(table, entryStart, nameEnd - entryStart);
 					if (name == "meta")
 					{
-						metaOffset = (int)BitConverter.ToInt64(table, entryStart + 64);
+						metaOffset = BitConverter.ToInt64(table, entryStart + 64);
 						metaBytes = (int)BitConverter.ToInt64(table, entryStart + 72);
 						break;
 					}
@@ -196,6 +196,27 @@ namespace FluxMux.Avalonia.Services
 					}
 				}
 
+				// Dump all gguf_kv keys to a file so we can see what the actual key name is
+				// when no context key is found. This is the diagnostic for the 131k-cap bug.
+				try
+					{
+						var keyParts = new List<string>();
+						if (metaObj["gguf_kv"] is JsonObject ggufKvForLog)
+						{
+							foreach (var kvp in ggufKvForLog)
+							{
+														string valStr = "?";
+														if (kvp.Value is JsonValue jv)
+														{
+																					try { valStr = jv.ToString(); } catch { }
+														}
+														keyParts.Add((kvp.Key ?? "?") + "=" + valStr);
+							}
+						}
+						var diagPath = Path.Combine(AppContext.BaseDirectory, "basalt_gguf_kv_diag.txt");
+						File.AppendAllText(diagPath, "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + modelPath + "\r\n  " + string.Join("\r\n  ", keyParts) + "\r\n\r\n");
+					}
+					catch { }
 				return 0;
 			}
 			catch
@@ -260,7 +281,7 @@ namespace FluxMux.Avalonia.Services
 					read += n;
 				}
 
-				int metaOffset = -1;
+				long metaOffset = -1;
 				int metaBytes = -1;
 				for (int i = 0; i < nSections; i++)
 				{
@@ -273,7 +294,7 @@ namespace FluxMux.Avalonia.Services
 					string name = System.Text.Encoding.UTF8.GetString(table, entryStart, nameEnd - entryStart);
 					if (name == "meta")
 					{
-						metaOffset = (int)BitConverter.ToInt64(table, entryStart + 64);
+						metaOffset = BitConverter.ToInt64(table, entryStart + 64);
 						metaBytes = (int)BitConverter.ToInt64(table, entryStart + 72);
 						break;
 					}
@@ -310,7 +331,7 @@ namespace FluxMux.Avalonia.Services
 				}
 
 				int blockCount = 0, embeddingLength = 0, headCount = 0, headCountKv = 0;
-				int slidingWindow = 0, keyLength = 0, valueLength = 0;
+				int slidingWindow = 0, keyLength = 0, valueLength = 0, contextLength = 0;
 				int loopCount = 0, loopStart = 0, loopEnd = 0;
 				bool[] slidingWindowLayers = Array.Empty<bool>();
 
@@ -373,6 +394,7 @@ namespace FluxMux.Avalonia.Services
 					{
 						if (field == "block_count" && val.TryGetValue(out int bc)) blockCount = bc;
 						else if (field == "embedding_length" && val.TryGetValue(out int el)) embeddingLength = el;
+						else if (field == "context_length" && val.TryGetValue(out int cl)) contextLength = cl;
 						else if (field == "attention.head_count" && val.TryGetValue(out int hc)) headCount = hc;
 						else if (field == "attention.head_count_kv" && val.TryGetValue(out int hck)) headCountKv = hck;
 						else if ((field == "attention.sliding_window" || field == "sliding_window") && val.TryGetValue(out int sw)) slidingWindow = sw;
@@ -416,8 +438,7 @@ namespace FluxMux.Avalonia.Services
 						}
 					}
 				}
-
-				if (blockCount <= 0 && embeddingLength <= 0 && headCountKv <= 0)
+				if (blockCount <= 0 || embeddingLength <= 0)
 				{
 					return null;
 				}
@@ -430,6 +451,7 @@ namespace FluxMux.Avalonia.Services
 					Architecture = "basalt",
 					BlockCount = blockCount,
 					EmbeddingLength = embeddingLength,
+					ContextLength = contextLength,
 					HeadCount = headCount,
 					HeadCountKv = headCountKv,
 					SlidingWindow = slidingWindow,
@@ -456,6 +478,7 @@ namespace FluxMux.Avalonia.Services
 			public string Architecture { get; init; } = string.Empty;
 			public int BlockCount { get; init; }
 			public int EmbeddingLength { get; init; }
+			public int ContextLength { get; init; }
 			public int HeadCount { get; init; }
 			public int HeadCountKv { get; init; }
 			public int SlidingWindow { get; init; }

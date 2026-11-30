@@ -100,7 +100,12 @@ public static class OpenAiStreamTelemetryProxy
 
         async Task WriteLineAsync(string text)
         {
-            await writer.WriteLineAsync(text.AsMemory(), cancellationToken).ConfigureAwait(false);
+            // SSE events must be terminated with a blank line (\n\n) to delimit events.
+            // A single \n is not a valid event boundary, so the consumer (Cline) cannot
+            // parse event boundaries correctly — causing corrupted JSON and premature
+            // "completed" signals.
+            await writer.WriteAsync(text.AsMemory(), cancellationToken).ConfigureAwait(false);
+            await writer.WriteAsync("\n\n".AsMemory(), cancellationToken).ConfigureAwait(false);
             await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
             await downstream.FlushAsync(cancellationToken).ConfigureAwait(false);
         }

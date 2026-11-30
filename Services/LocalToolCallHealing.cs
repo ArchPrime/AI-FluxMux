@@ -22,6 +22,64 @@ public static class LocalToolCallHealing
         @"<tool_call>(?<body>[\s\S]*?)(?:</tool_call>|$)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    // Common hallucinated tool names that Qwen models emit instead of the actual declared
+    // tool names. Maps the hallucinated name to the canonical declared name.
+    private static readonly Dictionary<string, string> ToolNameAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        { "edit_file", "editor" },
+        { "edit_file_line", "editor" },
+        { "write_file", "editor" },
+        { "create_file", "editor" },
+        { "read_file", "read_files" },
+        { "read_file_line", "read_files" },
+        { "list_files", "run_commands" },
+        { "list_directory", "run_commands" },
+        { "search_files", "search_codebase" },
+        { "grep_search", "search_codebase" },
+        { "run_terminal_cmd", "run_commands" },
+        { "execute_command", "run_commands" },
+        { "terminal", "run_commands" },
+        { "shell", "run_commands" },
+        { "fetch_url", "fetch_web_content" },
+        { "fetch_web", "fetch_web_content" },
+        { "web_fetch", "fetch_web_content" },
+        { "ask_user", "ask_question" },
+        { "ask_question_user", "ask_question" },
+        { "get_tool_schema", "composio_search_tools" },
+        { "search_tools", "composio_search_tools" },
+        { "manage_connections", "composio_manage_connections" },
+        { "execute_tool", "composio_multi_execute_tool" },
+        { "multi_execute", "composio_multi_execute_tool" },
+        { "wait_for_connections", "composio_wait_for_connections" },
+        { "skill", "skills" },
+        { "use_skill", "skills" },
+    };
+
+    private static string? ResolveToolName(string rawName, HashSet<string> declared)
+    {
+        if (declared.Contains(rawName))
+        {
+            return rawName;
+        }
+
+        // Try alias mapping
+        if (ToolNameAliases.TryGetValue(rawName, out var canonical) && declared.Contains(canonical))
+        {
+            return canonical;
+        }
+
+        // Try case-insensitive match against declared
+        foreach (var name in declared)
+        {
+            if (string.Equals(name, rawName, StringComparison.OrdinalIgnoreCase))
+            {
+                return name;
+            }
+        }
+
+        return null;
+    }
+
     private static readonly Regex GemmaToolCallRegex = new(
         @"<\|tool_call\|?>(?<body>[\s\S]*?)(?:<\|/?tool_call\|>|$)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -30,8 +88,30 @@ public static class LocalToolCallHealing
         @"<function=(?<name>[A-Za-z0-9_\-\.]+)>(?<body>[\s\S]*?)(?:</function>|$)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    // XML-style tool call format: <tool_calls><tool><tool_name>name</tool_name><parameter>key</parameter>value</tool></tool_calls>
+    private static readonly Regex ToolCallsBlockRegex = new(
+        @"<tool_calls>(?<body>[\s\S]*?)(?:</tool_calls>|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ToolBlockRegex = new(
+        @"<tool>(?<body>[\s\S]*?)(?:</tool>|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ToolNameRegex = new(
+        @"<tool_name>(?<name>[^<]+)</tool_name>",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ToolParameterRegex = new(
+        @"<parameter>(?<key>[^<]+)</parameter>\s*(?<value>[\s\S]*?)(?=</tool>|<tool_name>|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Regex ParameterEqualsRegex = new(
         @"<parameter=(?<key>[A-Za-z0-9_\-\.]+)>(?<value>[\s\S]*?)</parameter>",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // XML-style tool call format: <parameter>key</parameter>value
+    private static readonly Regex ParameterNoEqualsRegex = new(
+        @"<parameter>(?<key>[^<]+)</parameter>\s*(?<value>[\s\S]*?)(?=</function>|</tool>|</tool_call>|</tool_calls>|$)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex XmlArgRegex = new(
@@ -52,6 +132,9 @@ public static class LocalToolCallHealing
         "<|tool_call",
         "<function=",
         "[TOOL_CALL",
+        "<tool_calls",
+        "<tool>",
+        "<tool_name>",
     ];
 
     public readonly record struct HealStats(int Promoted, int Coerced, int Deduped, int Dropped = 0)
@@ -503,6 +586,7 @@ public static class LocalToolCallHealing
         CollectBlocks(parseText, GemmaToolCallRegex, declared, found, thinkSpans);
         CollectNamedFunctionBlocks(parseText, declared, found, thinkSpans);
         CollectDeclaredXmlRoots(parseText, declared, found, thinkSpans);
+        CollectToolCallsBlocks(parseText, declared, found, thinkSpans);
         found.Sort((left, right) => left.Start.CompareTo(right.Start));
         return DedupeParsed(found);
     }
@@ -535,9 +619,10 @@ public static class LocalToolCallHealing
     {
         foreach (Match match in FunctionEqualsRegex.Matches(text))
         {
-            var name = match.Groups["name"].Value.Trim();
+            var rawName = match.Groups["name"].Value.Trim();
+            var name = ResolveToolName(rawName, declared);
             if (InsideThink(match.Index, thinkSpans)
-                || !declared.Contains(name)
+                || name == null
                 || Overlaps(found, match.Index, match.Length))
             {
                 continue;
@@ -582,6 +667,61 @@ public static class LocalToolCallHealing
                 var inner = InnerXml(match.Value);
                 var args = CoerceArgumentsJson(inner, name) ?? "{}";
                 found.Add(new ParsedToolCall(name, args, match.Index, match.Length));
+            }
+        }
+    }
+
+    private static void CollectToolCallsBlocks(
+        string text,
+        HashSet<string> declared,
+        List<ParsedToolCall> found,
+        List<(int Start, int End)> thinkSpans)
+    {
+        foreach (Match blockMatch in ToolCallsBlockRegex.Matches(text))
+        {
+            if (InsideThink(blockMatch.Index, thinkSpans))
+            {
+                continue;
+            }
+
+            var blockBody = blockMatch.Groups["body"].Value;
+            foreach (Match toolMatch in ToolBlockRegex.Matches(blockBody))
+            {
+                var toolBody = toolMatch.Groups["body"].Value;
+                var nameMatch = ToolNameRegex.Match(toolBody);
+                if (!nameMatch.Success)
+                {
+                    continue;
+                }
+
+                var rawName = nameMatch.Groups["name"].Value.Trim();
+                var name = ResolveToolName(rawName, declared);
+                if (name == null)
+                {
+                    continue;
+                }
+
+                var args = new Dictionary<string, string>();
+                foreach (Match paramMatch in ToolParameterRegex.Matches(toolBody))
+                {
+                    var key = paramMatch.Groups["key"].Value.Trim();
+                    var value = paramMatch.Groups["value"].Value.Trim();
+                    if (!string.IsNullOrWhiteSpace(key) && !string.IsNullOrWhiteSpace(value))
+                    {
+                        args[key] = value;
+                    }
+                }
+
+                var argsJson = System.Text.Json.JsonSerializer.Serialize(args);
+                var matchIndex = blockMatch.Index + toolMatch.Index;
+                var matchLength = toolMatch.Length;
+
+                if (Overlaps(found, matchIndex, matchLength))
+                {
+                    continue;
+                }
+
+                found.Add(new ParsedToolCall(name, argsJson, matchIndex, matchLength));
             }
         }
     }
@@ -637,10 +777,26 @@ public static class LocalToolCallHealing
             }
         }
 
-        var firstLine = FirstToken(text);
-        if (declared.Contains(firstLine))
+        // XML-style body: <function=name>...</function> or <function=name>...
+        // This is the format the model emits for tool calls inside <tool_call> blocks.
+        var xmlMatch = FunctionEqualsRegex.Match(text);
+        if (xmlMatch.Success)
         {
-            name = firstLine;
+            var rawName = xmlMatch.Groups["name"].Value.Trim();
+            var resolvedName = ResolveToolName(rawName, declared);
+            if (resolvedName != null)
+            {
+                name = resolvedName;
+                args = CoerceArgumentsJson(xmlMatch.Groups["body"].Value, resolvedName) ?? "{}";
+                return true;
+            }
+        }
+
+        var firstLine = FirstToken(text);
+        var resolvedFirst = ResolveToolName(firstLine, declared);
+        if (resolvedFirst != null)
+        {
+            name = resolvedFirst;
             var rest = text[firstLine.Length..].Trim();
             args = CoerceArgumentsJson(rest, name) ?? "{}";
             return true;
@@ -682,12 +838,18 @@ public static class LocalToolCallHealing
         }
 
         var rawName = (obj["name"] ?? obj["function"]?["name"] ?? obj["tool"])?.ToString();
-        if (string.IsNullOrWhiteSpace(rawName) || !declared.Contains(rawName))
+        if (string.IsNullOrWhiteSpace(rawName))
         {
             return false;
         }
 
-        name = rawName.Trim();
+        var resolvedName = ResolveToolName(rawName.Trim(), declared);
+        if (resolvedName == null)
+        {
+            return false;
+        }
+
+        name = resolvedName;
         if (obj["arguments"] is JsonNode arguments)
         {
             args = arguments is JsonValue value && value.TryGetValue<string>(out var asString)
@@ -773,12 +935,24 @@ public static class LocalToolCallHealing
             return obj;
         }
 
+        // XML-style tool call format: <parameter>key</parameter>value
+        foreach (Match match in ParameterNoEqualsRegex.Matches(text))
+        {
+            obj[match.Groups["key"].Value.Trim()] = match.Groups["value"].Value.Trim();
+        }
+
+        if (obj.Count > 0)
+        {
+            return obj;
+        }
+
         foreach (Match match in XmlArgRegex.Matches(text))
         {
             var key = match.Groups["key"].Value;
             if (key.Equals("tool_call", StringComparison.OrdinalIgnoreCase)
                 || key.Equals("function", StringComparison.OrdinalIgnoreCase)
-                || key.Equals("think", StringComparison.OrdinalIgnoreCase))
+                || key.Equals("think", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("parameter", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }

@@ -1822,6 +1822,11 @@ public sealed class FluxMuxGatewayHost : IDisposable
             {
                 localDeclaredTools = names;
                 localAllowParallel = LocalToolCallHealing.AllowsParallelToolCalls(payload);
+                Log("[turn] local declared tools: [" + string.Join(",", names) + "]");
+            }
+            else
+            {
+                Log("[turn] local declared tools: EMPTY (payload tools=" + (payload["tools"] is JsonArray a ? a.Count.ToString() : "null") + ")");
             }
         }
 

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -23,6 +24,31 @@ namespace FluxMux.Avalonia.Services;
 /// </summary>
 public sealed class LocalToolCallHealSession
 {
+    public static Action<string>? OnDiagLog { get; set; }
+
+    private static readonly string DiagLogPath = Path.Combine(
+        AppContext.BaseDirectory, "..", "..", "..", "..", "Logs", "ToolHeal_Diag.log");
+
+    private static void DiagLog(string message)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(DiagLogPath);
+            if (dir != null) Directory.CreateDirectory(dir);
+            File.AppendAllText(DiagLogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + message + Environment.NewLine);
+        }
+        catch
+        {
+        }
+        try
+        {
+            OnDiagLog?.Invoke(message);
+        }
+        catch
+        {
+        }
+    }
+
     private readonly HashSet<string> _declared;
     private readonly bool _allowParallel;
     private readonly LocalSessionArtifacts? _artifacts;
@@ -55,6 +81,10 @@ public sealed class LocalToolCallHealSession
         if (_declared.Count == 0
             || !line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
         {
+            if (_declared.Count == 0 && line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                DiagLog("BYPASS: declared tools empty, line=" + line.Substring(0, Math.Min(200, line.Length)));
+            }
             return new LineDecision(true, line, Array.Empty<string>());
         }
 
@@ -157,7 +187,7 @@ public sealed class LocalToolCallHealSession
             return Array.Empty<string>();
         }
 
-        return ["data: " + ContentDelta(held, "stop").ToJsonString()];
+        return ["data: " + ContentDelta(held).ToJsonString()];
     }
 
     private bool ApplyDelta(JsonObject root, ref string[] extrasBefore)
@@ -247,6 +277,7 @@ public sealed class LocalToolCallHealSession
                     continue;
                 }
 
+                DiagLog("DETECTED markup at " + markupAt + " in content=" + content.Substring(0, Math.Min(200, content.Length)));
                 var prefix = content[..markupAt];
                 _held.Append(content[markupAt..]);
                 _holding = true;
@@ -385,6 +416,7 @@ public sealed class LocalToolCallHealSession
         var message = new JsonObject { ["content"] = held };
         if (!LocalToolCallHealing.HealMessage(message, _declared, _allowParallel, _artifacts))
         {
+            DiagLog("HEAL FAILED: HealMessage returned false. declared=[" + string.Join(",", _declared) + "] held=" + held.Substring(0, Math.Min(300, held.Length)));
             return false;
         }
 

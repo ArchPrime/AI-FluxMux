@@ -111,12 +111,22 @@ public static class ModelCapabilityHeuristic
 
 		// 2) Template-driven detection: trust the markers the template itself declares.
 		bool toolCall = template.Contains("tool_call", StringComparison.Ordinal)
-						|| template.Contains("tools", StringComparison.Ordinal);
-		bool reasoningEffort = template.Contains("reasoning_effort", StringComparison.Ordinal);
+						|| template.Contains("tools", StringComparison.Ordinal)
+						|| template.Contains("tool_calls", StringComparison.Ordinal)
+						|| template.Contains("function_call", StringComparison.Ordinal)
+						|| template.Contains("function_calls", StringComparison.Ordinal)
+						|| template.Contains("<tool_call", StringComparison.OrdinalIgnoreCase)
+						|| template.Contains("<function=", StringComparison.OrdinalIgnoreCase)
+						|| template.Contains("tool_call_id", StringComparison.Ordinal)
+						|| template.Contains("tool_call_id", StringComparison.OrdinalIgnoreCase);
+		bool reasoningEffort = template.Contains("reasoning_effort", StringComparison.Ordinal)
+						|| template.Contains("reasoning_effort", StringComparison.OrdinalIgnoreCase);
 		bool thinking = template.Contains("enable_thinking", StringComparison.Ordinal)
 						|| template.Contains("reasoning_content", StringComparison.Ordinal)
 						|| template.Contains("<think", StringComparison.OrdinalIgnoreCase)
-						|| template.Contains("content_thinking", StringComparison.Ordinal);
+						|| template.Contains("content_thinking", StringComparison.Ordinal)
+						|| template.Contains("<|think", StringComparison.OrdinalIgnoreCase)
+						|| template.Contains("<|reasoning", StringComparison.OrdinalIgnoreCase);
 		bool vision = template.Contains("vision_start", StringComparison.Ordinal)
 						|| template.Contains("media_marker", StringComparison.Ordinal)
 						|| LooksLikeVisionModelName(stem)
@@ -209,6 +219,104 @@ public static class ModelCapabilityHeuristic
 
 		// Llama 3.x: tool calling via the llama3 template.
 		if (stem.Contains("llama", StringComparison.OrdinalIgnoreCase) || arch.Contains("llama", StringComparison.Ordinal))
+		{
+			return new ModelCapabilityProfile
+			{
+				SupportsToolCalls = true,
+				SupportsReasoningEffort = template.Contains("reasoning_effort", StringComparison.Ordinal),
+				HasThinking = template.Contains("reasoning_content", StringComparison.Ordinal),
+				VisionLikely = LooksLikeVisionModelName(stem),
+				Confidence = ModelCapabilityConfidence.High,
+				DiagnosticsNote = null,
+			};
+		}
+
+		// Gemma 2/3: tool calling via the gemma template (function_call markers).
+		if (stem.Contains("gemma", StringComparison.OrdinalIgnoreCase) || arch.Contains("gemma", StringComparison.Ordinal))
+		{
+			return new ModelCapabilityProfile
+			{
+				SupportsToolCalls = true,
+				SupportsReasoningEffort = template.Contains("reasoning_effort", StringComparison.Ordinal),
+				HasThinking = template.Contains("enable_thinking", StringComparison.Ordinal) || template.Contains("reasoning_content", StringComparison.Ordinal),
+				VisionLikely = LooksLikeVisionModelName(stem),
+				Confidence = ModelCapabilityConfidence.High,
+				DiagnosticsNote = null,
+			};
+		}
+
+		// Mistral / Mixtral: tool calling via the mistral template.
+		if (stem.Contains("mistral", StringComparison.OrdinalIgnoreCase) || stem.Contains("mixtral", StringComparison.OrdinalIgnoreCase) || arch.Contains("mistral", StringComparison.Ordinal))
+		{
+			return new ModelCapabilityProfile
+			{
+				SupportsToolCalls = true,
+				SupportsReasoningEffort = template.Contains("reasoning_effort", StringComparison.Ordinal),
+				HasThinking = template.Contains("reasoning_content", StringComparison.Ordinal),
+				VisionLikely = LooksLikeVisionModelName(stem),
+				Confidence = ModelCapabilityConfidence.High,
+				DiagnosticsNote = null,
+			};
+		}
+
+		// DeepSeek: tool calling via the deepseek template.
+		if (stem.Contains("deepseek", StringComparison.OrdinalIgnoreCase) || arch.Contains("deepseek", StringComparison.Ordinal))
+		{
+			return new ModelCapabilityProfile
+			{
+				SupportsToolCalls = true,
+				SupportsReasoningEffort = template.Contains("reasoning_effort", StringComparison.Ordinal),
+				HasThinking = template.Contains("reasoning_content", StringComparison.Ordinal) || template.Contains("<think", StringComparison.OrdinalIgnoreCase),
+				VisionLikely = LooksLikeVisionModelName(stem),
+				Confidence = ModelCapabilityConfidence.High,
+				DiagnosticsNote = null,
+			};
+		}
+
+		// Phi-3/4: tool calling via the phi template.
+		if (stem.Contains("phi-", StringComparison.OrdinalIgnoreCase) || stem.Contains("phi3", StringComparison.OrdinalIgnoreCase) || stem.Contains("phi4", StringComparison.OrdinalIgnoreCase) || arch.Contains("phi", StringComparison.Ordinal))
+		{
+			return new ModelCapabilityProfile
+			{
+				SupportsToolCalls = true,
+				SupportsReasoningEffort = template.Contains("reasoning_effort", StringComparison.Ordinal),
+				HasThinking = template.Contains("reasoning_content", StringComparison.Ordinal),
+				VisionLikely = LooksLikeVisionModelName(stem),
+				Confidence = ModelCapabilityConfidence.High,
+				DiagnosticsNote = null,
+			};
+		}
+
+		// Yi: tool calling via the yi template.
+		if (stem.Contains("yi-", StringComparison.OrdinalIgnoreCase) || stem.Contains("yi1", StringComparison.OrdinalIgnoreCase) || stem.Contains("yi2", StringComparison.OrdinalIgnoreCase) || arch.Contains("yi", StringComparison.Ordinal))
+		{
+			return new ModelCapabilityProfile
+			{
+				SupportsToolCalls = true,
+				SupportsReasoningEffort = template.Contains("reasoning_effort", StringComparison.Ordinal),
+				HasThinking = template.Contains("reasoning_content", StringComparison.Ordinal),
+				VisionLikely = LooksLikeVisionModelName(stem),
+				Confidence = ModelCapabilityConfidence.High,
+				DiagnosticsNote = null,
+			};
+		}
+
+		// Command-R / Command-R+: tool calling via the command-r template.
+		if (stem.Contains("command-r", StringComparison.OrdinalIgnoreCase) || stem.Contains("command_r", StringComparison.OrdinalIgnoreCase) || arch.Contains("command", StringComparison.Ordinal))
+		{
+			return new ModelCapabilityProfile
+			{
+				SupportsToolCalls = true,
+				SupportsReasoningEffort = false,
+				HasThinking = false,
+				VisionLikely = LooksLikeVisionModelName(stem),
+				Confidence = ModelCapabilityConfidence.High,
+				DiagnosticsNote = null,
+			};
+		}
+
+		// Falcon: tool calling via the falcon template.
+		if (stem.Contains("falcon", StringComparison.OrdinalIgnoreCase) || arch.Contains("falcon", StringComparison.Ordinal))
 		{
 			return new ModelCapabilityProfile
 			{
