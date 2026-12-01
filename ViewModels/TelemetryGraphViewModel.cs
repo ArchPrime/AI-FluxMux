@@ -1191,12 +1191,11 @@ public partial class TelemetryGraphViewModel : ViewModelBase
                 var newest = _maxX; // the most recent turn index
                 var slot = 100.0 / _scrollWindow;
                 nx = 100.0 - (newest - p.X + _scrollOffset) * slot + barWidthOffset;
-                // Skip bars that are entirely off-screen. The bar width is 5.0 units, so a bar
-                // centered at nx is visible when nx-2.5 < 100 AND nx+2.5 > 0, i.e. nx > -2.5 AND
-                // nx < 102.5. The previous threshold (-3.5/103.5) was half the bar width plus 1,
-                // which let a bar whose center was off-screen still render its on-screen edge,
-                // creating the "extra bars" and "overlaid bars" effect.
-                if (nx < -2.5 || nx > 102.5)
+                // Skip bars that are entirely off-screen. The bar width is 7.0 units, so a bar
+                // centered at nx is visible when nx-3.5 < 100 AND nx+3.5 > 0, i.e. nx > -3.5 AND
+                // nx < 103.5. (12 Jan: the previous threshold of -2.5/102.5 assumed a 5.0-unit
+                // bar width, which caused bars to disappear and reappear as they scrolled.)
+                if (nx < -3.5 || nx > 103.5)
                 {
                     continue;
                 }

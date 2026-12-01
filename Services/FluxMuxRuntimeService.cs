@@ -759,7 +759,24 @@ public sealed class FluxMuxRuntimeService
 		get
 		{
 			Process localServerProcess = _localServerProcess;
-			return (localServerProcess != null && !localServerProcess.HasExited) ? _localServerProcess.Id : 0;
+			if (localServerProcess == null)
+			{
+				return 0;
+			}
+
+			// HasExited can throw InvalidOperationException if the process handle is invalid.
+			// Treat that as "exited" (return 0). (12 Jan: AutoTune click crashed the app.)
+			bool hasExited;
+			try
+			{
+				hasExited = localServerProcess.HasExited;
+			}
+			catch (InvalidOperationException)
+			{
+				return 0;
+			}
+
+			return hasExited ? 0 : localServerProcess.Id;
 		}
 	}
 
@@ -1535,13 +1552,51 @@ public sealed class FluxMuxRuntimeService
 	public bool IsManagedLocalProfileLive(string model, string variant)
 	{
 		Process localServerProcess = _localServerProcess;
-		return localServerProcess != null && !localServerProcess.HasExited && _managedLocalPort > 0 && _managedLocalModel.Equals(model ?? string.Empty, StringComparison.OrdinalIgnoreCase) && FirstNonEmpty(_managedLocalVariant, "(defaults)").Equals(FirstNonEmpty(variant, "(defaults)"), StringComparison.OrdinalIgnoreCase);
+		if (localServerProcess == null || _managedLocalPort <= 0)
+		{
+			return false;
+		}
+
+		// HasExited can throw InvalidOperationException if the process handle is invalid
+		// (e.g. the process was disposed or the OS reaped it). Treat that as "not alive".
+		// (12 Jan: AutoTune click crashed the app with "No process is associated with this object"
+		// because the llama-server process had exited and the Process object was stale.)
+		bool hasExited;
+		try
+		{
+			hasExited = localServerProcess.HasExited;
+		}
+		catch (InvalidOperationException)
+		{
+			return false;
+		}
+
+		return !hasExited
+			&& _managedLocalModel.Equals(model ?? string.Empty, StringComparison.OrdinalIgnoreCase)
+			&& FirstNonEmpty(_managedLocalVariant, "(defaults)").Equals(FirstNonEmpty(variant, "(defaults)"), StringComparison.OrdinalIgnoreCase);
 	}
 
 	public bool IsManagedLocalAlive()
 	{
 		Process localServerProcess = _localServerProcess;
-		return localServerProcess != null && !localServerProcess.HasExited && _managedLocalPort > 0;
+		if (localServerProcess == null || _managedLocalPort <= 0)
+		{
+			return false;
+		}
+
+		// HasExited can throw InvalidOperationException if the process handle is invalid.
+		// Treat that as "not alive". (12 Jan: AutoTune click crashed the app.)
+		bool hasExited;
+		try
+		{
+			hasExited = localServerProcess.HasExited;
+		}
+		catch (InvalidOperationException)
+		{
+			return false;
+		}
+
+		return !hasExited;
 	}
 
 	/// <summary>
@@ -4512,7 +4567,15 @@ public sealed class FluxMuxRuntimeService
 			if (await IsLlamaEndpointReadyAsync(localBackendPort, launchToken))
 			{
 				localServerProcess = _localServerProcess;
-				if (localServerProcess != null && !localServerProcess.HasExited && _managedLocalPort == localBackendPort && _managedLocalModel.Equals(selectedLocalModel, StringComparison.OrdinalIgnoreCase))
+				// HasExited can throw InvalidOperationException if the process handle is invalid.
+				// Treat that as "exited". (12 Jan: AutoTune click crashed the app.)
+				bool isAlive = false;
+				if (localServerProcess != null)
+				{
+					try { isAlive = !localServerProcess.HasExited; }
+					catch (InvalidOperationException) { isAlive = false; }
+				}
+				if (isAlive && _managedLocalPort == localBackendPort && _managedLocalModel.Equals(selectedLocalModel, StringComparison.OrdinalIgnoreCase))
 				{
 					alreadyRunningThisProfile = FirstNonEmpty(_managedLocalVariant, "(defaults)").Equals(FirstNonEmpty(selectedVariant, "(defaults)"), StringComparison.OrdinalIgnoreCase);
 				}
@@ -4551,7 +4614,15 @@ public sealed class FluxMuxRuntimeService
 			if (await IsLlamaEndpointReadyAsync(localBackendPort, launchToken))
 			{
 				localServerProcess = _localServerProcess;
-				if (localServerProcess == null || localServerProcess.HasExited)
+				// HasExited can throw InvalidOperationException if the process handle is invalid.
+				// Treat that as "exited". (12 Jan: AutoTune click crashed the app.)
+				bool hasExited = false;
+				if (localServerProcess != null)
+				{
+					try { hasExited = localServerProcess.HasExited; }
+					catch (InvalidOperationException) { hasExited = true; }
+				}
+				if (localServerProcess == null || hasExited)
 				{
 					string ownerText = (TryGetLocalEndpointOwnerByPort(localBackendPort, out int ownerPid, out string ownerName) ? $"{ownerName} (PID {ownerPid})" : "another process");
 					return new RuntimeActionResult
@@ -4563,7 +4634,15 @@ public sealed class FluxMuxRuntimeService
 				}
 			}
 			localServerProcess = _localServerProcess;
-			if (localServerProcess != null && !localServerProcess.HasExited)
+			// HasExited can throw InvalidOperationException if the process handle is invalid.
+			// Treat that as "exited". (12 Jan: AutoTune click crashed the app.)
+			bool processAlive = false;
+			if (localServerProcess != null)
+			{
+				try { processAlive = !localServerProcess.HasExited; }
+				catch (InvalidOperationException) { processAlive = false; }
+			}
+			if (processAlive)
 			{
 				reclaimableVramGiB = EstimateManagedLocalReclaimableVramGiB(modelDirectory);
 				progressReporter?.Invoke("AI-FluxMux is stopping the previous " + engineName);

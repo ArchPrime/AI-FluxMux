@@ -5047,7 +5047,10 @@ public sealed class FluxMuxGatewayHost : IDisposable
             string task;
             if (!string.IsNullOrWhiteSpace(existing.Task) && !pivoted)
             {
-                task = existing.Task; // keep the stable task
+                // Keep the stable task, but re-distill it to strip any system-generated noise
+                // that was captured on a previous turn (12 Jan: "Older pictures were not
+                // forwarded to llama-server..." was polluting the stored task).
+                task = DistillTask(existing.Task);
             }
             else if (string.IsNullOrWhiteSpace(existing.Task))
             {
@@ -5076,11 +5079,13 @@ public sealed class FluxMuxGatewayHost : IDisposable
             // material (verbatim + prior task anchor) so the reading model can later judge whether
             // it was a pivot, a correction, or ordinary steering. Bias toward recall: over-capturing
             // is cheap (bounded, disk-only), under-capturing loses fidelity.
+            // (12 Jan: distill the user message to strip system-generated noise like
+            // "Older pictures were not forwarded to llama-server..." before recording.)
             if (essence is not null && !string.IsNullOrWhiteSpace(lastUser)
                 && (pivoted || LooksLikeCommentary(lastUser)))
             {
-                essence.RecordIntentShift(lastUser, existing.Task);
-                Log("vibe-state: intent-shift candidate captured (verbatim, " + lastUser.Length + " chars) — " + TruncateForLog(lastUser));
+                essence.RecordIntentShift(DistillTask(lastUser, 500), existing.Task);
+                Log("vibe-state: intent-shift candidate captured (distilled, " + lastUser.Length + " chars) — " + TruncateForLog(lastUser));
             }
 
             // The note carries only the person's words (27 Nov). Its State used to be a digest of
@@ -5101,7 +5106,9 @@ public sealed class FluxMuxGatewayHost : IDisposable
             // message. The distilled line states the task and the person's latest steer in one
             // sentence, which is what a resumed session actually needs. It still changes only
             // when the person says something new (better for the prompt cache).
-            var state = DistilledState(task, lastUser);
+            // (12 Jan: distill the user message to strip system-generated noise like
+            // "Older pictures were not forwarded to llama-server..." before using it as the steer.)
+            var state = DistilledState(task, DistillTask(lastUser, 200));
             var next = string.Empty;
 
             var newState = new VibeState
@@ -5537,8 +5544,25 @@ public sealed class FluxMuxGatewayHost : IDisposable
 
         var text = raw.Trim();
 
+        // Strip system-generated noise that gets prepended to the user's message. These are
+        // not part of the user's actual steer and should not appear in the VIBE STATE.
+        // (12 Jan: "Older pictures were not forwarded to llama-server..." was polluting the
+        // task and steer lines, making them unreadable.)
+        var systemNoise = new[]
+        {
+            "Older pictures were not forwarded to llama-server.",
+            "This Client-app chat can continue.",
+            "Attach the picture in the Client app on the next message if llama-server needs that frame.",
+            "The latest pictures, plus any you attach on this turn, are visible.",
+        };
+
+        foreach (var noise in systemNoise)
+        {
+            text = text.Replace(noise, string.Empty);
+        }
+
         // Collapse all whitespace (newlines, multiple spaces) into single spaces.
-        text = System.Text.RegularExpressions.Regex.Replace(text, @"\s+", " ");
+        text = System.Text.RegularExpressions.Regex.Replace(text, @"\s+", " ").Trim();
 
         // Strip leading conversational filler. These are common openers that carry no task meaning.
         // Applied repeatedly so "ok, please also can you..." collapses fully.
