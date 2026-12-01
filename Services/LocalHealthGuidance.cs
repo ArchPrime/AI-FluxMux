@@ -124,19 +124,21 @@ public static class LocalHealthGuidance
         int? managedPid,
         string? overflow,
         string? stderrTail,
-        string? localModel = null)
+        string? localModel = null,
+        string? serverType = null)
     {
         _ = probePort;
         _ = managedPid;
         _ = portOpen;
 
         var model = LocalModelName(localModel);
+        var server = string.IsNullOrWhiteSpace(serverType) ? "Local model" : serverType;
 
         if (ready)
         {
             if (string.IsNullOrWhiteSpace(overflow))
             {
-                return "llama-server is up with " + model
+                return server + " is up with " + model
                     + ". The Client app should use the AI-FluxMux address http://127.0.0.1:"
                     + publicPort.ToString(CultureInfo.InvariantCulture) + ".";
             }
@@ -146,12 +148,12 @@ public static class LocalHealthGuidance
 
         if (managedAlive)
         {
-            var stuck = "llama-server is still starting. Wait until " + model
+            var stuck = server + " is still starting. Wait until " + model
                 + " finishes loading. If this stays for several minutes, "
                 + ControlLabelMarkup.Mark("Stop")
                 + " and "
                 + ControlLabelMarkup.Mark("Launch")
-                + " this model profile again. If the llama-server log mentions out of memory, lower Context or GPU layers on this model profile, "
+                + " this model profile again. If the log mentions out of memory, lower Context or GPU layers on this model profile, "
                 + ControlLabelMarkup.Mark("Save profile")
                 + ", then "
                 + ControlLabelMarkup.Mark("Launch")
@@ -159,7 +161,7 @@ public static class LocalHealthGuidance
             return AppendStderr(stuck, stderrTail);
         }
 
-        var down = "llama-server is not answering. "
+        var down = server + " is not answering. "
             + ControlLabelMarkup.Mark("Launch")
             + " the local model profile again from Quick Select (or "
             + ControlLabelMarkup.Mark("Validate to endpoint")
@@ -171,7 +173,7 @@ public static class LocalHealthGuidance
     public static string BuildPublicGatewayMiss(string localDetails, int publicPort)
     {
         var prefix = string.IsNullOrWhiteSpace(localDetails)
-            ? "llama-server is up."
+            ? "Local model is up."
             : localDetails.Trim();
         return prefix
             + " The AI-FluxMux public address http://127.0.0.1:"
@@ -210,11 +212,11 @@ public static class LocalHealthGuidance
             var over = match.Groups["over"].Value;
             return "Problem: a recent local request did not fit Context. This request used about "
                 + used + " tokens; the loaded model profile's Context is " + ctx + " (" + over + " over). "
-                + "What to do: in Model Profiles, raise Context on this model profile (or load a model profile with a larger Context), then wait for llama-server to reload. You can also start a shorter chat.";
+                + "What to do: start a new chat with a smaller prompt.";
         }
 
         return "Problem: a recent local request did not fit Context. "
-            + "What to do: in Model Profiles, raise Context on this model profile (or load a model profile with a larger Context), then wait for llama-server to reload. You can also start a shorter chat.";
+            + "What to do: start a new chat with a smaller prompt.";
     }
 
     private static string AppendStderr(string message, string? stderrTail)

@@ -140,6 +140,16 @@ public static class LocalPrioritySettingsCalculator
 
         int BaseContextPick()
         {
+            // Basalt models have a different VRAM context paradigm: they keep the most-used KV
+            // entries on the card and spill the least-used ones to system RAM as needed. This
+            // means the context window is NOT hard-limited by VRAM the way it is for llama-server.
+            // When Context length is the top priority, offer the model's full native window —
+            // basalt will handle the overflow to RAM automatically.
+            if (advice.BasaltEngine && context == 0 && advice.ModelMaxCtx > 0)
+            {
+                return Math.Min(advice.ModelMaxCtx, DeepSeekHarnessSetup.MaxLocalContextWindowWithYarn);
+            }
+
             return speed == 0
                 ? advice.ContextPriorityLower
                 : context == 0
@@ -164,7 +174,8 @@ public static class LocalPrioritySettingsCalculator
             wizardContext,
             currentContext,
             imagesOn ? advice.ContextPriorityFirst : 0,
-            Math.Max(advice.ModelMaxCtx, extendedCeiling));
+            Math.Max(advice.ModelMaxCtx, extendedCeiling),
+            contextIsTopPriority: context == 0);
 
         var gpuMode = context == 0
             ? advice.OffloadModeAtMaxContext
@@ -179,8 +190,11 @@ public static class LocalPrioritySettingsCalculator
             gpuMode = "GPU + CPU";
         }
         // When extending, ensure the KV overflow can actually spill to RAM.
+        // For basalt models with Context as the top priority, also force Unlimited: basalt's
+        // paradigm is that spilling to RAM is intended for less-used elements.
         var cacheRam = advice.CacheRam;
-        if (extendContextIntoRam && extendedCeiling > 0
+        if ((extendContextIntoRam && extendedCeiling > 0
+            || (advice.BasaltEngine && context == 0))
             && !cacheRam.Equals("Unlimited", StringComparison.OrdinalIgnoreCase))
         {
             cacheRam = "Unlimited";
@@ -194,13 +208,19 @@ public static class LocalPrioritySettingsCalculator
             ? ClampKvCacheTypeForPriorities(kvCacheChoice, resolved)
             : fidelity == 0 && advice.PreferFitEnabled == false
                 ? "f16"
-                : PickKvTypeForYarnFit(advice, int.TryParse(ctx, NumberStyles.Integer, CultureInfo.InvariantCulture, out var ctxInt) ? ctxInt : 0, extendContextIntoRam, effectiveKvBytesPerToken);
+                : advice.BasaltEngine && context == 0
+                    ? MinimumKvCacheType // Basalt handles KV overflow to RAM natively; keep the best quality.
+                    : PickKvTypeForYarnFit(advice, int.TryParse(ctx, NumberStyles.Integer, CultureInfo.InvariantCulture, out var ctxInt) ? ctxInt : 0, extendContextIntoRam, effectiveKvBytesPerToken);
         // Context length first with Fidelity below it, and the model's own window larger than what
         // fits at this cache type (28 Nov: Inkling 2 Mini, 1M window, 668K at q8_0 with Images):
         // step down the ladder until the window fits, as far as q4_0.
+        // For basalt models with Context as the top priority, skip this: basalt handles the KV
+        // overflow to RAM natively, so degrading the cache type to fit more in VRAM is
+        // counterproductive (it adds compression overhead for no benefit).
         var extendingIntoRam = extendContextIntoRam && extendedCeiling > 0 && nativeCeiling > 0;
         var widenedUncapped = 0;
         if (kvCacheChoice is null && context == 0 && !extendingIntoRam && !KvMinimumApplies(resolved)
+            && !(advice.BasaltEngine && context == 0)
             && advice.ContextPriorityFirst > 0 && advice.ModelMaxCtx > advice.ContextPriorityFirst
             && int.TryParse(ctx, NumberStyles.Integer, CultureInfo.InvariantCulture, out var atLadderTop)
             && atLadderTop >= advice.ContextPriorityFirst)
@@ -250,8 +270,10 @@ public static class LocalPrioritySettingsCalculator
         // in ordinary memory. Fit-to-VRAM (KV compression to squeeze more onto the card) is
         // counterproductive there — it adds compression overhead for no benefit, since the
         // extra context is deliberately spilling to RAM.
+        // For basalt models with Context as the top priority, fit is also disabled: basalt
+        // handles the KV overflow to RAM natively, so squeezing more into VRAM is pointless.
         var extending = extendContextIntoRam && extendedCeiling > 0 && nativeCeiling > 0;
-        var fit = extending
+        var fit = extending || (advice.BasaltEngine && context == 0)
             ? "Disabled"
             : speed == 0 && !advice.PreferFitEnabled ? "Disabled" : "Enabled";
         var batch = context == 0
@@ -307,13 +329,20 @@ public static class LocalPrioritySettingsCalculator
         }
 
         // A learned compute buffer that grows with micro-batch x Context (28 Nov): fit both to the card.
+        // For basalt models with Context as the top priority, skip this step: basalt handles the
+        // KV overflow to RAM natively (it keeps the most-used entries on the card and spills the
+        // rest), so the learned-compute fit would incorrectly shrink the context to what fits in
+        // VRAM alone.
         var swaFullSetting = advice.SlidingWindowPattern ? "Disabled" : advice.EnableSwaFull ? "Enabled" : currentSwaFull;
-        (ctx, ubatch, batch) = FitToLearnedCompute(
-            advice, ctx, ubatch, batch,
-            LearnedComputeBuffer.KvKey(kv, swaFullSetting.Equals("Enabled", StringComparison.OrdinalIgnoreCase)),
-            contextOutranksSpeed: context < speed,
-            reserveBytes: drafterReserveBytes,
-            extraKvBytesPerToken: drafterKvPerToken);
+        if (!(advice.BasaltEngine && context == 0))
+        {
+            (ctx, ubatch, batch) = FitToLearnedCompute(
+                advice, ctx, ubatch, batch,
+                LearnedComputeBuffer.KvKey(kv, swaFullSetting.Equals("Enabled", StringComparison.OrdinalIgnoreCase)),
+                contextOutranksSpeed: context < speed,
+                reserveBytes: drafterReserveBytes,
+                extraKvBytesPerToken: drafterKvPerToken);
+        }
 
         return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -848,7 +877,7 @@ public static class LocalPrioritySettingsCalculator
     /// and not a text-only window after Images was turned on.
     /// <paramref name="adviceCeiling"/> is Context-first when Images are on; 0 means no Images cap.
     /// </summary>
-    public static string KeepHandTunedContext(int wizardValue, string? currentValue, int adviceCeiling = 0, int maxContextWindow = 0)
+    public static string KeepHandTunedContext(int wizardValue, string? currentValue, int adviceCeiling = 0, int maxContextWindow = 0, bool contextIsTopPriority = false)
     {
         if (!int.TryParse(currentValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out var current)
             || current <= 0)
@@ -862,7 +891,13 @@ public static class LocalPrioritySettingsCalculator
             return wizardValue.ToString(CultureInfo.InvariantCulture);
         }
 
-        if (adviceCeiling > 0 && current > adviceCeiling)
+        // When Context length is the top priority, the wizard already chose the maximum context
+        // the hardware can support. Clamping it down to adviceCeiling (which is the context that
+        // fits in VRAM at the current KV cache type) contradicts the user's explicit priority —
+        // they asked for the most context, not the most context that fits in VRAM alone.
+        // (12 Jan: user set Context as top priority, AutoTune dropped it from 262k to 212k
+        // because adviceCeiling was 212k, even though the model's native window is 262k.)
+        if (!contextIsTopPriority && adviceCeiling > 0 && current > adviceCeiling)
         {
             current = adviceCeiling;
         }

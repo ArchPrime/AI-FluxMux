@@ -654,8 +654,15 @@ public partial class MainWindow : Window
 
             label.Text = item.Text;
             label.IsVisible = true;
-            var x = item.Position / 100.0 * cw;
-            var labelWidth = label.DesiredSize.Width;
+            // The bars are positioned in a 100×100 coordinate space that maps to the plot area
+            // (inside the 1px border on each side). The axis labels are positioned in the canvas
+            // space (which includes the border). To align the bars with the axis labels, we need
+            // to map the axis label's X coordinate (0-100) to the canvas space (1-99, accounting
+            // for the 1px border on each side).
+            var x = 1.0 + item.Position / 100.0 * (cw - 2.0);
+            // Use Bounds.Width (the rendered width) instead of DesiredSize.Width (the measured
+            // width) so the label is centered on its actual text, not its initial measurement.
+            var labelWidth = label.Bounds.Width > 0 ? label.Bounds.Width : label.DesiredSize.Width;
             double left;
             if (item.IsAxisMax)
             {

@@ -385,16 +385,12 @@ public static class PortRulesPostMortem
 
         // When Port rules are off (or the profile's compaction mode is "None / endpoint
         // managed"), the overflow was NOT caused by a Port rule — it was a safety check that
-        // runs regardless of Port rules. Naming "Port rule Headroom / Watermark %" and
-        // "Servers → Port rules" here would misattribute the cause to a setting the
-        // user explicitly disabled. In that case, state the cause plainly and point at the
-        // levers that actually apply (launch a higher-Context profile, or start a smaller chat).
+        // runs regardless of Port rules. State the cause plainly.
         if (!portRulesActive)
         {
             return ChatTurnCannotContinue
                 + "it was too large to fit into the remaining Context space. "
-                + "You can try recovering the chat by launching a model profile with larger **Context**, if you have one, then hitting retry. "
-                + "Otherwise start a new chat. Consider a simpler request.";
+                + "Start a new chat with a smaller prompt.";
         }
 
         var compactBit = compactApplied
@@ -421,9 +417,7 @@ public static class PortRulesPostMortem
             + "Those settings are in "
             + PortRulesLocation
             + ". "
-            + RaiseContextAdvice
-            + " "
-            + SmallerNextStepAdvice;
+            + "Start a new chat with a smaller prompt.";
     }
 
     public static string HangLimitName(

@@ -562,7 +562,7 @@ namespace FluxMux.Avalonia.Services
 					"and select it.");
 			}
 
-			string kv = NormalizeKv(ReadString(profile, "LocalKvCacheTypeK"));
+			string kv = NormalizeKv(ReadString(profile, "LocalKvCacheTypeK"), ReadBasaltArchitecture(modelPath));
 			string gpu = ReadString(profile, "LocalMainGpu");
 			if (string.IsNullOrWhiteSpace(gpu) || gpu.Equals("Auto", StringComparison.OrdinalIgnoreCase))
 			{
@@ -594,7 +594,8 @@ namespace FluxMux.Avalonia.Services
 						["model"] = modelPath,
 						["gpu"] = gpu,
 						["kv"] = kv,
-						["max-context"] = maxContext
+						["max-context"] = maxContext,
+						["fit-max-tokens"] = true
 					}
 				},
 				["engine"] = new JsonObject
@@ -650,22 +651,144 @@ namespace FluxMux.Avalonia.Services
 			return string.Join(" ", args);
 		}
 
-		private static string NormalizeKv(string raw)
+		/// <summary>
+		/// Reads the model's architecture (e.g. "qwen35", "inkling2") from a .basalt file's embedded
+		/// GGUF metadata. Returns empty string when the file can't be read or the metadata is missing.
+		/// </summary>
+		public static string ReadBasaltArchitecture(string modelPath)
 		{
-			// Basalt accepts "int8", "fp8", "bf16". Map llama-style KV types to the nearest Basalt one.
+			if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath))
+			{
+				return string.Empty;
+			}
+
+			try
+			{
+				using var fs = new FileStream(modelPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+				var header = new byte[64];
+				if (fs.Read(header, 0, 64) != 64)
+				{
+					return string.Empty;
+				}
+
+				if (header[0] != (byte)'B' || header[1] != (byte)'A' || header[2] != (byte)'S' ||
+				    header[3] != (byte)'A' || header[4] != (byte)'L' || header[5] != (byte)'T' ||
+				    header[6] != (byte)'M' || header[7] != (byte)'F')
+				{
+					return string.Empty;
+				}
+
+				int nSections = BitConverter.ToInt32(header, 12);
+				if (nSections <= 0 || nSections > 511)
+				{
+					return string.Empty;
+				}
+
+				const int entrySize = 128;
+				int tableBytes = nSections * entrySize;
+				if (tableBytes > 64 * 1024)
+				{
+					return string.Empty;
+				}
+
+				var table = new byte[tableBytes];
+				int read = 0;
+				fs.Seek(64, SeekOrigin.Begin);
+				while (read < tableBytes)
+				{
+					int n = fs.Read(table, read, tableBytes - read);
+					if (n <= 0)
+					{
+						break;
+					}
+					read += n;
+				}
+
+				long metaOffset = -1;
+				int metaBytes = -1;
+				for (int i = 0; i < nSections; i++)
+				{
+					int entryStart = i * entrySize;
+					int nameEnd = entryStart;
+					while (nameEnd < entryStart + 64 && table[nameEnd] != 0)
+					{
+						nameEnd++;
+					}
+					string name = System.Text.Encoding.UTF8.GetString(table, entryStart, nameEnd - entryStart);
+					if (name == "meta")
+					{
+						metaOffset = BitConverter.ToInt64(table, entryStart + 64);
+						metaBytes = (int)BitConverter.ToInt64(table, entryStart + 72);
+						break;
+					}
+				}
+
+				if (metaOffset < 0 || metaBytes <= 0)
+				{
+					return string.Empty;
+				}
+
+				var metaBuf = new byte[metaBytes];
+				fs.Seek(metaOffset, SeekOrigin.Begin);
+				int metaRead = 0;
+				while (metaRead < metaBytes)
+				{
+					int n = fs.Read(metaBuf, metaRead, metaBytes - metaRead);
+					if (n <= 0)
+					{
+						break;
+					}
+					metaRead += n;
+				}
+
+				string metaJson = System.Text.Encoding.UTF8.GetString(metaBuf, 0, metaRead);
+				var metaNode = JsonNode.Parse(metaJson);
+				if (metaNode is not JsonObject metaObj)
+				{
+					return string.Empty;
+				}
+
+				if (metaObj["gguf_kv"] is JsonObject ggufKv &&
+				    ggufKv["general.architecture"] is JsonValue archVal &&
+				    archVal.TryGetValue(out string archName))
+				{
+					return archName?.Trim() ?? string.Empty;
+				}
+
+				return string.Empty;
+			}
+			catch
+			{
+				return string.Empty;
+			}
+		}
+
+		private static string NormalizeKv(string raw, string architecture)
+		{
+			// Basalt accepts different KV types per model. The engine rejects any KV type the
+			// model doesn't support (e.g. Qwen NVFP4 models only accept fp16, int8 or nvfp4;
+			// Inkling-2 accepts fp8). Map llama-style KV types to the nearest Basalt one that
+			// the model actually supports.
+			string arch = (architecture ?? string.Empty).Trim().ToLowerInvariant();
+			bool supportsFp8 = arch != "qwen35" && arch != "qwen35moe" && arch != "qwen4exp";
+
 			switch (raw.Trim().ToLowerInvariant())
 			{
 				case "fp8":
 				case "q8_0":
 				case "q8_1":
-					return "fp8";
+					// fp8 is only valid for models that support it (e.g. Inkling-2). For Qwen
+					// models, fall back to int8 (the closest supported type).
+					return supportsFp8 ? "fp8" : "int8";
 				case "int8":
 					return "int8";
+				case "nvfp4":
+					return "nvfp4";
 				case "bf16":
 				case "f16":
-					return "bf16";
+					return "fp16";
 				default:
-					// int8 is the safe default (smaller than bf16, more accurate than fp8).
+					// int8 is the safe default (smaller than fp16, more accurate than fp8).
 					return "int8";
 			}
 		}

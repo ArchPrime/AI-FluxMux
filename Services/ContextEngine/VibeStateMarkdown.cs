@@ -48,13 +48,25 @@ public static class VibeStateMarkdown
     /// Builds the short block to prepend to the system prompt on every local turn. It is kept
     /// deliberately terse (a few lines) so it costs almost nothing in tokens while still telling
     /// the model exactly where the session stands.
+    ///
+    /// The State line leads (12 Jan): it is the distilled "where are we" line, the most useful
+    /// thing for a resumed session. The Task line follows only when it is not already the same as
+    /// the State's task — the old block emitted Task and State as two near-identical copies of the
+    /// user's message, which a new session read as noise.
     /// </summary>
     public static string BuildReinjectionBlock(VibeState state)
     {
         var sb = new StringBuilder();
         sb.AppendLine("[VIBE STATE — current session context]");
-        sb.AppendLine($"Task: {OrDash(state.Task)}");
         sb.AppendLine($"State: {OrDash(state.State)}");
+        // The State line already carries the task ("on: …"). Emit a separate Task line only when
+        // it adds information the State line does not already hold.
+        if (!string.IsNullOrWhiteSpace(state.Task)
+            && !string.IsNullOrWhiteSpace(state.State)
+            && !state.State.Contains(state.Task, StringComparison.Ordinal))
+        {
+            sb.AppendLine($"Task: {state.Task}");
+        }
         // Next came from the model's reply and is no longer filled (27 Nov); an old note may
         // still hold one, which is not handed back as an instruction.
         if (!string.IsNullOrWhiteSpace(state.Files))

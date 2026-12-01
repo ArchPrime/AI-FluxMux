@@ -125,6 +125,8 @@ public class VibeStateMarkdownTests
         Assert.Contains("State: S", block);
         Assert.DoesNotContain("Next:", block);
         Assert.Contains("Key files: F", block);
+        // The State line leads (12 Jan): it is the distilled "where are we" line.
+        Assert.True(block.IndexOf("State: S", StringComparison.Ordinal) < block.IndexOf("Task: T", StringComparison.Ordinal));
     }
 
     [Fact]

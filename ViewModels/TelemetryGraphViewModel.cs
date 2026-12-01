@@ -296,6 +296,20 @@ public partial class TelemetryGraphViewModel : ViewModelBase
     private Geometry? _unfilledRegionGeometry;
 
     /// <summary>
+    /// True when the context limit line should be shown on the graph.
+    /// </summary>
+    [ObservableProperty]
+    private bool _hasContextLimitLine;
+
+    /// <summary>
+    /// The geometry for the red dashed vertical line at the context limit position.
+    /// A vertical line from Y=0 to Y=100 at the context limit X position. Null when no
+    /// context limit line is shown.
+    /// </summary>
+    [ObservableProperty]
+    private Geometry? _contextLimitLineGeometry;
+
+    /// <summary>
     /// The X position (in the 0-100 normalized space) of the dotted vertical line that marks
     /// the boundary of the untested region. Zero when no unfilled region is shown.
     /// </summary>
@@ -434,7 +448,18 @@ public partial class TelemetryGraphViewModel : ViewModelBase
         {
             return;
         }
-        _scrollOffset = Math.Max(0.0, Math.Min(1.0, offset01));
+        var clamped = Math.Max(0.0, Math.Min(1.0, offset01));
+        // Skip the re-render when the offset hasn't changed. The code-behind timer calls
+        // ScrollTo every 50ms, but once the scroll has finished (offset=1.0) the offset stays
+        // at 1.0 for the rest of the turn. Re-rendering the bars and value labels every 50ms
+        // with no change causes a visible flicker (the labels are repositioned, triggering a
+        // layout pass even though nothing moved). (12 Jan: user reported flicker, bars
+        // disappearing, and overlaid values in the per-turn graph.)
+        if (Math.Abs(clamped - _scrollOffset) < 0.0001)
+        {
+            return;
+        }
+        _scrollOffset = clamped;
         UpdateGraphStrings();
     }
 
@@ -447,6 +472,7 @@ public partial class TelemetryGraphViewModel : ViewModelBase
     private double _axisMinY;
     private double _axisMaxY;
     private bool _hasAxisRange;
+    private bool _disableAutoExtend; // When true, the axis range is not auto-extended by AddPoint
 
     // Y-axis minimum offset. When set (> 0), the Y-axis starts at this value instead of 0.
     // Used for the live per-turn telemetry view where the user wants the Y-axis to start at
@@ -474,6 +500,24 @@ public partial class TelemetryGraphViewModel : ViewModelBase
         _hasAxisRange = true;
         UpdateAxisLabels();
         DiagLog($"SetAxisRange x=[{xMin},{xMax}] y=[{yMin},{yMax}]");
+    }
+
+    /// <summary>
+    /// Disables auto-extension of the axis range by <see cref="AddPoint"/>. When enabled, the
+    /// axis range is fixed at the values set by <see cref="SetAxisRange"/>, so ghost bars
+    /// (positioned using the initial axis range) stay aligned with the live bars.
+    /// </summary>
+    public void DisableAutoExtend()
+    {
+        _disableAutoExtend = true;
+    }
+
+    /// <summary>
+    /// Re-enables auto-extension of the axis range by <see cref="AddPoint"/>.
+    /// </summary>
+    public void EnableAutoExtend()
+    {
+        _disableAutoExtend = false;
     }
 
     /// <summary>
@@ -610,6 +654,31 @@ public partial class TelemetryGraphViewModel : ViewModelBase
         UnfilledRegionGeometry = new RectangleGeometry(rect);
         HasUnfilledRegion = true;
         DiagLog($"SetUnfilledRegion boundary={last} nx={nx:0.#} lineX={lineX:0.#}");
+    }
+
+    /// <summary>
+    /// Sets the red dashed vertical line at the context limit position. The line is shown when
+    /// the context limit is within the axis range.
+    /// </summary>
+    public void SetContextLimitLine(double? contextLimit)
+    {
+        if (!_hasAxisRange || contextLimit is null || contextLimit >= _axisMaxX - 0.5)
+        {
+            HasContextLimitLine = false;
+            ContextLimitLineGeometry = null;
+            return;
+        }
+
+        var limit = contextLimit.Value;
+        var xRange = _axisMaxX - _axisMinX;
+        var nx = xRange > 0 ? (limit - _axisMinX) / xRange * 100.0 : 0.0;
+        if (nx < 0) nx = 0;
+        if (nx > 100) nx = 100;
+
+        var linePath = $"M{nx.ToString("0.#", CultureInfo.InvariantCulture)},0 L{nx.ToString("0.#", CultureInfo.InvariantCulture)},100";
+        ContextLimitLineGeometry = TryParseGeometry(linePath);
+        HasContextLimitLine = true;
+        DiagLog($"SetContextLimitLine limit={limit} nx={nx:0.#}");
     }
 
     /// <summary>
@@ -790,7 +859,9 @@ public partial class TelemetryGraphViewModel : ViewModelBase
         // Auto-extend the axis range if the new point exceeds the current range. This ensures
         // the graph can accommodate new data points that go beyond the initial range (e.g., if
         // the context limit is higher than expected, or the test exceeds the initial range).
-        if (_hasAxisRange)
+        // When _disableAutoExtend is true (stress test mode), the axis range is fixed so the
+        // ghost bars (positioned using the initial axis range) stay aligned with the live bars.
+        if (_hasAxisRange && !_disableAutoExtend)
         {
             var extended = false;
             if (x > _axisMaxX)
@@ -1095,6 +1166,9 @@ public partial class TelemetryGraphViewModel : ViewModelBase
         // pointing at the old instance.
         var successList = new List<Point>();
         var failureList = new List<Point>();
+        // Track the raw Y value for each success point so the bar value labels can display
+        // the actual data value (e.g. TTFT in seconds) rather than the screen coordinate.
+        var successRawY = new List<double>();
 
         foreach (var p in Points)
         {
@@ -1117,11 +1191,12 @@ public partial class TelemetryGraphViewModel : ViewModelBase
                 var newest = _maxX; // the most recent turn index
                 var slot = 100.0 / _scrollWindow;
                 nx = 100.0 - (newest - p.X + _scrollOffset) * slot + barWidthOffset;
-                // Skip bars that are entirely off-screen (nx < 0 or nx > 100). This prevents the
-                // visual corruption where old bars (at negative X) are still rendered with their
-                // bases visible at Y=100, creating the "elevated bases" and "overlaid bars" effect.
-                // Only render bars that are at least partially visible in the 0-100 range.
-                if (nx < -3.5 || nx > 103.5)
+                // Skip bars that are entirely off-screen. The bar width is 5.0 units, so a bar
+                // centered at nx is visible when nx-2.5 < 100 AND nx+2.5 > 0, i.e. nx > -2.5 AND
+                // nx < 102.5. The previous threshold (-3.5/103.5) was half the bar width plus 1,
+                // which let a bar whose center was off-screen still render its on-screen edge,
+                // creating the "extra bars" and "overlaid bars" effect.
+                if (nx < -2.5 || nx > 102.5)
                 {
                     continue;
                 }
@@ -1175,6 +1250,7 @@ public partial class TelemetryGraphViewModel : ViewModelBase
                 if (successPoints.Length > 0) successPoints.Append(' ');
                 successPoints.Append(coord);
                 successList.Add(new Point(nx, screenY));
+                successRawY.Add(p.Y); // store the raw data Y value for the label
             }
         }
 
@@ -1227,45 +1303,77 @@ public partial class TelemetryGraphViewModel : ViewModelBase
         var textValues = new[] { BarValueText1, BarValueText2, BarValueText3, BarValueText4, BarValueText5, BarValueText6 };
         var yValues = new[] { BarValueY1, BarValueY2, BarValueY3, BarValueY4, BarValueY5, BarValueY6 };
         var xValues = new[] { BarValueX1, BarValueX2, BarValueX3, BarValueX4, BarValueX5, BarValueX6 };
-        // In scroll mode the visible window is the NEWEST _scrollWindow bars, so label those
-        // (the last successList entries). In non-scroll mode label the first 6 (oldest first),
-        // which is the existing behavior. This keeps the 6 value-label slots aligned with the
-        // 6 turn-number axis labels in scroll mode.
-        var visibleCount = Math.Min(6, successList.Count);
-        var startIndex = _scrollMode ? successList.Count - visibleCount : 0;
-        for (int i = 0; i < 6; i++)
+        // In scroll mode, label the 6 NEWEST turns by turn index (not by list position).
+        // successList only contains VISIBLE bars (off-screen bars are skipped), so its last
+        // 6 entries change as the scroll offset changes — causing labels to flicker and
+        // overwrite. Instead, find the 6 newest turns from Points (which always contains all
+        // points) and look up their screen positions in successList by turn index.
+        if (_scrollMode)
         {
-            var listIndex = startIndex + i;
-            if (listIndex >= 0 && listIndex < successList.Count)
+            // Find the 6 newest turns from Points (always contains all points).
+            var newestTurns = new List<(double turnIndex, double rawY, bool visible, double screenX, double screenY)>();
+            for (int pi = Points.Count - 1; pi >= 0 && newestTurns.Count < 6; pi--)
             {
-                var p = successList[listIndex];
-                // Find the success point at this list index to get the raw Y value for the label
-                // text. successList is built in Points order (oldest first), so the i-th success
-                // point in Points maps to successList[i] in non-scroll mode; in scroll mode we
-                // offset by startIndex to reach the newest visible bars.
-                var successIndex = 0;
-                double rawY = 0;
-                foreach (var pt in Points)
+                var pt = Points[pi];
+                if (pt.IsFailure) continue;
+                // Look up this turn's screen position in successList (only visible bars are there).
+                double screenX = 0, screenY = 0;
+                bool visible = false;
+                for (int si = 0; si < successList.Count; si++)
                 {
-                    if (!pt.IsFailure)
+                    if (Math.Abs(successList[si].X - (100.0 - (_maxX - pt.X + _scrollOffset) * (100.0 / _scrollWindow) + 3.5)) < 0.01)
                     {
-                        if (successIndex == listIndex)
-                        {
-                            rawY = pt.Y;
-                            break;
-                        }
-                        successIndex++;
+                        screenX = successList[si].X;
+                        screenY = successList[si].Y;
+                        visible = true;
+                        break;
                     }
                 }
-                textValues[i] = FormatBarValueLabel(rawY);
-                yValues[i] = Math.Max(0, p.Y - labelOffset);
-                xValues[i] = p.X; // bar center in 0-100 screen space (the sliding window X)
+                newestTurns.Add((pt.X, pt.Y, visible, screenX, screenY));
             }
-            else
+            // Assign labels from oldest to newest (left to right).
+            newestTurns.Reverse();
+            for (int i = 0; i < 6; i++)
             {
-                textValues[i] = string.Empty;
-                yValues[i] = 0;
-                xValues[i] = 0;
+                if (i < newestTurns.Count)
+                {
+                    var t = newestTurns[i];
+                    textValues[i] = t.visible ? FormatBarValueLabel(t.rawY) : string.Empty;
+                    yValues[i] = t.visible ? Math.Max(0, t.screenY - labelOffset) : 0;
+                    xValues[i] = t.visible ? t.screenX : 0;
+                }
+                else
+                {
+                    textValues[i] = string.Empty;
+                    yValues[i] = 0;
+                    xValues[i] = 0;
+                }
+            }
+        }
+        else
+        {
+            // Non-scroll mode: label the LAST 6 bars (the most recent ones). When there are
+            // more than 6 bars, the user is most interested in the recent results. When there
+            // are 6 or fewer bars, all bars are labeled.
+            var visibleCount = Math.Min(6, successList.Count);
+            var startIndex = successList.Count - visibleCount;
+            for (int i = 0; i < 6; i++)
+            {
+                var listIndex = startIndex + i;
+                if (listIndex >= 0 && listIndex < successList.Count)
+                {
+                    var p = successList[listIndex];
+                    double rawY = listIndex < successRawY.Count ? successRawY[listIndex] : 0;
+                    textValues[i] = FormatBarValueLabel(rawY);
+                    yValues[i] = Math.Max(0, p.Y - labelOffset);
+                    xValues[i] = p.X;
+                }
+                else
+                {
+                    textValues[i] = string.Empty;
+                    yValues[i] = 0;
+                    xValues[i] = 0;
+                }
             }
         }
         BarValueText1 = textValues[0];
@@ -1390,8 +1498,19 @@ public partial class TelemetryGraphViewModel : ViewModelBase
                 if (fillLevels != null && fillLevels.Length > 0)
                 {
                     var labels = new List<(double Value, double ScreenPos, string Text)>();
-                    int count = Math.Min(fillLevels.Length, 15);
-                    for (int i = 0; i < count; i++)
+                    // Determine the label step: if the labels would overlap (screen position
+                    // difference < 8 units), omit every second label for clarity.
+                    var labelXRange = _axisMaxX - _axisMinX;
+                    var labelStep = 1;
+                    if (fillLevels.Length > 1 && labelXRange > 0)
+                    {
+                        var screenSpacing = (fillLevels[1] - fillLevels[0]) / labelXRange * 100.0;
+                        if (screenSpacing < 8.0)
+                        {
+                            labelStep = 2;
+                        }
+                    }
+                    for (int i = 0; i < fillLevels.Length; i += labelStep)
                     {
                         var value = fillLevels[i];
                         var screenPos = (value - _axisMinX) / axisXRange * 100.0;
@@ -1797,18 +1916,24 @@ public partial class TelemetryGraphViewModel : ViewModelBase
             return string.Empty;
         }
 
-        // Fixed bar width: 7 units in the 100×100 space. This gives clear gaps for 4-8 bars
-        // (the expected range for dynamic fill levels). Using a fixed width avoids the visual
-        // "flash" that occurs when the width is recomputed as each new point is added during
-        // the progressive stress test (1 point → default width, 2+ points → computed width).
-        const double barWidth = 7.0;
+        // Fixed bar width: 5 units in the 100×100 space. This gives clear gaps for 8-15 bars
+        // (the expected range for 20K-step fill levels up to 262K context). Using a fixed width
+        // avoids the visual "flash" that occurs when the width is recomputed as each new point
+        // is added during the progressive stress test.
+        const double barWidth = 5.0;
         const double baselineY = 100.0; // bottom of the plot in screen coords
 
         var sb = new StringBuilder();
         foreach (var p in points)
         {
-            var x0 = Math.Max(0, p.X - barWidth / 2.0);
-            var x1 = Math.Min(100, p.X + barWidth / 2.0);
+            // The bars are positioned in a 100×100 coordinate space that maps to the plot area
+            // (inside the 1px border on each side). The axis labels are positioned in the canvas
+            // space (which includes the border). To align the bars with the axis labels, we need
+            // to map the bar's X coordinate (0-100) to the canvas space (1-99, accounting for the
+            // 1px border on each side).
+            var xCenter = p.X; // p.X is already in the 0-100 space that maps to the plot area
+            var x0 = Math.Max(0, xCenter - barWidth / 2.0);
+            var x1 = Math.Min(100, xCenter + barWidth / 2.0);
             var topY = Math.Max(0, Math.Min(100, p.Y)); // clamp to plot bounds
             var barHeight = baselineY - topY;
             if (barHeight < 0.5)

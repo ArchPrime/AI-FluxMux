@@ -19,7 +19,7 @@ public static class FluxMuxUpstreamErrorClassifier
         var providerName = string.IsNullOrWhiteSpace(provider) ? "the selected route" : provider;
         var modelName = string.IsNullOrWhiteSpace(model) ? "the selected model" : model;
 
-        if (blob.Contains("exceed_context_size_error") || blob.Contains("exceeds the available context size"))
+        if (blob.Contains("exceed_context_size_error") || blob.Contains("exceeds the available context size") || blob.Contains("exceeds the context window"))
         {
             return (
                 FluxMuxGatewayRouting.LocalContextOverflowMessage,

@@ -548,6 +548,19 @@ public partial class MainViewModel : ViewModelBase
                     PrefillProgress = 0.0;
                     _prefillMaxProgress = 0.0;
                     _prefillMinRemainingSeconds = int.MaxValue;
+                    // Abort any running stress test when a genuinely new chat turn starts, so
+                    // the stress test's fill telemetry doesn't get mixed in with the turn's
+                    // telemetry. The user is resuming a chat, not running a stress test.
+                    // Only clear the graphs when a stress test was actually running — clearing
+                    // on every new turn would blank the graphs out (the user sees them disappear
+                    // and reappear each turn).
+                    if (StressTestRunning)
+                    {
+                        _stressTestCts?.Cancel();
+                        AppendDiagnosticEntry("Stress", "aborted: new chat turn started");
+                        TelemetryGraph.Clear();
+                        TelemetryGraphThroughput.Clear();
+                    }
                 }
                 _prefillCycleActive = true;
                 // Bump the cycle ID so any in-flight PrefillFirstByteNotice from the PREVIOUS
@@ -580,8 +593,8 @@ public partial class MainViewModel : ViewModelBase
                 bool isLongLoadProfile = LocalLoadingRetryPolicy.IsLongLoadProfile(fullContext, offloadMode);
 
                 PrefillStatusText = promptTokens > 0
-                    ? "Prefilling context… ~" + FormatTokenCount(promptTokens) + " tokens"
-                    : "Prefilling context…";
+                    ? "Prefilling context ~" + FormatTokenCount(promptTokens) + " tok"
+                    : "Prefilling context";
 
                 _prefillPromptTokens = promptTokens;
                 _prefillStartUtc = DateTime.UtcNow;
@@ -3554,7 +3567,8 @@ public partial class MainViewModel : ViewModelBase
     private Task<HandoverBriefOutcome> MakeHandoverBriefAsync(global::FluxMux.Avalonia.Services.SavedChat? chat = null, bool? include = null)
     {
         chat ??= global::FluxMux.Avalonia.Services.SavedChats.Preferred();
-        var full = chat is null ? null : HandoverBrief.Build(chat.Messages, chat.ClientApp, chat.SentUtc, includeLastMessage: true);
+        var vibeState = LoadCurrentVibeState();
+        var full = chat is null ? null : HandoverBrief.Build(chat.Messages, chat.ClientApp, chat.SentUtc, includeLastMessage: true, vibeState);
         if (chat is null || full is null)
         {
             return Task.FromResult(new HandoverBriefOutcome(false, null));
@@ -3564,7 +3578,7 @@ public partial class MainViewModel : ViewModelBase
         var impact = HandoverBrief.Impact(chat.Messages, contextTokens, ratio, chat.Overflowed, full.Length);
         var finalMessage = HandoverBrief.LastPersonMessage(chat.Messages);
         var included = finalMessage.Length == 0 || (include ?? impact?.ExcludeByDefault != true);
-        var withoutFinal = HandoverBrief.Build(chat.Messages, chat.ClientApp, chat.SentUtc, includeLastMessage: false) ?? full;
+        var withoutFinal = HandoverBrief.Build(chat.Messages, chat.ClientApp, chat.SentUtc, includeLastMessage: false, vibeState) ?? full;
         _keptBrief = new KeptBrief(
             full,
             withoutFinal,
@@ -3580,6 +3594,36 @@ public partial class MainViewModel : ViewModelBase
         SaveKeptBrief();
         AppendDiagnosticEntry("BRIEF", full, "AI-FluxMux");
         return Task.FromResult(new HandoverBriefOutcome(true, _keptBrief));
+    }
+
+    /// <summary>
+    /// Loads the current VibeState from the VIBE_STATE.md file, or returns an empty state if
+    /// the file does not exist or cannot be parsed. This is the "vibe essence" — the compact,
+    /// up-to-date picture of what the session is about.
+    /// </summary>
+    private FluxMux.Avalonia.Services.ContextEngine.VibeState LoadCurrentVibeState()
+    {
+        try
+        {
+            var path = _runtimeService.VibeStatePath;
+            if (string.IsNullOrWhiteSpace(path) || !System.IO.File.Exists(path))
+            {
+                return FluxMux.Avalonia.Services.ContextEngine.VibeState.Empty;
+            }
+
+            var text = System.IO.File.ReadAllText(path);
+            var json = FluxMux.Avalonia.Services.ContextEngine.VibeStateMarkdown.ExtractJsonBlock(text);
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return FluxMux.Avalonia.Services.ContextEngine.VibeState.Empty;
+            }
+
+            return FluxMux.Avalonia.Services.ContextEngine.VibeState.FromJson(json);
+        }
+        catch
+        {
+            return FluxMux.Avalonia.Services.ContextEngine.VibeState.Empty;
+        }
     }
 
     /// <summary>
@@ -5165,31 +5209,6 @@ public partial class MainViewModel : ViewModelBase
         DiagnosticsPanelMinHeight = anyDialogVisible ? 400 : 120;
     }
 
-    // How the context-fill stress test drives each fill level. Progressive (default) builds a
-    // realistic multi-turn conversation up to the target, measuring the model's real token
-    // count each turn — most faithful to real chat. SinglePrompt sends one diverse prompt
-    // per level (faster). Bound to a UI toggle.
-    [ObservableProperty]
-    public partial Services.ContextFillMode StressTestMode { get; set; } = Services.ContextFillMode.Progressive;
-
-    // Display options for the stress-test mode selector in the UI.
-    public IReadOnlyList<string> StressTestModeOptions { get; } =
-    [
-        "Progressive (real chat)",
-        "Single prompt (fast)"
-    ];
-
-    // The selected mode option (bound to the ComboBox). Maps to StressTestMode.
-    [ObservableProperty]
-    public partial string SelectedStressTestMode { get; set; } = "Progressive (real chat)";
-
-    partial void OnSelectedStressTestModeChanged(string value)
-    {
-        StressTestMode = value.StartsWith("Single", StringComparison.OrdinalIgnoreCase)
-            ? Services.ContextFillMode.SinglePrompt
-            : Services.ContextFillMode.Progressive;
-    }
-
     [ObservableProperty]
     public partial bool DocumentContextSummarizeWarningVisible { get; set; }
 
@@ -5495,9 +5514,9 @@ public partial class MainViewModel : ViewModelBase
             // ("Prefilling context…") driven by StartPrefillTimer, so it never shows this text.
             const double MinDisplayRate = 5.0;
             var showRate = speed >= MinDisplayRate;
-            GenerationDetailText = elapsedSeconds + "s" + (tokens > 0 ? " · " + tokens + " tokens" : "") +
+            GenerationDetailText = elapsedSeconds + "s" + (tokens > 0 ? " · " + tokens + " tok" : "") +
                 (showRate ? " · " + speed.ToString("0", CultureInfo.InvariantCulture) + " tok/s"
-                          : " · waiting for tokens…");
+                          : " · waiting for tok…");
 
             // Estimate the ETA based on the learned typical response length (rolling median of
             // this model/variant's past turns) and the current speed. Falls back to the
@@ -5857,11 +5876,13 @@ public partial class MainViewModel : ViewModelBase
             global::Avalonia.Threading.Dispatcher.UIThread.Post(() =>
             {
                 HailMaryQueued = false;
-                SetHailMaryOutcome(result.Success ? "Chat rebuilt — type retry" : "Rebuild failed");
+                SetHailMaryOutcome(result.Success ? "Compaction written — close and reopen chat" : "Rebuild failed");
                 if (result.Success)
                 {
                     StatusMessage = result.Message + " Rebuilt as " + plan.Describe() + "."
-                        + (adapter.IsBuiltInCline ? string.Empty : " Type retry in the same chat.");
+                        + (adapter.IsBuiltInCline
+                            ? " Close and reopen this chat in Cline for the compaction to take effect, then type retry."
+                            : " Type retry in the same chat.");
 
                     // Whichever Client app was rebuilt, its next request for this chat shows whether
                     // it took the rebuild; nothing on screen does (HailMaryVerification).
@@ -7486,6 +7507,8 @@ public partial class MainViewModel : ViewModelBase
             text = string.Join(Environment.NewLine, _diagnosticEntries);
         }
 
+        // Trim trailing blank lines so the TextBox doesn't show empty space at the bottom.
+        text = text.TrimEnd('\r', '\n');
         DiagnosticTerminalText = text;
     }
 
@@ -12988,31 +13011,29 @@ public partial class MainViewModel : ViewModelBase
     /// </summary>
     private bool CanRunContextFillStressTest()
     {
-        if (StressTestRunning)
-        {
-            return false;
-        }
-        var model = SelectedLocalProfile;
-        if (string.IsNullOrWhiteSpace(model))
-        {
-            return false;
-        }
-        return IsLocalModelCurrentlyRunning(model);
+        // The button is always enabled when a local model is running. When a stress test is
+        // already running, clicking the button aborts the test (see RunContextFillStressTest).
+        // The user might have launched a model and then changed the selection, so we check
+        // _runningLocalModel directly instead of comparing it to SelectedLocalProfile.
+        return !string.IsNullOrWhiteSpace(_runningLocalModel);
     }
 
     [RelayCommand(CanExecute = nameof(CanRunContextFillStressTest))]
     private async Task RunContextFillStressTest()
     {
-        var model = SelectedLocalProfile;
-        var variant = SelectedLocalVariant;
-        if (string.IsNullOrWhiteSpace(model))
+        // If a stress test is already running, clicking the button aborts it.
+        if (StressTestRunning)
         {
-            StatusMessage = "No local model selected for the stress test.";
+            _stressTestCts?.Cancel();
+            AppendDiagnosticEntry("Stress", "abort requested");
             return;
         }
 
-        // Check if a local model is currently running. If not, prompt the user to launch one first.
-        if (!IsLocalModelCurrentlyRunning(model))
+        // Use the running model (not the selected one) so the stress test works even if the
+        // user changed the selection after launching the model.
+        var model = _runningLocalModel;
+        var variant = _runningLocalVariant;
+        if (string.IsNullOrWhiteSpace(model))
         {
             StatusMessage = "No local model is running. Launch a model first, then run the stress test.";
             AppendDiagnosticEntry("Stress", "Stress test not started: no local model is running. Launch a model first, then run the stress test.");
@@ -13071,15 +13092,19 @@ public partial class MainViewModel : ViewModelBase
         var xAxisMax = fillStep > 0
             ? (int)Math.Ceiling((double)paddedMax / fillStep) * fillStep
             : paddedMax;
-        TelemetryGraph.SetAxisRange(0.0, xAxisMax, 0.0, 350.0);
+        TelemetryGraph.SetAxisRange(0.0, xAxisMax, 0.0, Math.Max(60.0, lastFillLevel / 5000.0));
+        TelemetryGraph.DisableAutoExtend(); // Fix the axis range so ghost bars stay aligned
         TelemetryGraph.SetFillLevels(fillLevels);
+        TelemetryGraph.SetContextLimitLine(contextLimit); // Red dashed line at the context limit
 
         // Throughput graph: plots tok/s (generation speed) alongside TTFT. Same X-axis range
         // (absolute tokens), Y-axis is tok/s (starts at 0, grows as faster readings arrive).
         TelemetryGraphThroughput.SetSeries("(tok/s)", "Context (tok)", "tok/s",
             "tok/s = tokens per second (generation speed after the first token)");
         TelemetryGraphThroughput.SetAxisRange(0.0, xAxisMax, 0.0, 350.0);
+        TelemetryGraphThroughput.DisableAutoExtend(); // Fix the axis range so ghost bars stay aligned
         TelemetryGraphThroughput.SetFillLevels(fillLevels);
+        TelemetryGraphThroughput.SetContextLimitLine(contextLimit); // Red dashed line at the context limit
 
         // Load the previous stress test result (if any) and show ghost bars for comparison.
         // The ghost bars are horizontal dotted lines at the top of each previous run's bar,
@@ -13127,9 +13152,9 @@ public partial class MainViewModel : ViewModelBase
             hardwareContext = "hardware details unavailable";
         }
 
-        AppendDiagnosticEntry("Stress", $"start · {model} / {variant} · limit {FormatTokens(contextLimit)} · mode {StressTestMode}");
+        AppendDiagnosticEntry("Stress", $"start · {model} / {variant} · limit {FormatTokens(contextLimit)} · mode Progressive");
         AppendDiagnosticEntry("Stress", $"hw · {hardwareContext}");
-        AppendDiagnosticEntry("Stress", "WARNING: runs to failure — deliberately exceeds the context limit; model may OOM/hang at high fill");
+        AppendDiagnosticEntry("Stress", "WARNING: runs to the context limit — the final level may fail if the model's real limit is lower than the profile's OverrideContext");
         AppendDiagnosticEntry("Stress", "live telemetry below · each level waits for first token (prefill) · 'Cancel stress test' to stop early");
         AppendDiagnosticEntry("Stress", "uses synthetic requests · does not affect your chat · context stays clear after the test");
 
@@ -13150,13 +13175,15 @@ public partial class MainViewModel : ViewModelBase
                 fillLevels,
                 onLevelStart: (fillPercent, promptTokens) =>
                 {
+                    var levelIndex = fillLevels.ToList().FindIndex(l => l == promptTokens);
+                    var totalLevels = fillLevels.Length;
                     AppendDiagnosticEntry("Stress",
-                        $"fill {FormatTokens(promptTokens)} · target {FormatTokens(promptTokens)} · waiting for first token");
+                        $"level {levelIndex + 1}/{totalLevels} · fill {FormatTokens(promptTokens)} · waiting for first token");
                     // Show the progressive "testing" bar at this fill level.
                     SafeUiInvoke(() =>
                     {
-                        TelemetryGraph.SetTestingBand(fillPercent, "waiting…");
-                        TelemetryGraphThroughput.SetTestingBand(fillPercent, "waiting…");
+                        TelemetryGraph.SetTestingBand(fillPercent, $"level {levelIndex + 1}/{totalLevels}…");
+                        TelemetryGraphThroughput.SetTestingBand(fillPercent, $"level {levelIndex + 1}/{totalLevels}…");
                     });
                 },
                 onLevelHeartbeat: (fillPercent, promptTokens, elapsedMs) =>
@@ -13195,18 +13222,22 @@ public partial class MainViewModel : ViewModelBase
                     {
                         TelemetryGraph.ClearTestingBand();
                         TelemetryGraphThroughput.ClearTestingBand();
+                        // Position the bar by its TARGET fill level (not the actual measured
+                        // token count) so the bars are equally spaced and align with the
+                        // X-axis labels (which are positioned by the target fill levels).
+                        var barX = level.TargetTokens;
                         if (level.IsSuccess)
                         {
-                            TelemetryGraph.AddPoint(level.PromptTokens, ttftSeconds, $"OK {level.TokensPerSecond:0.#} tok/s");
-                            TelemetryGraphThroughput.AddPoint(level.PromptTokens, level.TokensPerSecond, $"{level.TokensPerSecond:0.#} tok/s");
+                            TelemetryGraph.AddPoint(barX, ttftSeconds, $"OK {level.TokensPerSecond:0.#} tok/s");
+                            TelemetryGraphThroughput.AddPoint(barX, level.TokensPerSecond, $"{level.TokensPerSecond:0.#} tok/s");
                         }
                         else
                         {
-                            TelemetryGraph.AddPoint(level.PromptTokens, ttftSeconds, level.Status, isFailure: true);
+                            TelemetryGraph.AddPoint(barX, ttftSeconds, level.Status, isFailure: true);
                         }
                     });
                 },
-                mode: StressTestMode,
+                mode: Services.ContextFillMode.Progressive,
                 onMeasuredTokens: (fillPercent, targetTokens, measuredTokens) =>
                 {
                     // Log the model's real measured token count (the number the model actually saw).
@@ -13223,7 +13254,6 @@ public partial class MainViewModel : ViewModelBase
 
             // Show the full summary in the diagnostics panel.
             AppendDiagnosticEntry("Stress", ContextFillStressProbe.FormatForDiagnostics(result));
-            AppendDiagnosticEntry("Stress", $"results → {logPath}");
 
             // Guard: if the test completed with ZERO levels, the model was not actually ready
             // (the probe returned instantly without running any fill level). This is the root
@@ -13312,7 +13342,7 @@ public partial class MainViewModel : ViewModelBase
                 var highestTokens = successfulLevels.Count > 0
                     ? successfulLevels.Max(l => l.PromptTokens)
                     : 0;
-                StatusMessage = $"Stress test complete · highest fill {FormatTokens(highestTokens)} · {result.Mode}";
+                StatusMessage = $"Stress test complete · highest fill {FormatTokens(highestTokens)}";
             }
         }
         catch (Exception ex)
@@ -13345,19 +13375,19 @@ public partial class MainViewModel : ViewModelBase
             // the client app, which will use a fresh context.
             _ = Task.Run(() => ClearLocalModelContextAfterStressTestAsync(model, variant));
 
-            // Clear the telemetry graphs so the "No telemetry" placeholder reappears when
-            // the graph is empty. Without this, IsActive stays true after the first stress
-            // test and the placeholder is permanently hidden. Use Clear() (not Deactivate())
-            // so the stress-test bars/labels are wiped and do not linger as residual text
-            // when the panel returns to normal telemetry mode.
+            // Keep the telemetry graphs visible until the next chat turn happens.
+            // The graphs are cleared when a new chat turn starts (in the chat handler),
+            // so the user can see the stress test results until they start a new chat.
+            // Reset the context gauge so it doesn't show a stale high value from the
+            // stress test. The context gauge reads from the model's tokenizer, which
+            // may still report the stress test's context usage until the next turn.
             SafeUiInvoke(() =>
             {
-                TelemetryGraph.Clear();
-                TelemetryGraphThroughput.Clear();
-                // Reset the context gauge so it doesn't show a stale high value from the
-                // stress test. The context gauge reads from the model's tokenizer, which
-                // may still report the stress test's context usage until the next turn.
                 UpdateContextGauge();
+                // Re-enable auto-extension so the graphs can accommodate new data points
+                // when the next chat turn starts.
+                TelemetryGraph.EnableAutoExtend();
+                TelemetryGraphThroughput.EnableAutoExtend();
             });
 
             // Clear any stale local-reload recommendation so it doesn't block the next turn.
@@ -13501,6 +13531,7 @@ public partial class MainViewModel : ViewModelBase
                     list.Add(new Services.ContextFillLevelResult(
                         item.GetProperty("fillPercent").GetInt32(),
                         item.GetProperty("promptTokens").GetInt32(),
+                        item.TryGetProperty("targetTokens", out var tt) ? tt.GetInt32() : item.GetProperty("promptTokens").GetInt32(),
                         item.GetProperty("contextLimit").GetInt32(),
                         item.GetProperty("ttftMs").GetInt64(),
                         item.GetProperty("totalMs").GetInt64(),
@@ -19976,8 +20007,29 @@ public partial class MainViewModel : ViewModelBase
         }
         else if (!string.IsNullOrWhiteSpace(decision.ReportStatus))
         {
-            PublishHealthReport(decision.ReportStatus, decision.ReportDetails ?? string.Empty, entity: "llama-server");
+            PublishHealthReport(decision.ReportStatus, decision.ReportDetails ?? string.Empty, entity: GetLocalServerTypeFromModel(_runningLocalModel));
         }
+    }
+
+    /// <summary>
+    /// Determines the server type name from the model file name. Returns "Basalt" for .basalt
+    /// files, "llama-server" for .gguf files, or null when the type cannot be determined.
+    /// </summary>
+    private static string? GetLocalServerTypeFromModel(string? model)
+    {
+        if (string.IsNullOrWhiteSpace(model))
+        {
+            return null;
+        }
+        if (model.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Basalt";
+        }
+        if (model.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+        {
+            return "llama-server";
+        }
+        return null;
     }
 
     private void CancelActiveEndpointHealthMonitor()

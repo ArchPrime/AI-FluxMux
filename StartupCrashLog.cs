@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using Avalonia.Controls.ApplicationLifetimes;
 using FluxMux.Avalonia.Services;
 
 namespace FluxMux.Avalonia;
@@ -37,7 +38,49 @@ internal static class StartupCrashLog
         var recovery = BuildRecoveryText(missingCompiledXaml, afterStartup);
         var logPath = WriteLog(recovery, exception);
         var sidecarPath = WriteSidecar(recovery, logPath);
+
+        // If the Avalonia application is still running (the window is up and the dispatcher
+        // is alive), this exception did NOT actually stop the app. Showing the "AI-FluxMux
+        // stopped" dialog in that case is misleading — the user can keep working fine.
+        // Only show the dialog when the app has genuinely stopped (the dispatcher is no
+        // longer running, or the window was never shown).
+        if (afterStartup && IsApplicationStillRunning())
+        {
+            // Log only; no dialog. The app is still alive and the user can continue.
+            return;
+        }
+
         ShowError(DialogTitle(afterStartup), BuildDialogText(recovery, logPath, sidecarPath));
+    }
+
+    /// <summary>
+    /// True when the Avalonia application is still alive: the main window exists and the
+    /// UI dispatcher is still running. Used to suppress the "stopped" dialog when an
+    /// unhandled exception was caught but the app did not actually terminate.
+    /// </summary>
+    private static bool IsApplicationStillRunning()
+    {
+        try
+        {
+            var app = global::Avalonia.Application.Current;
+            if (app is null)
+            {
+                return false;
+            }
+
+            if (app.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+            {
+                // The app is still running when the main window exists. If the window is
+                // null, the app has shut down (or never showed a window).
+                return desktop.MainWindow is not null;
+            }
+
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     internal static string DialogTitle(bool afterStartup)

@@ -81,10 +81,9 @@ public sealed class LocalToolCallHealSession
         if (_declared.Count == 0
             || !line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
         {
-            if (_declared.Count == 0 && line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-            {
-                DiagLog("BYPASS: declared tools empty, line=" + line.Substring(0, Math.Min(200, line.Length)));
-            }
+            // Do NOT log BYPASS lines when the declared tools are empty — this is the normal
+            // case for most models (which don't use tool calls), and logging every SSE line
+            // floods the terminal with noise that adds no value.
             return new LineDecision(true, line, Array.Empty<string>());
         }
 

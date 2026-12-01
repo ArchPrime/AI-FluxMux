@@ -188,6 +188,16 @@ public sealed class FluxMuxRuntimeService
 		/// <summary>Graphics memory left for the KV cache and compute buffer after weights, overhead and Images (GPU only).</summary>
 		public double KvComputeBudgetGb { get; init; }
 
+		/// <summary>
+		/// True when the model is a .basalt file. Basalt has a different VRAM context paradigm:
+		/// it keeps the most-used KV entries on the card and spills the least-used ones to system
+		/// RAM as needed. This means the context window is NOT hard-limited by VRAM the way it is
+		/// for llama-server — the model can use its full native window even when the KV cache
+		/// exceeds the card's capacity. The priorities wizard should offer the model's native
+		/// context for basalt profiles when Context length is the top priority.
+		/// </summary>
+		public bool BasaltEngine { get; init; }
+
 		public string MaxTokens { get; init; } = "4096";
 
 		public string CacheRam { get; init; } = "8192";
@@ -823,7 +833,7 @@ public sealed class FluxMuxRuntimeService
 				Process? p = _localServerProcess;
 				if (p != null && !p.HasExited)
 				{
-					p.Kill(entireProcessTree: true);
+					KillProcessTree(p);
 					_localServerProcess = null;
 				}
 			}
@@ -3653,7 +3663,8 @@ public sealed class FluxMuxRuntimeService
 			managedPid,
 			recentContextOverflow,
 			ready ? null : _lastLocalStderrTail,
-			_managedLocalModel);
+			_managedLocalModel,
+			GetLocalServerType(localServerProcess));
 		if (ready && !managedAlive)
 		{
 			detail += " This llama-server is running outside this AI-FluxMux session, so "
@@ -4013,7 +4024,7 @@ public sealed class FluxMuxRuntimeService
 					StopRamWatchdog();
 					try
 					{
-						process.Kill(entireProcessTree: true);
+						KillProcessTree(process);
 						_localServerProcess = null;
 					}
 					catch
@@ -4049,6 +4060,8 @@ public sealed class FluxMuxRuntimeService
 		Process localServerProcess = _localServerProcess;
 		if (localServerProcess == null || localServerProcess.HasExited)
 		{
+			// The basalt process might not be tracked in _localServerProcess if it was launched
+			// by a different code path. Try to find and kill any running basalt processes.
 			int reclaimed = StopStaleManagedLocalFromRuntimeState(clearStateIfStopped: true);
 			if (reclaimed > 0)
 			{
@@ -4060,6 +4073,20 @@ public sealed class FluxMuxRuntimeService
 					IsSuccess = true,
 					Status = "Local route stopped",
 					Details = $"Stopped {reclaimed} stale managed local runtime process(es) from runtime state cache."
+				};
+			}
+			// If no stale processes were found, try to kill any running basalt processes directly.
+			if (KillRunningBasaltProcesses())
+			{
+				_hasUnmanagedLocalEndpoint = false;
+				_unmanagedLocalEndpointPort = -1;
+				_managedLocalPort = -1;
+				ClearLocalRuntimeState("basalt-process-cleanup");
+				return new RuntimeActionResult
+				{
+					IsSuccess = true,
+					Status = "Local route stopped",
+					Details = "Stopped running Basalt process(es)."
 				};
 			}
 			int probePort = ((_unmanagedLocalEndpointPort > 0) ? _unmanagedLocalEndpointPort : ((_managedLocalPort > 0) ? _managedLocalPort : 0));
@@ -4113,7 +4140,7 @@ public sealed class FluxMuxRuntimeService
 				{
 					if (!processToStop.HasExited)
 					{
-						processToStop.Kill(entireProcessTree: true);
+						KillProcessTree(processToStop);
 					}
 				}
 				catch (InvalidOperationException)
@@ -4244,7 +4271,7 @@ public sealed class FluxMuxRuntimeService
 					if (oldProcess != null && !oldProcess.HasExited)
 					{
 						LogLaunchMonitor($"supersede: killing previous llama-server (PID {oldProcess.Id}) so the new launch has the GPU to itself");
-						oldProcess.Kill(entireProcessTree: true);
+						KillProcessTree(oldProcess);
 						_localServerProcess = null;
 					}
 				}
@@ -4542,7 +4569,7 @@ public sealed class FluxMuxRuntimeService
 				progressReporter?.Invoke("AI-FluxMux is stopping the previous " + engineName);
 				try
 				{
-					_localServerProcess.Kill(entireProcessTree: true);
+					KillProcessTree(_localServerProcess);
 					await _localServerProcess.WaitForExitAsync(launchToken);
 				}
 				catch
@@ -5068,7 +5095,7 @@ public sealed class FluxMuxRuntimeService
 					progressReporter?.Invoke("AI-FluxMux is restarting llama-server (first attempt did not finish in time)");
 					try
 					{
-						process.Kill(entireProcessTree: true);
+						KillProcessTree(process);
 						await process.WaitForExitAsync(launchToken);
 					}
 					catch
@@ -6447,7 +6474,7 @@ public sealed class FluxMuxRuntimeService
 			{
 				if (!process.HasExited)
 				{
-					process.Kill(entireProcessTree: true);
+					KillProcessTree(process);
 				}
 			}
 			catch
@@ -8729,6 +8756,7 @@ public sealed class FluxMuxRuntimeService
 			// its 1M window out of reach; llama.cpp reuses such a cache through the context
 			// checkpoints AI-FluxMux already sets.
 			EnableSwaFull = hybridKv && !slidingWindowPattern,
+			BasaltEngine = string.Equals(Path.GetExtension(modelPath), ".basalt", StringComparison.OrdinalIgnoreCase),
 			MaxTokens = maxTokens.ToString(CultureInfo.InvariantCulture),
 			CacheRam = cacheRam
 		};
@@ -11005,7 +11033,7 @@ public sealed class FluxMuxRuntimeService
 			{
 				return 0;
 			}
-			processById.Kill(entireProcessTree: true);
+			KillProcessTree(processById);
 			if (clearStateIfStopped)
 			{
 				ClearLocalRuntimeState("stale-local-cleanup");
@@ -11023,6 +11051,144 @@ public sealed class FluxMuxRuntimeService
 		string processName = process.ProcessName ?? string.Empty;
 		return processName.Contains("llama", StringComparison.OrdinalIgnoreCase)
 			|| processName.Contains("basalt", StringComparison.OrdinalIgnoreCase);
+	}
+
+	/// <summary>
+	/// Returns the server type name for the local model process (e.g., "llama-server" or "Basalt").
+	/// Returns null when the process is null or the type cannot be determined.
+	/// </summary>
+	private static string? GetLocalServerType(Process? process)
+	{
+		if (process == null)
+		{
+			return null;
+		}
+		string processName = process.ProcessName ?? string.Empty;
+		if (processName.Contains("basalt", StringComparison.OrdinalIgnoreCase))
+		{
+			return "Basalt";
+		}
+		if (processName.Contains("llama", StringComparison.OrdinalIgnoreCase))
+		{
+			return "llama-server";
+		}
+		return null;
+	}
+
+	/// <summary>
+	/// Kills any running basalt processes. Returns true if at least one basalt process was killed.
+	/// This is used as a fallback when the basalt process is not tracked in _localServerProcess.
+	/// </summary>
+	private static bool KillRunningBasaltProcesses()
+	{
+		bool killedAny = false;
+		try
+		{
+			foreach (var process in Process.GetProcessesByName("basalt"))
+			{
+				try
+				{
+					if (!process.HasExited)
+					{
+						KillProcessTree(process);
+						killedAny = true;
+					}
+				}
+				catch
+				{
+					// Best-effort; a failed kill must not prevent killing the rest.
+				}
+				finally
+				{
+					process.Dispose();
+				}
+			}
+		}
+		catch
+		{
+			// Best-effort; a failed enumeration must not prevent the caller from continuing.
+		}
+		return killedAny;
+	}
+
+	/// <summary>
+	/// Kills the entire process tree rooted at <paramref name="root"/>. On Windows,
+	/// <c>Process.Kill(entireProcessTree: true)</c> only kills the specified process and its
+	/// direct children — it does NOT kill grandchildren. The basalt engine spawns a Python
+	/// child process (the serve module), which may be a grandchild of the basalt process.
+	/// This method walks the process tree and kills all descendants.
+	/// </summary>
+	private static void KillProcessTree(Process root)
+	{
+		if (root == null || root.HasExited)
+		{
+			return;
+		}
+		try
+		{
+			// Collect all descendant PIDs (BFS) before killing, so we don't miss any.
+			// .NET has no direct "get child processes" API, so we enumerate all processes
+			// and filter by ParentProcessId (via Win32_Process).
+			var toKill = new List<Process> { root };
+			var visited = new HashSet<int> { root.Id };
+			int index = 0;
+			while (index < toKill.Count)
+			{
+				var current = toKill[index++];
+				int currentPid = current.Id;
+				try
+				{
+					using var searcher = new System.Management.ManagementObjectSearcher(
+						$"SELECT ProcessId FROM Win32_Process WHERE ParentProcessId={currentPid}");
+					using var results = searcher.Get();
+					foreach (System.Management.ManagementObject obj in results)
+					{
+						if (obj["ProcessId"] is uint childPid)
+						{
+							if (visited.Add((int)childPid))
+							{
+								try
+								{
+									toKill.Add(Process.GetProcessById((int)childPid));
+								}
+								catch
+								{
+									// Process already exited; skip.
+								}
+							}
+						}
+					}
+				}
+				catch
+				{
+					// Best-effort; a failed enumeration must not prevent killing the rest.
+				}
+			}
+			// Kill from the deepest descendants up to the root, so children don't
+			// outlive their parent and get reparented to init/system.
+			for (int i = toKill.Count - 1; i >= 0; i--)
+			{
+				try
+				{
+					if (!toKill[i].HasExited)
+					{
+						toKill[i].Kill(entireProcessTree: true);
+					}
+				}
+				catch
+				{
+					// Best-effort; a failed kill must not prevent killing the rest.
+				}
+				finally
+				{
+					toKill[i].Dispose();
+				}
+			}
+		}
+		catch
+		{
+			// Best-effort; never let a tree-kill failure propagate.
+		}
 	}
 
 	private static bool TryStopLocalEndpointOwnerByPort(int port, out int ownerPid, out string ownerName)
@@ -11058,7 +11224,7 @@ public sealed class FluxMuxRuntimeService
 					{
 						continue;
 					}
-					processById.Kill(entireProcessTree: true);
+					KillProcessTree(processById);
 					ownerPid = result;
 					ownerName = processById.ProcessName;
 					return true;

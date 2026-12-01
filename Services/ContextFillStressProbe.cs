@@ -17,6 +17,7 @@ namespace FluxMux.Avalonia.Services;
 public readonly record struct ContextFillLevelResult(
     int FillPercent,
     int PromptTokens,
+    int TargetTokens,
     int ContextLimit,
     long TtftMs,
     long TotalMs,
@@ -28,13 +29,11 @@ public readonly record struct ContextFillLevelResult(
 /// <summary>
 /// How a fill level was driven. <see cref="Progressive"/> builds a realistic multi-turn
 /// conversation up to the target (most faithful to real chat, including YaRN-extended
-/// context). <see cref="SinglePrompt"/> sends one diverse prompt sized to the target
-/// (faster, still real content, less faithful to progressive accumulation).
+/// context).
 /// </summary>
 public enum ContextFillMode
 {
-    Progressive,
-    SinglePrompt
+    Progressive
 }
 
 /// <summary>
@@ -80,7 +79,8 @@ public sealed class ContextFillStressResult
             var firstFailure = Levels.FirstOrDefault(l => !l.IsSuccess);
             if (StoppedEarly && firstFailure is { } ff)
             {
-                return $"Stopped at {ContextFillStressProbe.FormatTokens(ff.PromptTokens)} ({ff.Status}) — higher levels cannot succeed under the same timeout (prefill cost is monotonic). Highest successful: {ContextFillStressProbe.FormatTokens(HighestSuccessfulTargetTokens)}.";
+                var ffStatus = TruncateStatus(ff.Status);
+                return $"Stopped at {ContextFillStressProbe.FormatTokens(ff.PromptTokens)} ({ffStatus}). Highest successful: {ContextFillStressProbe.FormatTokens(HighestSuccessfulTargetTokens)}.";
             }
 
             // No levels completed at all (e.g. the very first level failed before producing a
@@ -96,18 +96,47 @@ public sealed class ContextFillStressResult
             var lastLevel = Levels[^1];
             if (lastLevel.IsSuccess)
             {
-                return $"No failure observed up to {ContextFillStressProbe.FormatTokens(lastLevel.PromptTokens)} — the context limit was not reached.";
+                return $"All levels succeeded up to {ContextFillStressProbe.FormatTokens(lastLevel.PromptTokens)}. The test stopped within the context limit.";
             }
 
             // Find the highest successful level and the first failure.
             var highestSuccess = Levels.LastOrDefault(l => l.IsSuccess);
             if (highestSuccess is { } hs)
             {
-                return $"Failed at {ContextFillStressProbe.FormatTokens(lastLevel.PromptTokens)} ({lastLevel.Status}); {ContextFillStressProbe.FormatTokens(hs.PromptTokens)} succeeded.";
+                var lastStatus = TruncateStatus(lastLevel.Status);
+                return $"Stopped at {ContextFillStressProbe.FormatTokens(lastLevel.PromptTokens)} ({lastStatus}). {ContextFillStressProbe.FormatTokens(hs.PromptTokens)} succeeded.";
             }
 
-            return $"Failed at {ContextFillStressProbe.FormatTokens(lastLevel.PromptTokens)} ({lastLevel.Status}).";
+            var finalStatus = TruncateStatus(lastLevel.Status);
+            return $"Stopped at {ContextFillStressProbe.FormatTokens(lastLevel.PromptTokens)} ({finalStatus}).";
         }
+    }
+
+    /// <summary>
+    /// Truncates a verbose status message (e.g., an HTTP 400 error with a long JSON body) to
+    /// a concise form suitable for the test results table.
+    /// </summary>
+    private static string TruncateStatus(string status)
+    {
+        if (string.IsNullOrWhiteSpace(status))
+        {
+            return "unknown";
+        }
+        // Extract just the HTTP status code if present (e.g., "HTTP 400: {...}" → "HTTP 400").
+        if (status.StartsWith("HTTP ", StringComparison.OrdinalIgnoreCase))
+        {
+            var spaceIdx = status.IndexOf(' ', 5);
+            if (spaceIdx > 0)
+            {
+                return status[..spaceIdx];
+            }
+        }
+        // Otherwise, truncate to 40 characters.
+        if (status.Length > 40)
+        {
+            return status[..40] + "…";
+        }
+        return status;
     }
 }
 
@@ -136,14 +165,14 @@ public static class ContextFillStressProbe
     public const int FillLevelStep = 65536; // 64K
 
     /// <summary>
-    /// Computes the stress-test fill levels using a fixed <see cref="FillLevelStep"/> (64K)
-    /// interval. The levels are step, 2*step, 3*step, ... and continue just beyond the context
-    /// limit (the first multiple of the step that exceeds it) so the user can see the test runs
-    /// to — and slightly past — the full context, rather than appearing to stop short.
+    /// Computes the stress-test fill levels using regular 20K steps. The levels are 20K, 40K,
+    /// 60K, ... up to the largest multiple of 20K that is strictly below the context limit.
+    /// The test does NOT deliberately exceed the context limit — it stops within the limit
+    /// and reports the results.
     /// <param name="contextLimit">The total context limit (OverrideContext, including YaRN extension).</param>
     /// <param name="vramContext">The VRAM-resident context (unused for step sizing — the step is
     /// fixed so results are comparable across models; kept for API compatibility).</param>
-    /// <returns>An array of evenly-spaced token targets covering up to just beyond the context limit.</returns>
+    /// <returns>An array of token targets in regular 20K steps up to just below the context limit.</returns>
     /// </summary>
     public static int[] ComputeFillLevels(int contextLimit, int vramContext)
     {
@@ -152,20 +181,22 @@ public static class ContextFillStressProbe
             return DefaultFillLevels;
         }
 
-        const int step = FillLevelStep;
+        const int step = 20480; // 20K steps
 
-        // Generate levels: step, 2*step, 3*step, ... up to and just beyond the context limit.
-        // The final level is the first multiple of the step that is >= contextLimit, so the last
-        // bar sits at (or just past) the available context and the user does not think the test
-        // stopped short. No cap on the number of levels — YaRN-extended contexts simply get more.
+        // Generate levels: 20K, 40K, 60K, ... up to the largest multiple of 20K that is
+        // strictly below the context limit. The test stops within the limit and reports the
+        // results — it does NOT deliberately exceed the context limit.
         var levels = new List<int>();
-        for (int target = step; ; target += step)
+        for (int target = step; target < contextLimit; target += step)
         {
             levels.Add(target);
-            if (target >= contextLimit)
-            {
-                break;
-            }
+        }
+
+        // If no level fits below the limit (contextLimit <= step), use a single level at 75%
+        // of the limit so the test still runs.
+        if (levels.Count == 0)
+        {
+            levels.Add(Math.Max(1, contextLimit * 3 / 4));
         }
 
         return levels.ToArray();
@@ -183,8 +214,6 @@ public static class ContextFillStressProbe
     /// <see cref="ContextFillMode.Progressive"/> (default) builds a realistic multi-turn
     /// conversation up to each fill level, measuring the model's real token count each
     /// turn — the most faithful to real chat, including YaRN-extended context.
-    /// <see cref="ContextFillMode.SinglePrompt"/> sends one diverse prompt per level
-    /// (faster, still real content).
     /// </param>
     /// <param name="onMeasuredTokens">
     /// Optional callback reporting the model's measured prompt-token count after each
@@ -215,6 +244,19 @@ public static class ContextFillStressProbe
 
         try
         {
+            // Warmup: send a small request to the model to ensure it's warmed up before the
+            // test starts. This avoids the first level being affected by cold-start costs
+            // (KV cache allocation, attention kernel warmup, etc.). The warmup request is
+            // small (1K tokens) and is not included in the results.
+            if (onBeforeLevel is not null)
+            {
+                await onBeforeLevel().ConfigureAwait(false);
+            }
+            var warmupResult = await ProbeSinglePromptAsync(
+                httpClient, port, model, 1024, contextLimit,
+                perLevelTimeoutMs, onLevelHeartbeat, onMeasuredTokens, cancellationToken);
+            // The warmup result is not included in the results list — it's just to warm up the model.
+
             foreach (var targetTokens in levels)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -230,13 +272,9 @@ public static class ContextFillStressProbe
                 }
 
                 onLevelStart?.Invoke(targetTokens, targetTokens);
-                var result = mode == ContextFillMode.SinglePrompt
-                    ? await ProbeSinglePromptAsync(
-                        httpClient, port, model, targetTokens, contextLimit,
-                        perLevelTimeoutMs, onLevelHeartbeat, onMeasuredTokens, cancellationToken)
-                    : await ProbeProgressiveAsync(
-                        httpClient, port, model, targetTokens, contextLimit,
-                        perLevelTimeoutMs, onLevelHeartbeat, onMeasuredTokens, cancellationToken);
+                var result = await ProbeProgressiveAsync(
+                    httpClient, port, model, targetTokens, contextLimit,
+                    perLevelTimeoutMs, onLevelHeartbeat, onMeasuredTokens, cancellationToken);
                 results.Add(result);
                 onLevelComplete?.Invoke(result);
 
@@ -368,7 +406,7 @@ public static class ContextFillStressProbe
                 var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 sw.Stop();
                 return new ContextFillLevelResult(
-                    fillPercent, measuredTokens, contextLimit, 0, sw.ElapsedMilliseconds, 0, 0, false,
+                    fillPercent, measuredTokens, targetTokens, contextLimit, 0, sw.ElapsedMilliseconds, 0, 0, false,
                     $"HTTP {(int)response.StatusCode}: {Truncate(body, 200)}");
             }
 
@@ -396,7 +434,7 @@ public static class ContextFillStressProbe
             var tokPerSec = completionTokens / (generateMs / 1000d);
             onMeasuredTokens?.Invoke(fillPercent, targetTokens, actualPromptTokens);
             return new ContextFillLevelResult(
-                fillPercent, actualPromptTokens, contextLimit,
+                fillPercent, actualPromptTokens, targetTokens, contextLimit,
                 ttftMs > 0 ? ttftMs : sw.ElapsedMilliseconds, sw.ElapsedMilliseconds,
                 Math.Round(tokPerSec, 1), completionTokens, true, "success");
         }
@@ -404,7 +442,7 @@ public static class ContextFillStressProbe
         {
             sw.Stop();
             return new ContextFillLevelResult(
-                fillPercent, measuredTokens, contextLimit, ttftMs, sw.ElapsedMilliseconds, 0, 0, false,
+                fillPercent, measuredTokens, targetTokens, contextLimit, ttftMs, sw.ElapsedMilliseconds, 0, 0, false,
                 $"Timed out after {sw.ElapsedMilliseconds} ms (possible hang at {fillPercent}% fill)");
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -419,7 +457,7 @@ public static class ContextFillStressProbe
         {
             sw.Stop();
             return new ContextFillLevelResult(
-                fillPercent, measuredTokens, contextLimit, ttftMs, sw.ElapsedMilliseconds, 0, 0, false,
+                fillPercent, measuredTokens, targetTokens, contextLimit, ttftMs, sw.ElapsedMilliseconds, 0, 0, false,
                 $"Error: {ex.GetBaseException().Message}");
         }
         finally
@@ -542,7 +580,7 @@ public static class ContextFillStressProbe
                 var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 sw.Stop();
                 return new ContextFillLevelResult(
-                    fillPercent, targetTokens, contextLimit, 0, sw.ElapsedMilliseconds, 0, 0, false,
+                    fillPercent, targetTokens, targetTokens, contextLimit, 0, sw.ElapsedMilliseconds, 0, 0, false,
                     $"HTTP {(int)response.StatusCode}: {Truncate(body, 200)}");
             }
 
@@ -570,7 +608,7 @@ public static class ContextFillStressProbe
             var tokPerSec = completionTokens / (generateMs / 1000d);
             onMeasuredTokens?.Invoke(fillPercent, targetTokens, actualPromptTokens);
             return new ContextFillLevelResult(
-                fillPercent, actualPromptTokens, contextLimit,
+                fillPercent, actualPromptTokens, targetTokens, contextLimit,
                 ttftMs > 0 ? ttftMs : sw.ElapsedMilliseconds, sw.ElapsedMilliseconds,
                 Math.Round(tokPerSec, 1), completionTokens, true, "success");
         }
@@ -578,7 +616,7 @@ public static class ContextFillStressProbe
         {
             sw.Stop();
             return new ContextFillLevelResult(
-                fillPercent, measuredPromptTokens, contextLimit, ttftMs, sw.ElapsedMilliseconds, 0, 0, false,
+                fillPercent, measuredPromptTokens, targetTokens, contextLimit, ttftMs, sw.ElapsedMilliseconds, 0, 0, false,
                 $"Timed out after {sw.ElapsedMilliseconds} ms (possible hang at {fillPercent}% fill)");
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -592,7 +630,7 @@ public static class ContextFillStressProbe
         {
             sw.Stop();
             return new ContextFillLevelResult(
-                fillPercent, measuredPromptTokens, contextLimit, ttftMs, sw.ElapsedMilliseconds, 0, 0, false,
+                fillPercent, measuredPromptTokens, targetTokens, contextLimit, ttftMs, sw.ElapsedMilliseconds, 0, 0, false,
                 $"Error: {ex.GetBaseException().Message}");
         }
         finally
@@ -845,35 +883,34 @@ public static class ContextFillStressProbe
             $"Hardware: {result.HardwareContext}",
             $"Started {result.StartedUtc:HH:mm:ss} UTC, {(result.Aborted ? "aborted" : "completed")} {result.CompletedUtc:HH:mm:ss} UTC",
             "",
-            "Target   PromptTok  TTFT(ms)  Total(ms)  Tok/s  Status",
-            "------   ---------  --------  ---------  -----  ------"
+            "Fill    TTFT(s)  Tok/s  Status",
+            "-----  -------  -----  ------",
         };
         foreach (var level in result.Levels)
         {
-            lines.Add(
-                $"{FormatTokens(level.PromptTokens),6}  {level.PromptTokens,9}  {level.TtftMs,8}  {level.TotalMs,9}  " +
-                $"{(level.IsSuccess ? level.TokensPerSecond.ToString("0.#", CultureInfo.InvariantCulture) : "—"),6}  " +
-                (level.IsSuccess ? "OK" : level.Status));
+            var status = level.IsSuccess ? $"OK" : $"STOPPED";
+            var tokPerSec = level.IsSuccess ? level.TokensPerSecond.ToString("0.#", CultureInfo.InvariantCulture) : "—";
+            lines.Add($"{FormatTokens(level.PromptTokens),6}  {level.TtftMs / 1000.0,7:0.#}  {tokPerSec,6}  {status}");
         }
         lines.Add("");
         lines.Add($"Highest successful: {FormatTokens(result.HighestSuccessfulTargetTokens)}");
         if (result.Aborted)
         {
-            // The abort happens mid-level: the last completed level is the highest successful
-            // one, and the in-progress level (the next fill level) produced no result. Report
-            // the last completed level as the abort point so it matches the graph's red
-            // "untested region" line (which marks the last completed level).
             var lastCompletedIndex = result.Levels.Count - 1;
             var abortedAt = lastCompletedIndex >= 0
                 ? result.Levels[lastCompletedIndex].PromptTokens
                 : 0;
-            lines.Add($"Test ABORTED by user at {FormatTokens(abortedAt)}. Partial results above are valid.");
+            lines.Add($"Test stopped by user at {FormatTokens(abortedAt)}. Results above are valid.");
         }
         else if (result.StoppedEarly)
         {
-            lines.Add("Test stopped early: a level failed, and higher levels cannot succeed under the same timeout.");
+            lines.Add($"Test stopped at {FormatTokens(result.Levels[^1].PromptTokens)}. Results above are valid.");
         }
-        lines.Add($"Limit behavior: {result.LimitBehavior}");
+        else
+        {
+            lines.Add($"Test completed all levels within the context limit. Results above are valid.");
+        }
+        lines.Add($"Interpretation: {result.LimitBehavior}");
         return string.Join(Environment.NewLine, lines);
     }
 
@@ -896,7 +933,7 @@ public static class ContextFillStressProbe
             foreach (var level in result.Levels)
             {
                 lines.Add(string.Join(",",
-                    level.PromptTokens, level.PromptTokens, level.TtftMs, level.TotalMs,
+                    level.TargetTokens, level.PromptTokens, level.TtftMs, level.TotalMs,
                     level.TokensPerSecond.ToString(CultureInfo.InvariantCulture),
                     level.CompletionTokens, level.IsSuccess,
                     $"\"{level.Status.Replace("\"", "\"\"")}\""));

@@ -116,8 +116,8 @@ public sealed class ExternalRescueStrategy : ICompactionStrategy
             : string.Empty;
         return Task.FromResult(new CompactionResult(
             Success: true,
-            Message: "Cline chat rebuilt: the older part is now a summary." + keptNote
-                     + " Cline reads the rebuild when the chat is opened: open another task, reopen this one from history, then type retry. "
+            Message: "Compaction written: the older part is now a summary." + keptNote
+                     + " Close and reopen this chat in Cline for the compaction to take effect, then type retry. "
                      + "Cline still shows the full history; the summary is in what it sends to the model.",
             CompactionPath: written,
             SummaryPreview: prepared.SummaryPreview));

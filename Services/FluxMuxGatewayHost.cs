@@ -1291,6 +1291,24 @@ public sealed class FluxMuxGatewayHost : IDisposable
                     forceRoute,
                     measuredPromptTokens))
             {
+                // Diagnostic: log every value the blocking decision used, so we can see exactly
+                // which check fired and why. This is the key to diagnosing false "context full"
+                // blocks at low usage (e.g. 50-60k out of 263k). The [ContextDiag] line above
+                // shows local_context; this line shows the measured/estimated prompt tokens, the
+                // max_tokens budget, and which sub-check (prompt-alone vs prompt+reply) triggered.
+                var estTokens = LocalRequestOverlayRouting.EstimatePromptTokens(payload);
+                var maxTokens = FluxMuxGatewayRouting.MaxTokensForTurn(state, payload);
+                var promptForCheck = measuredPromptTokens ?? estTokens;
+                var headroom = hotContext - promptForCheck;
+                var promptAlone = promptForCheck > hotContext;
+                Log("[ContextDiag] BLOCK local_context=" + hotContext
+                    + " measured=" + (measuredPromptTokens?.ToString(CultureInfo.InvariantCulture) ?? "null")
+                    + " estimate=" + estTokens.ToString(CultureInfo.InvariantCulture)
+                    + " max_tokens=" + maxTokens.ToString(CultureInfo.InvariantCulture)
+                    + " headroom=" + headroom.ToString(CultureInfo.InvariantCulture)
+                    + " promptAloneExceeds=" + promptAlone
+                    + " promptPlusReplyExceeds=" + (promptForCheck + maxTokens > hotContext)
+                    + " route=" + routeKind);
                 // Update the context gauge with the CURRENT prompt's measured token count
                 // before showing the block dialog. The gauge may be stale (from a previous
                 // turn), so the user would see a misleading value. This ensures the gauge
@@ -5073,9 +5091,17 @@ public sealed class FluxMuxGatewayHost : IDisposable
             // refocus on the actual issue: the apps listing has stopped working" (the opening
             // request, hours old), and every later turn was told that was where things stood.
             // The model's replies are in the chat already, and compaction's summary lists its
-            // conclusions as possibly wrong. Now State is the person's latest messages, which also
-            // keeps the note unchanged between the person's messages (better for the prompt cache).
-            var state = PersonsLatestWords(messages);
+            // conclusions as possibly wrong.
+            //
+            // State is now a DISTILLED "where are we" line, not a verbatim echo of the person's
+            // latest messages (12 Jan). The old State was the last two user messages quoted
+            // verbatim, so the note's headline was a truncated repeat of what the person had just
+            // said — a new session reading it learned nothing it did not already know, and the
+            // Task / State / intent-shift lines were three near-identical copies of the same
+            // message. The distilled line states the task and the person's latest steer in one
+            // sentence, which is what a resumed session actually needs. It still changes only
+            // when the person says something new (better for the prompt cache).
+            var state = DistilledState(task, lastUser);
             var next = string.Empty;
 
             var newState = new VibeState
@@ -5182,7 +5208,31 @@ public sealed class FluxMuxGatewayHost : IDisposable
             return false;
         }
 
-        return ((double)intersect / union) < 0.3;
+        // The overlap threshold is 0.15 (not 0.3): in a long coding session, the user's messages
+        // are often about the SAME topic (the current task) but with different phrasing. A 0.3
+        // threshold flags too many of these as pivots, clobbering the stable task. A genuine
+        // pivot ("switch to a different architecture", "instead, focus on the API layer") has
+        // almost NO token overlap with the stored task — the topics are different, not just the
+        // words. Raising the bar to 0.15 cuts the false-positive rate dramatically without
+        // missing genuine pivots, which are substantive and topically distinct by nature.
+        if ((double)intersect / union >= 0.15)
+        {
+            return false;
+        }
+
+        // Third gate: the new message must introduce at least one TOPIC WORD (a noun-like word
+        // of length >= 6) that is NOT in the stored task. This ensures the new message is about
+        // a DIFFERENT TOPIC, not just a different phrasing of the same topic. In a long coding
+        // session, the user's messages are often about the same files, functions, and concepts —
+        // just with different words. A genuine pivot introduces new subject matter.
+        var newTopicWords = b.Where(t => t.Length >= 6).ToList();
+        var hasNewTopic = newTopicWords.Any(t => !a.Contains(t));
+        if (!hasNewTopic)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -5371,7 +5421,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
     }
 
     /// <summary>How many of the person's latest messages the session note's State carries.</summary>
-    internal const int NoteLatestMessages = 3;
+    internal const int NoteLatestMessages = 2;
 
     /// <summary>
     /// The person's latest messages (their own words and their answers to the model's questions),
@@ -5392,8 +5442,8 @@ public sealed class FluxMuxGatewayHost : IDisposable
             }
 
             newerShape = shape;
-            var quoted = "\"" + LocalHistoryCompaction.Shorten(said, 200) + "\"";
-            picked.Insert(0, question is null ? quoted : "(answering \"" + LocalHistoryCompaction.Shorten(question, 80) + "\") " + quoted);
+            var quoted = "\"" + LocalHistoryCompaction.Shorten(said, 100) + "\"";
+            picked.Insert(0, question is null ? quoted : "(answering \"" + LocalHistoryCompaction.Shorten(question, 60) + "\") " + quoted);
             if (picked.Count == NoteLatestMessages)
             {
                 break;
@@ -5402,6 +5452,72 @@ public sealed class FluxMuxGatewayHost : IDisposable
 
         return picked.Count == 0 ? string.Empty : "the person's latest messages, oldest first: " + string.Join("; then ", picked);
     }
+
+    /// <summary>
+    /// The session note's State: a single distilled "where are we" line, not a verbatim echo of
+    /// the person's latest messages (12 Jan). The old State quoted the last two user messages
+    /// verbatim, so the note's headline was a truncated repeat of what the person had just said —
+    /// a new session reading it learned nothing it did not already know. This line states the
+    /// task and the person's latest steer in one sentence, which is what a resumed session needs.
+    ///
+    /// The latest steer is the person's most recent message, distilled the same way the task is
+    /// (filler stripped, whitespace collapsed, capped). When it is the same as the task — the
+    /// common case where the person has not steered since the task was set — the line says so
+    /// rather than repeating the task twice. A bare acknowledgment ("ok", "sounds good") is not a
+    /// steer, so it is dropped too — otherwise the note's headline ends with noise.
+    /// </summary>
+    internal static string DistilledState(string task, string latestUser)
+    {
+        var taskLabel = DistillTask(task);
+        var steer = DistillTask(latestUser, 160);
+
+        if (string.IsNullOrWhiteSpace(steer) || IsBareAcknowledgment(latestUser))
+        {
+            return string.IsNullOrWhiteSpace(taskLabel) ? string.Empty : "on: " + taskLabel;
+        }
+
+        // Same as the task: the person has not steered since the task was set.
+        if (ConversationText.Normalize(steer) == ConversationText.Normalize(taskLabel))
+        {
+            return "on: " + taskLabel;
+        }
+
+        return "on: " + taskLabel + "; latest steer: " + steer;
+    }
+
+    /// <summary>
+    /// True when the person's message is just an acknowledgment with no new direction — "ok",
+    /// "sounds good", "thanks", "continue", etc. (12 Jan). Such a message is not a steer, so the
+    /// State line should not end with it. Matched on the normalized (lowercase, whitespace-collapsed,
+    /// punctuation-stripped) text so "Ok.", "OK!", "sounds good." all count.
+    /// </summary>
+    internal static bool IsBareAcknowledgment(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return true;
+        }
+
+        // Normalize lowercases and collapses whitespace but keeps punctuation; strip it so
+        // "Ok." / "OK!" / "sounds good." all match the bare words in the set.
+        var normalized = Regex.Replace(ConversationText.Normalize(message), @"[^\p{L}\p{N}\s]", string.Empty);
+        normalized = Regex.Replace(normalized, @"\s+", " ").Trim();
+        return AcknowledgmentWords.Contains(normalized);
+    }
+
+    /// <summary>
+    /// The bare acknowledgments that are not steers. Kept deliberately small: only the words that
+    /// carry no direction at all. Anything with a verb or a noun ("ok, now fix the build") is a
+    /// steer and is kept.
+    /// </summary>
+    private static readonly HashSet<string> AcknowledgmentWords = new(StringComparer.Ordinal)
+    {
+        "ok", "okay", "k", "kk", "cool", "great", "good", "fine", "sure", "yes", "yep", "yeah",
+        "thanks", "thank you", "thx", "ty", "got it", "gotcha", "understood", "ack", "roger",
+        "sounds good", "sounds great", "sounds fine", "looks good", "looks great", "no problem",
+        "no worries", "continue", "carry on", "carry on please", "go ahead", "proceed",
+        "do it", "do that", "do that please", "yes please", "all good", "all set",
+    };
 
     /// <summary>
     /// Distills a raw user instruction into a concise task label. The essence log should carry the

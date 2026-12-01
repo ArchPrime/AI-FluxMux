@@ -86,7 +86,8 @@ public static class HandoverBrief
         JsonArray? messages,
         string? clientApp,
         DateTime capturedUtc,
-        bool includeLastMessage = true)
+        bool includeLastMessage = true,
+        FluxMux.Avalonia.Services.ContextEngine.VibeState? vibeState = null)
     {
         if (messages is null || messages.Count == 0)
         {
@@ -163,6 +164,16 @@ public static class HandoverBrief
             }
         }
 
+        // The essence of the recent work: what the model actually did and concluded in the
+        // most recent turns. This is the most critical information for a handover — the
+        // receiving model needs to know what was worked on, not just what the person said.
+        var recentWork = RecentWorkSummary(messages, keepStart);
+        if (recentWork is not null)
+        {
+            text.Append("\n### Recent work (what was done and decided)\n");
+            text.Append(recentWork);
+        }
+
         var timeline = Timeline(messages, first + 1, nowLines.Count > 0 ? Math.Min(keepStart, nowFrom) : keepStart, earlier?.History);
         if (timeline.Count > 0)
         {
@@ -189,6 +200,12 @@ public static class HandoverBrief
         text.Append("\n## Where it started\n")
             .Append("The chat began with this request. Later messages may have changed the task; where they do, follow them.\n")
             .Append(Cap(earlier?.Started ?? opening, OpeningChars)).Append('\n');
+
+        // The VibeState is NOT included in the handover brief. Its Task field is unreliable
+        // (pivot detection misfires on commentary/questions, so it often holds the latest
+        // message rather than the stable task), and its State field is a verbatim transcript
+        // of the person's latest messages (already in "Where things stand now"). Including it
+        // wastes context space without adding useful information.
 
         text.Append("\n## Continue\n")
             .Append("Carry on from where the latest turns stop, with what you are working on now. The facts gathered are notes taken "
@@ -244,11 +261,19 @@ public static class HandoverBrief
             }
         }
 
-        var factsRoom = room - history.Length - 40;
+        // The essence of the recent work: what the model actually did and concluded in the
+        // most recent turns. Critical for a rescue — the receiving model needs to know what
+        // was worked on, not just what the person said.
+        var recentWork = RecentWorkSummary(messages, keepStart, Math.Max(0, room / 4));
+        var recentWorkSection = recentWork is not null
+            ? "\n## Recent work (what was done and decided)\n" + recentWork
+            : string.Empty;
+
+        var factsRoom = room - history.Length - recentWorkSection.Length - 40;
         var facts = factsRoom > 200 ? Facts(messages, keepStart, earlier?.Facts, factsRoom) : string.Empty;
         var middle = facts.Length > 0 ? "\n## Facts gathered along the way\n" + facts : string.Empty;
 
-        var text = head + history + middle + started;
+        var text = head + history + recentWorkSection + middle + started;
         return text.Length <= maxChars ? text : text[..maxChars];
     }
 
@@ -813,6 +838,140 @@ public static class HandoverBrief
         }
 
         return i <= first + 1 ? first + 1 : LocalHistoryCompaction.AlignKeepStart(messages, i);
+    }
+
+    /// <summary>
+    /// Extracts the model's conclusions and actions from the most recent turns (the kept part
+    /// of the chat). This captures the essence of what was actually being worked on — what was
+    /// done, what was decided, what was found — which is the most critical information for a
+    /// handover or rescue. The dropped part's conclusions are in "Facts gathered along the way";
+    /// this covers the recent part that would otherwise only appear word-for-word (and may be
+    /// truncated).
+    /// </summary>
+    private static string? RecentWorkSummary(JsonArray messages, int keepStart, int maxChars = 4000)
+    {
+        var lines = new List<string>();
+        var shapes = new HashSet<string>(StringComparer.Ordinal);
+
+        for (var i = Math.Min(keepStart, messages.Count); i < messages.Count; i++)
+        {
+            if (messages[i] is not JsonObject message)
+            {
+                continue;
+            }
+
+            if (LocalHistoryCompaction.RoleOf(message) != "assistant")
+            {
+                continue;
+            }
+
+            var raw = LocalHistoryCompaction.ExtractText(message["content"]);
+            var text = LocalHistoryCompaction.CollapseWhitespace(raw);
+            if (string.IsNullOrWhiteSpace(text) || text.Length < 20)
+            {
+                continue;
+            }
+
+            text = CodeBlock.Replace(text, "(code)").Replace("**", string.Empty, StringComparison.Ordinal);
+            var extracted = ExtractDecision(text);
+            if (string.IsNullOrWhiteSpace(extracted))
+            {
+                continue;
+            }
+
+            var line = "- " + extracted;
+            if (shapes.Add(Digits.Replace(line.ToLowerInvariant(), "#")))
+            {
+                lines.Add(line);
+            }
+
+            if (lines.Count >= 15)
+            {
+                break;
+            }
+        }
+
+        if (lines.Count == 0)
+        {
+            return null;
+        }
+
+        var summary = string.Join("\n", lines);
+        return summary.Length > maxChars ? summary[..maxChars] : summary;
+    }
+
+    private static readonly Regex CodeBlock = new("```[\\s\\S]*?```", RegexOptions.Compiled);
+
+    /// <summary>
+    /// Extracts the decision/conclusion from an assistant message.
+    /// Looks for patterns like "I'll...", "I've...", "The...", "Decision:",
+    /// "Plan:", "Summary:", "In summary", "To summarize", "The key...".
+    /// Falls back to the first 200 chars if no pattern matches.
+    /// </summary>
+    private static string ExtractDecision(string text)
+    {
+        var markers = new[]
+        {
+            "Decision:", "Plan:", "Summary:", "In summary", "To summarize",
+            "The key", "Key decision", "I'll", "I've", "I have",
+            "I decided", "I chose", "I went with", "I'm using",
+            "The approach", "The strategy", "The fix", "The solution",
+            "Here's what", "Here is what", "What I did", "What I changed",
+            "I updated", "I modified", "I added", "I removed", "I created",
+            "I refactored", "I implemented", "I fixed", "I resolved",
+            "The change", "The update", "The modification",
+            "Fixed", "Added", "Removed", "Updated", "Changed", "Implemented"
+        };
+
+        foreach (var marker in markers)
+        {
+            var idx = text.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            while (idx >= 0)
+            {
+                var start = SentenceStart(text, idx);
+                var end = SentenceEnd(text, start);
+                var sentence = text[start..end].Trim();
+                if (sentence.Length is >= 15 and <= 300)
+                {
+                    return sentence;
+                }
+
+                idx = text.IndexOf(marker, idx + marker.Length, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        // No marker matched: the first sentence is the best available summary.
+        var firstEnd = SentenceEnd(text, 0);
+        var first = text[..firstEnd].Trim();
+        return first.Length > 200 ? first[..200].TrimEnd() + "…" : first;
+    }
+
+    private static int SentenceStart(string text, int index)
+    {
+        var start = 0;
+        for (var i = index - 1; i >= 0; i--)
+        {
+            if (text[i] is '.' or '!' or '?' or '\n')
+            {
+                start = i + 1;
+                break;
+            }
+        }
+
+        return start;
+    }
+
+    private static int SentenceEnd(string text, int start)
+    {
+        for (var i = start; i < text.Length; i++)
+        {
+            if (text[i] is '.' or '!' or '?' or '\n')
+            {
+                return i + 1;
+            }
+        }
+
+        return text.Length;
     }
 
     /// <summary>The quoted tail, oldest first, trimmed from the oldest end to fit the cap.</summary>

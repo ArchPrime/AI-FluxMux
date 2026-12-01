@@ -368,7 +368,7 @@ public static class FluxMuxGatewayRouting
             || LocalRequestOverlayRouting.PromptExceedsContext(payload, hotContext, measuredPromptTokens: measuredPromptTokens);
     }
 
-    private static int MaxTokensForTurn(JsonObject state, JsonObject payload)
+    internal static int MaxTokensForTurn(JsonObject state, JsonObject payload)
     {
         var requested = ParseInt(Str(payload, "max_tokens"));
         if (requested > 0)
