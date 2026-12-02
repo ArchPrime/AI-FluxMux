@@ -8,11 +8,11 @@ Desktop router for local and cloud models. Designed for any OpenAI-compatible Cl
 
 ## Features
 
-- **One Port for local and cloud** — Cline, DeepSeek Harness, or any OpenAI-compatible Client app calls `http://127.0.0.1:5001`. AI-FluxMux talks to llama-server on a private daemon port.
-- **Local GGUF launch** — starts and stops `llama-server`, loads a saved model profile (Context, Images, reasoning, GPU/CPU), and parks the model when idle.
+- **One Port for local and cloud** — Cline, DeepSeek Harness, or any OpenAI-compatible Client app calls `http://127.0.0.1:5001`. AI-FluxMux talks to the local model server (llama-server or Basalt) on a private daemon port.
+- **Local GGUF launch** — starts and stops the local model server (llama-server or Basalt), loads a saved model profile (Context, Images, reasoning, GPU/CPU), and parks the model when idle.
 - **Basalt model support (new in 0.4.1)** — full support for Basalt-based models on NVIDIA cards. Basalt handles KV overflow to RAM natively, so context is not hard-limited by VRAM. AutoTune applies Basalt-specific logic: skip Fit-to-VRAM, use best cache type (f16/q8_0), Unlimited Cache RAM.
-- **Port rules (optional)** — watch a local Client-app turn for a hang, tool mill, repeated command, diagnostic dump, filling Context, or llama-server still loading. Pause in time and offer **Send this turn anyway**, **End this turn**, **Let me steer**, or switch to a ready cloud. Turn the whole set off to forward without intervention. Cloud models do not use Port rules.
-- **Compact and omit** — shorten older turns and stub older tool bodies on the pack forwarded to llama-server. The Client app still has the full chat.
+- **Port rules (optional)** — watch a local Client-app turn for a hang, tool mill, repeated command, diagnostic dump, filling Context, or the model server still loading. Pause in time and offer **Send this turn anyway**, **End this turn**, **Let me steer**, or switch to a ready cloud. Turn the whole set off to forward without intervention. Cloud models do not use Port rules.
+- **Compact and omit** — shorten older turns and stub older tool bodies on the pack forwarded to the model server. The Client app still has the full chat.
 - **Route requests** — when the loaded local cannot take a turn, or a ready cloud would spare RAM, AI-FluxMux asks before switching. Overlay temperature / max tokens can apply without a reload.
 - **Generation progress** — live progress bar that moves during thinking/prefill and generation phases, with data-driven prefill estimates and generation ETA.
 - **One choice for who controls context compaction** — each model profile says whether AI-FluxMux (Port rules or the profile's own settings) or the Client app (Cline Auto compact, Harness's own shortening) shortens a chat that outgrows the Context. With the Client app, AI-FluxMux leaves the chat alone and only shortens it as a last resort at 95 % of the Context, so the turn still runs.
@@ -20,7 +20,7 @@ Desktop router for local and cloud models. Designed for any OpenAI-compatible Cl
 - **YaRN context extension** — extend a local model's context far beyond its VRAM budget, up to 1M tokens, by spilling the KV cache into system RAM.
 - **AutoTune speed optimizations (new in 0.4.1)** — AutoTune now tunes threads, Flash Attention, Cache Reuse, and Reasoning Preserve based on the user's priority order. When Speed is the top priority, AutoTune uses more threads, enables Flash Attention (llama-server), increases Cache Reuse, and disables Reasoning Preserve. When Context is the top priority, AutoTune uses fewer threads, decreases Cache Reuse, and respects the maximum context the hardware can support.
 - **VIBE STATE distilled (new in 0.4.1)** — the session note's State line is now a distilled "where are we" line instead of a verbatim echo of the person's last two messages. System-generated noise is stripped from the task and steer lines.
-- **In-app Help** — install, llama-server, Cline, Harness, and Port rules. Setting Help links keep a stable topic id so a later Help text update does not break the jump.
+- **In-app Help** — install, llama-server/Basalt, Cline, Harness, and Port rules. Setting Help links keep a stable topic id so a later Help text update does not break the jump.
 
 ## Install (Release zip)
 
@@ -30,14 +30,14 @@ Desktop router for local and cloud models. Designed for any OpenAI-compatible Cl
 2. Unzip it. You get a folder of files (no nested subfolder). Move or open that folder somewhere you own (for example `C:\AI-FluxMux`). Do not use Program Files — Help updates write next to the program, and Windows will refuse that there.
 3. Double-click `FluxMux.Avalonia.exe` **inside that unzipped folder**. If Windows SmartScreen appears, choose **More info**, then **Run anyway**. This build is not code-signed.
 4. Open the **Help** tab in AI-FluxMux and follow the instructions there. In a nutshell:
-   - Install the latest `llama-server` version for your GPU (don't forget the CUDA DLLs if applicable).
+   - Install the latest `llama-server` version for your GPU (don't forget the CUDA DLLs if applicable). For Basalt models, install the Basalt engine instead.
    - Nominate your local GGUF models folder.
    - Point your Client app at `http://127.0.0.1:5001` (or whatever free port you prefer), model id `local`, API key `""`.
    - Do **not** point it at llama-server directly, or at a Harness web port (often 3080).
 
 Settings are stored in `%AppData%\AI-FluxMux\`, not in the unzip folder.
 
-llama-server, `.gguf` model files, and the Client app are separate downloads. Help names them.
+llama-server (or Basalt), `.gguf` model files, and the Client app are separate downloads. Help names them.
 
 Do not copy `fluxmux_config.json` or `fluxmux_secrets.json` from a development PC into this folder.
 
