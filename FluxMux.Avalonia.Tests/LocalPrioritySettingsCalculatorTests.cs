@@ -275,7 +275,11 @@ public sealed class LocalPrioritySettingsCalculatorTests
             "8",
             "8",
             currentContext: "213056");
-        Assert.Equal("163840", settings["OverrideContext"]);
+        // When Context length is the top priority, the wizard's context pick is NOT clamped
+        // down to the vision ceiling (adviceCeiling) even when Images are on — the user's
+        // explicit priority wins. The current context (213056) is kept because it is higher
+        // than the wizard value (163840).
+        Assert.Equal("213056", settings["OverrideContext"]);
     }
 
     [Fact]

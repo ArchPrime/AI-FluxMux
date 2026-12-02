@@ -262,8 +262,7 @@ public sealed class PortRulesPostMortemTests
         Assert.Contains("will trigger compaction earlier on future turns", text);
         Assert.Contains("gives compaction more room to shorten the history on the next turn", text);
         Assert.Contains(PortRulesPostMortem.PortRulesLocation, text);
-        Assert.Contains(PortRulesPostMortem.RaiseContextAdvice, text);
-        Assert.Contains(PortRulesPostMortem.SmallerNextStepAdvice, text);
+        Assert.Contains("Start a new chat with a smaller prompt", text);
         Assert.DoesNotContain("**Temperature**", text);
     }
 
@@ -381,7 +380,7 @@ public sealed class PortRulesPostMortemTests
         Assert.DoesNotContain("will not fix this turn", text, StringComparison.Ordinal);
         Assert.Contains("will trigger compaction earlier", text, StringComparison.Ordinal);
         Assert.Contains("gives compaction more room", text, StringComparison.Ordinal);
-        Assert.Contains("Launch a model profile with higher **Context**", text, StringComparison.Ordinal);
+        Assert.Contains("Start a new chat with a smaller prompt", text, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -395,7 +394,7 @@ public sealed class PortRulesPostMortemTests
             PortForwardingRules.Defaults,
             portRulesActive: false);
         Assert.Contains("it was too large to fit into the remaining Context space", text);
-        Assert.Contains("Consider a simpler request", text);
+        Assert.Contains("Start a new chat with a smaller prompt", text);
         Assert.DoesNotContain("Port rule", text, StringComparison.Ordinal);
         Assert.DoesNotContain("Port-rule", text, StringComparison.Ordinal);
         Assert.DoesNotContain("**Headroom**", text, StringComparison.Ordinal);

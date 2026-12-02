@@ -344,15 +344,59 @@ public static class LocalPrioritySettingsCalculator
                 extraKvBytesPerToken: drafterKvPerToken);
         }
 
+        // (12 Jan: AutoTune speed/reliability/fidelity optimizations)
+        // Tune threads for speed: more threads = faster on CPU, but more context switching on GPU.
+        // When Speed is the top priority, use the CPU's physical core count. When Context is the
+        // top priority, use fewer threads (to reduce context switching and free up CPU for KV).
+        var tunedThreads = overrideThreads;
+        if (string.IsNullOrWhiteSpace(tunedThreads) || tunedThreads.Equals("Auto", StringComparison.OrdinalIgnoreCase))
+        {
+            var physicalCores = Environment.ProcessorCount;
+            tunedThreads = speed == 0
+                ? physicalCores.ToString(CultureInfo.InvariantCulture)
+                : context == 0
+                    ? Math.Max(4, physicalCores / 2).ToString(CultureInfo.InvariantCulture)
+                    : (physicalCores / 2).ToString(CultureInfo.InvariantCulture);
+        }
+
+        // Enable Flash Attention for speed when the GPU supports it and Speed is the top priority.
+        // Flash Attention reduces memory bandwidth and speeds up attention computation.
+        var tunedFlashAttention = advice.FlashAttention;
+        if (speed == 0 && !advice.BasaltEngine)
+        {
+            tunedFlashAttention = "Enabled";
+        }
+
+        // Tune Cache Reuse for speed: larger cache = faster prefix reuse. When Speed is the top
+        // priority, increase Cache Reuse. When Context is the top priority, decrease it (to free
+        // up VRAM for KV).
+        var tunedCacheReuse = "256";
+        if (speed == 0)
+        {
+            tunedCacheReuse = "512";
+        }
+        else if (context == 0)
+        {
+            tunedCacheReuse = "128";
+        }
+
+        // Tune Reasoning Preserve for speed: when Speed is the top priority and Reasoning is not
+        // the top priority, disable Reasoning Preserve (less context used).
+        var tunedReasoningPreserve = "Auto";
+        if (speed == 0 && thinking > 0)
+        {
+            tunedReasoningPreserve = "Disabled";
+        }
+
         return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["OverrideContext"] = ctx,
             ["LocalTemperature"] = temp,
             ["LocalKvCacheTypeK"] = kv,
             ["LocalKvCacheTypeV"] = kv,
-            ["LocalFlashAttention"] = advice.FlashAttention,
+            ["LocalFlashAttention"] = tunedFlashAttention,
             ["LocalGpuOffloadMode"] = gpuMode,
-            ["OverrideThreads"] = overrideThreads,
+            ["OverrideThreads"] = tunedThreads,
             ["LocalThreadsBatch"] = threadsBatch,
             ["LocalChatTemplate"] = autoTemplate,
             ["LocalMultiUserMode"] = "Disabled",
@@ -362,13 +406,14 @@ public static class LocalPrioritySettingsCalculator
             ["LocalBatchSize"] = batch,
             ["LocalUbatchSize"] = ubatch,
             ["LocalSpecType"] = spec,
-            ["LocalCacheReuse"] = "256",
+            ["LocalCacheReuse"] = tunedCacheReuse,
             ["LocalCacheRam"] = cacheRam,
             ["LocalFit"] = fit,
             // Off for a sliding-window model (28 Nov): it keeps the whole Context on every windowed
             // layer. The wizard used to only ever switch it on, so an old "Enabled" survived.
             ["LocalSwaFull"] = swaFullSetting,
             ["LocalReasoning"] = reasoning,
+            ["LocalReasoningPreserve"] = tunedReasoningPreserve,
             ["LocalChatParser"] = "Jinja",
             ["LocalVisionEnabled"] = visionEnabled,
             ["LocalVisionProjectorPath"] = visionProjectorPath,

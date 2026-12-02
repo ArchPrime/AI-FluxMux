@@ -5229,13 +5229,33 @@ public partial class MainViewModel : ViewModelBase
     public partial bool PrefillInProgress { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PrefillCombinedText))]
     public partial string PrefillStatusText { get; set; } = string.Empty;
 
     [ObservableProperty]
     public partial double PrefillProgress { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PrefillCombinedText))]
     public partial string PrefillEtaText { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Combined prefill status + ETA text, concatenated with a " | " divider. (12 Jan: the right
+    /// string was straddling the grid splitter, so it's now concatenated to the left string.)
+    /// </summary>
+    public string PrefillCombinedText
+    {
+        get
+        {
+            var status = PrefillStatusText ?? string.Empty;
+            var eta = PrefillEtaText ?? string.Empty;
+            if (string.IsNullOrEmpty(eta))
+            {
+                return status;
+            }
+            return string.IsNullOrEmpty(status) ? eta : status + " | " + eta;
+        }
+    }
 
     [ObservableProperty]
     public partial string GenerationPhaseText { get; set; } = string.Empty;

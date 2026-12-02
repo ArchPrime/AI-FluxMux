@@ -11155,31 +11155,75 @@ public sealed class FluxMuxRuntimeService
 	}
 
 	/// <summary>
-	/// Kills any running basalt processes. Returns true if at least one basalt process was killed.
-	/// This is used as a fallback when the basalt process is not tracked in _localServerProcess.
+	/// Kills any running basalt / llama-server processes and their trees. Returns true if at
+	/// least one process was killed. This is used as a fallback when the basalt process is not
+	/// tracked in _localServerProcess (e.g. on application exit when the tracked handle is
+	/// stale or null).
+	///
+	/// IMPORTANT: the basalt engine does NOT run as a process literally named "basalt".
+	/// basalt.exe is a compiled launcher that spawns "python -m serve.server" (the basalt
+	/// serve wrapper), which in turn spawns the actual GPU worker (another python.exe) and,
+	/// for the llama-server engine, a llama-server.exe. So we must match:
+	///   - "basalt"            (the launcher, when it is still alive)
+	///   - "llama-server"      (the engine binary)
+	///   - "python"            (ONLY when its command line is the basalt serve module,
+	///                          i.e. contains "serve.server" — never a random python.exe)
+	/// Killing the tree of each matched root also takes out its descendants (the python
+	/// worker child of the serve wrapper), so the whole stack goes down together.
 	/// </summary>
 	private static bool KillRunningBasaltProcesses()
 	{
 		bool killedAny = false;
 		try
 		{
-			foreach (var process in Process.GetProcessesByName("basalt"))
+			// Candidate process names that can be part of the basalt / local-model stack.
+			string[] candidateNames = { "basalt", "llama-server", "python" };
+			var seen = new HashSet<int>();
+			foreach (string name in candidateNames)
 			{
+				Process[] processes;
 				try
 				{
-					if (!process.HasExited)
-					{
-						KillProcessTree(process);
-						killedAny = true;
-					}
+					processes = Process.GetProcessesByName(name);
 				}
 				catch
 				{
-					// Best-effort; a failed kill must not prevent killing the rest.
+					// Best-effort; a failed enumeration must not prevent the caller from continuing.
+					continue;
 				}
-				finally
+				foreach (var process in processes)
 				{
-					process.Dispose();
+					try
+					{
+						if (process.HasExited || !seen.Add(process.Id))
+						{
+							continue;
+						}
+						// For python.exe, only kill the basalt serve module — never an
+						// unrelated python process (e.g. the user's own scripts).
+						if (name.Equals("python", StringComparison.OrdinalIgnoreCase))
+						{
+							string cmd = SafeGetCommandLine(process.Id);
+							if (string.IsNullOrEmpty(cmd) ||
+								!cmd.Contains("serve.server", StringComparison.OrdinalIgnoreCase))
+							{
+								continue;
+							}
+						}
+						if (!process.HasExited)
+						{
+							KillProcessTree(process);
+							killedAny = true;
+						}
+					}
+					catch
+					{
+						// Best-effort; a failed kill must not prevent killing the rest.
+					}
+					finally
+					{
+						process.Dispose();
+					}
 				}
 			}
 		}
@@ -11188,6 +11232,45 @@ public sealed class FluxMuxRuntimeService
 			// Best-effort; a failed enumeration must not prevent the caller from continuing.
 		}
 		return killedAny;
+	}
+
+	/// <summary>
+	/// Public final sweep used on application exit. Kills every basalt / llama-server process
+	/// and the basalt "python -m serve.server" worker (and their trees). This is a guaranteed
+	/// last-chance cleanup: the main <see cref="ShutdownManagedRuntimesAsync"/> path can time out
+	/// (it is bounded by a short Wait in the exit handler) or the tracked <c>_localServerProcess</c>
+	/// handle can be stale, leaving the basalt stack (llama-server.exe + python serve.server +
+	/// its worker child) alive. Calling this after the main shutdown ensures no local-model
+	/// processes are orphaned when the app closes.
+	/// </summary>
+	public void KillAllLocalModelProcesses()
+	{
+		// Best-effort; the exit handler swallows any exception.
+		KillRunningBasaltProcesses();
+	}
+
+	/// <summary>
+	/// Returns the full command line of a process, or null when it cannot be read (e.g.
+	/// access denied). Used to distinguish the basalt "python -m serve.server" worker from
+	/// unrelated python.exe processes.
+	/// </summary>
+	private static string? SafeGetCommandLine(int pid)
+	{
+		try
+		{
+			using var searcher = new System.Management.ManagementObjectSearcher(
+				$"SELECT CommandLine FROM Win32_Process WHERE ProcessId={pid}");
+			using var results = searcher.Get();
+			foreach (System.Management.ManagementObject obj in results)
+			{
+				return obj["CommandLine"] as string;
+			}
+		}
+		catch
+		{
+			// Best-effort.
+		}
+		return null;
 	}
 
 	/// <summary>
