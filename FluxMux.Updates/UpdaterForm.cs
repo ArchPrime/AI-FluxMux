@@ -17,7 +17,7 @@ public sealed class UpdaterForm : Form
     private readonly ProgressBar _progressBar;
     private readonly Label _progressLabel;
     private readonly Button _actionButton;
-    private readonly Label _detailLabel;
+    private readonly TextBox _detailBox;
 
     private string _action = "Close";
     private Action? _actionCallback;
@@ -86,13 +86,18 @@ public sealed class UpdaterForm : Form
             Margin = new Padding(0, 0, 0, 2)
         };
 
-        _detailLabel = new Label
+        _detailBox = new TextBox
         {
             Text = string.Empty,
-            AutoSize = true,
-            // MaximumSize is set below from a DPI-aware measurement.
-            AutoEllipsis = true,
+            Multiline = true,
+            ReadOnly = true,
+            ScrollBars = ScrollBars.Vertical,
+            WordWrap = true,
+            BackColor = SystemColors.Window,
+            BorderStyle = BorderStyle.None,
+            Font = new Font("Segoe UI", 9F, FontStyle.Regular),
             ForeColor = SystemColors.GrayText,
+            Height = 120,
             Margin = new Padding(0, 0, 0, 0)
         };
 
@@ -142,8 +147,8 @@ public sealed class UpdaterForm : Form
         _titleLabel.Anchor = AnchorStyles.None;
         _statusLabel.MaximumSize = new Size(contentWidth, 0);
         _statusLabel.Anchor = AnchorStyles.None;
-        _detailLabel.MaximumSize = new Size(contentWidth, 0);
-        _detailLabel.Anchor = AnchorStyles.None;
+        _detailBox.Width = contentWidth;
+        _detailBox.Anchor = AnchorStyles.None;
 
         // Stack content top-to-bottom in a TableLayoutPanel with a single column.
         // Each control is Dock=Fill with HorizontalAlignment=Center, so the layout
@@ -211,7 +216,7 @@ public sealed class UpdaterForm : Form
         AddCentered(_statusLabel, 1);
         AddCentered(_progressBar, 2);
         AddCentered(_progressLabel, 3);
-        AddCentered(_detailLabel, 4);
+        AddCentered(_detailBox, 4);
 
         // Center the action button horizontally in the button panel instead of
         // right-aligning it. The button is repositioned on layout so it stays
@@ -303,7 +308,9 @@ public sealed class UpdaterForm : Form
     {
         if (IsDisposed) return;
         if (InvokeRequired) { BeginInvoke(() => SetDetail(text)); return; }
-        _detailLabel.Text = text;
+        // Append the new line to the detail box and scroll to the bottom.
+        _detailBox.AppendText(text + Environment.NewLine);
+        _detailBox.ScrollToCaret();
     }
 
     /// <summary>
@@ -326,7 +333,8 @@ public sealed class UpdaterForm : Form
         _statusLabel.Text = summary;
         if (!string.IsNullOrWhiteSpace(detail))
         {
-            _detailLabel.Text = detail;
+            _detailBox.AppendText(detail + Environment.NewLine);
+            _detailBox.ScrollToCaret();
         }
 
         if (succeeded)

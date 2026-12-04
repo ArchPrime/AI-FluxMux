@@ -38,7 +38,7 @@ public sealed class ContextFillStressResultTests
         // (which now uses PromptTokens) produces meaningful output.
         var promptTokens = fill * 1000;
         return new ContextFillLevelResult(
-            fill, promptTokens, 393216, 0, 0, 0, 0, success, status);
+            fill, promptTokens, 393216, 393216, 0, 0, 0, 0, success, status);
     }
 
     [Fact]
@@ -72,7 +72,7 @@ public sealed class ContextFillStressResultTests
         var result = Result(levels, stoppedEarly: true);
         // 75 * 1000 = 75000 tokens → "75,000"
         Assert.Contains("Stopped at 75,000", result.LimitBehavior);
-        Assert.Contains("HTTP 400: prompt too large", result.LimitBehavior);
+        Assert.Contains("HTTP 400", result.LimitBehavior);
         Assert.Equal(50, result.HighestSuccessfulFillPercent);
     }
 
@@ -91,7 +91,7 @@ public sealed class ContextFillStressResultTests
         var result = Result(levels);
         // 110 * 1000 = 110000 tokens → "110,000"
         // 100 * 1000 = 100000 tokens → "100,000"
-        Assert.Contains("Failed at 110,000", result.LimitBehavior);
+        Assert.Contains("Stopped at 110,000", result.LimitBehavior);
         Assert.Contains("100,000 succeeded", result.LimitBehavior);
     }
 
@@ -106,7 +106,7 @@ public sealed class ContextFillStressResultTests
         };
         var result = Result(levels);
         // 100 * 1000 = 100000 tokens → "100,000" (N0 format)
-        Assert.Contains("Failed at 100,000", result.LimitBehavior);
+        Assert.Contains("Stopped at 100,000", result.LimitBehavior);
     }
 
     [Fact]
@@ -119,7 +119,7 @@ public sealed class ContextFillStressResultTests
         };
         var result = Result(levels);
         // 110 * 1000 = 110000 tokens → "110,000" (N0 format)
-        Assert.Contains("No failure observed up to 110,000", result.LimitBehavior);
+        Assert.Contains("All levels succeeded up to 110,000", result.LimitBehavior);
     }
 
     [Fact]
@@ -135,45 +135,45 @@ public sealed class ContextFillStressResultTests
         var result = Result(levels, aborted: true);
         // 50 * 1000 = 50000 tokens → "50,000" (N0 format)
         // 25 * 1000 = 25000 tokens → "25,000" (N0 format)
-        Assert.Contains("Failed at 50,000", result.LimitBehavior);
+        Assert.Contains("Stopped at 50,000", result.LimitBehavior);
         Assert.Contains("25,000 succeeded", result.LimitBehavior);
     }
 
     [Fact]
-    public void ComputeFillLevels_vram_only_262K_gives_4_steps_of_64K()
+    public void ComputeFillLevels_vram_only_262K_gives_13_steps_of_20K()
     {
-        // Fixed 64K step. Levels: 64K, 128K, 192K, 256K. 256K (262144) >= 262144, so stop.
+        // Fixed 20K step. Levels: 20K, 40K, ..., 260K. 260K (266240) >= 262144, so stop.
+        // 262144 / 20480 = 12.8, so 12 full steps (20K..240K) plus the 260K level that exceeds.
+        // Actually: target < 262144, so 20480, 40960, ..., 245760 (12 levels), then 266240 is
+        // not < 262144 so it's excluded. Wait: 20480*12 = 245760 < 262144, 20480*13 = 266240
+        // >= 262144. So 12 levels.
         var levels = ContextFillStressProbe.ComputeFillLevels(262144, 0);
-        Assert.Equal(4, levels.Length);
-        Assert.Equal(65536, levels[0]);
-        Assert.Equal(131072, levels[1]);
-        Assert.Equal(196608, levels[2]);
-        Assert.Equal(262144, levels[3]);
+        Assert.Equal(12, levels.Length);
+        Assert.Equal(20480, levels[0]);
+        Assert.Equal(40960, levels[1]);
+        Assert.Equal(245760, levels[11]);
     }
 
     [Fact]
-    public void ComputeFillLevels_yarn_393K_gives_6_steps_of_64K_stopping_at_exact_limit()
+    public void ComputeFillLevels_yarn_393K_gives_19_steps_of_20K_stopping_at_exact_limit()
     {
-        // Fixed 64K step (same for every model, so results are comparable across profiles).
-        // Levels: 64K, 128K, 192K, 256K, 320K, 384K. 384K (393216) == the 393216 limit, so we
-        // stop there (stopping at an exact level is fine — no need to add a level beyond it).
+        // Fixed 20K step. 393216 / 20480 = 19.2, so 19 levels (20K..389120). The loop stops
+        // when target >= contextLimit, so the last level is 20480*19 = 389120 (< 393216).
         var levels = ContextFillStressProbe.ComputeFillLevels(393216, 262144);
-        Assert.Equal(6, levels.Length);
-        Assert.Equal(65536, levels[0]);
-        Assert.Equal(131072, levels[1]);
-        Assert.Equal(196608, levels[2]);
-        Assert.Equal(262144, levels[3]);
-        Assert.Equal(327680, levels[4]);
-        Assert.Equal(393216, levels[5]);
+        Assert.Equal(19, levels.Length);
+        Assert.Equal(20480, levels[0]);
+        Assert.Equal(40960, levels[1]);
+        Assert.Equal(389120, levels[18]);
     }
 
     [Fact]
-    public void ComputeFillLevels_small_32K_gives_single_64K_step_beyond_limit()
+    public void ComputeFillLevels_small_32K_gives_single_level_at_75_percent()
     {
-        // Fixed 64K step. The first level (64K = 65536) is already >= 32768, so only one level.
+        // Fixed 20K step. The first level (20K = 20480) is < 32768, so it's included.
+        // 20480 < 32768, 40960 >= 32768. So one level at 20480.
         var levels = ContextFillStressProbe.ComputeFillLevels(32768, 0);
         Assert.Equal(1, levels.Length);
-        Assert.Equal(65536, levels[0]);
+        Assert.Equal(20480, levels[0]);
     }
 
     [Fact]

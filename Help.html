@@ -4021,6 +4021,12 @@ the shell, such as cat, type, dir, ls or git status, counts as reading.</p>
 <td>Last-resort pause.</td>
 </tr>
 <tr>
+<td><strong>Long investigation mode</strong></td>
+<td>Mill check ceiling</td>
+<td>Not a separate check. When the model declares a bounded investigation ([LIM:enter ...]), this raises the Mill check ceiling so distinct, productive investigation that merely looks like milling gets room to finish</td>
+<td>Raises the Mill check ceiling to this value for the duration of the declared investigation. Repeated or near-identical tool calls still pause (genuine milling is not exempt). The model signals entry and exit; the terminal shows both.</td>
+</tr>
+<tr>
 <td><strong>Observe-only mill</strong></td>
 <td>Latest tools</td>
 <td>Only screenshots or browser views, with no read, edit, search, or run-test</td>

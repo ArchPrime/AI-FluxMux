@@ -6,6 +6,19 @@ public sealed class DependencyAuditReport
 {
     public string HardwareSummary { get; init; } = "Hardware telemetry unavailable.";
 
+    /// <summary>
+    /// The installed NVIDIA driver version (e.g. "572.16"), read from nvidia-smi.
+    /// Captured in the known-good snapshot so a driver update is visible in the comparison.
+    /// </summary>
+    public string GpuDriverVersion { get; init; } = string.Empty;
+
+    /// <summary>
+    /// The installed Basalt version (e.g. "0.5.5"), read from the basalt.version sidecar.
+    /// Captured in the known-good snapshot so a Basalt update is visible in the comparison.
+    /// Empty when Basalt is not installed.
+    /// </summary>
+    public string BasaltVersion { get; init; } = string.Empty;
+
     public IReadOnlyList<DependencyMatrixRow> CoreDependencies { get; init; } = [];
 
     public IReadOnlyList<DependencyMatrixRow> ProviderAddons { get; init; } = [];

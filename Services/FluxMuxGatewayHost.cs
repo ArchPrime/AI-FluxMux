@@ -160,6 +160,17 @@ public sealed class FluxMuxGatewayHost : IDisposable
     private int _portRuleSendAnywayGrace;
     private bool _currentTurnIsLongLoad;
 
+    // Long Investigation Mode (LIM): when the model declares a bounded investigation with
+    // [LIM:enter target=… budget=… findings=…], the gateway raises the tool-call ceiling for
+    // that phase so distinct investigation gets room. Repeated/near-identical tool calls still
+    // halt (genuine milling is not exempt). [LIM:exit reason=…] ends the phase. Off by default
+    // (PortForwardingRules.LongInvestigationEnabled); when off, markers are ignored.
+    private readonly object _limLock = new();
+    private bool _limActive;
+    private string _limTarget = string.Empty;
+    private int _limBudget;
+    private string _limFindings = string.Empty;
+
     // Shared "model is loading" state for coalescing 503 retries. When the local model is
     // still loading (llama-server returns 503 "Loading model"), multiple concurrent requests
     // would each spawn their own 503 retry loop, hammering the same llama-server. Instead,
@@ -298,6 +309,9 @@ public sealed class FluxMuxGatewayHost : IDisposable
     private const int ClineMinPreviousMessages = 20;
 
     public Action<string>? ReportPortRulesPostMortem { get; set; }
+
+    /// <summary>Called when LIM state changes (enter/exit). The runtime service wires this to a UI notice.</summary>
+    public Action<string>? ReportLimNotice { get; set; }
 
     public Action<PortRulesTelemetry>? ReportPortRulesTelemetry { get; set; }
 
@@ -885,6 +899,17 @@ public sealed class FluxMuxGatewayHost : IDisposable
         }
 
         var portRules = CurrentRules();
+
+        // Long Investigation Mode: observe [LIM:enter]/[LIM:exit] markers from the model's last
+        // assistant message (in the conversation) so the Mill check for this turn uses the raised
+        // ceiling when a bounded investigation is active. No-op when the Port-rules switch is off.
+        var lastAssistantText = LastAssistantText(payload["messages"] as JsonArray);
+        if (CurrentRules().LongInvestigationEnabled)
+        {
+            Log("LIM debug: last assistant text = " + (lastAssistantText is null ? "(null)" : (lastAssistantText.Length > 200 ? lastAssistantText.Substring(0, 200) + "..." : lastAssistantText)));
+        }
+        ObserveLimMarkers(lastAssistantText);
+
         int clearedResults = 0;
         // If the client reinflates the context (e.g., Cline), skip tool-result-clearing too.
         // The client resends the full history each turn, so clearing results here would modify
@@ -928,7 +953,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
         // code removed on 25 Nov: with the prompt cache working a turn takes ~1 s, so it paused
         // ordinary fast work, and what it alone caught (fast, varied, useful-looking calls) is not a
         // loop. Older settings files may still carry rapidChurn* keys; their values are ignored.
-        var haltAsToolMill = LocalToolResultClearing.ShouldHaltAsToolMill(payload, portRules);
+        var haltAsToolMill = LocalToolResultClearing.ShouldHaltAsToolMill(payload, MillRulesForTurn(portRules));
         var toolsThisTurn = LocalChatPayloadSignals.CountToolResultsSinceHumanMessage(payload);
         if (haltAsToolMill && ConsumePortRuleSendAnywayGrace())
         {
@@ -1072,6 +1097,8 @@ public sealed class FluxMuxGatewayHost : IDisposable
             : null;
         var turnStart = DateTime.Now;
         int? measuredPromptTokens = null;
+        bool measuredFromAccurateEndpoint = false;
+        int? overflowCheckPromptTokens = null;
         // VIBE_STATE bookkeeping for this turn. It used to run twice on some turns (once in the
         // measured-token path and again in the reinflating-client path), recording everything
         // twice; this flag makes it once per request.
@@ -1121,12 +1148,14 @@ public sealed class FluxMuxGatewayHost : IDisposable
             var localPort = ParseInt(Str(state, "local_port"), 0);
             if (localPort > 0 && hotContext > 0)
             {
-                measuredPromptTokens = await LocalPromptTokenCounter.CountAsync(
+                var tokenCountResult = await LocalPromptTokenCounter.CountDetailedAsync(
                     localPort,
                     payload,
                     Str(state, "local_preferred_model")).ConfigureAwait(false);
-                if (measuredPromptTokens is not null)
+                if (tokenCountResult is not null)
                 {
+                    measuredPromptTokens = tokenCountResult.Value.Count;
+                    measuredFromAccurateEndpoint = tokenCountResult.Value.FromAccurateEndpoint;
                     // Smoothed so one unusual turn cannot flip Omit on and off between turns,
                     // which would cost the prompt cache.
                     var turnRatio = PromptTokenRatio(payload, measuredPromptTokens);
@@ -1143,12 +1172,22 @@ public sealed class FluxMuxGatewayHost : IDisposable
                         + measuredPromptTokens.Value.ToString(CultureInfo.InvariantCulture)
                         + " (estimate "
                         + LocalRequestOverlayRouting.EstimatePromptTokens(payload).ToString(CultureInfo.InvariantCulture)
-                        + ")");
+                        + ")"
+                        + (measuredFromAccurateEndpoint ? " [accurate]" : " [approximate]"));
                     // Report the live context usage for the UI's "Context" gauge.
                     ReportContextUsage?.Invoke(
                         measuredPromptTokens.Value,
                         hotContext,
                         Str(state, "local_preferred_model"));
+
+                    // The overflow check should only use the measured count when it comes from
+                    // llama-server's input_tokens endpoint (accurate). When it comes from Basalt's
+                    // /tokenize endpoint (under-counting: only counts raw text content, not the
+                    // full structured chat payload with tool calls and chat template overhead),
+                    // the overflow check should use the chars/4 estimate instead, which is more
+                    // conservative. This prevents the false "fits" decision that leads to
+                    // exceed_context_size_error from the server.
+                    overflowCheckPromptTokens = measuredFromAccurateEndpoint ? measuredPromptTokens : null;
 
                     // Essence preservation: first, update the durable essence log with the current
                     // task/state/next (extracted from the full conversation history in this request).
@@ -1466,7 +1505,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
             }
 
             if (routeKind == "local"
-                && LocalRequestOverlayRouting.PromptExceedsContext(payload, hotContext, measuredPromptTokens: measuredPromptTokens))
+                && LocalRequestOverlayRouting.PromptExceedsContext(payload, hotContext, measuredPromptTokens: overflowCheckPromptTokens))
             {
                 var overflow = FluxMuxGatewayRouting.DecideOverflowFallback(state, payload);
                 if (overflow.Kind == FluxMuxGatewayRouting.CloudConsent
@@ -1612,7 +1651,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
                     ClosedLoopCeilingEnabled = true,
                     ObserveOnlyMillEnabled = true,
                 };
-                if (LocalToolResultClearing.ShouldHaltAsToolMill(payload, steerRules))
+                if (LocalToolResultClearing.ShouldHaltAsToolMill(payload, MillRulesForTurn(steerRules)))
                 {
                     var steerKey = ClientAppDetector.FromRequest(payload, context.Request.UserAgent, context.Request.Headers["X-Title"]) ?? "Client app";
                     var steeredAt = _autoSteer.MillSteeredAt(steerKey, toolsThisTurn);
@@ -1685,6 +1724,20 @@ public sealed class FluxMuxGatewayHost : IDisposable
             if (routeKind == "local"
                 && haltAsToolMill)
             {
+                // If LIM was active and the Mill check still fired, that means the repeat-mill
+                // check caught genuine spinning inside the investigation. Exit LIM and say so,
+                // so the user and model both see that LIM is not a spinning license.
+                if (IsLimActive())
+                {
+                    lock (_limLock)
+                    {
+                        _limActive = false;
+                    }
+                    Log("LIM exited — repeated tool calls detected (genuine milling). Halting.");
+                    EmitContextEvent("lim_exit",
+                        "LIM exited — repeated tool calls detected (genuine milling). Halting.");
+                }
+
                 var finding = PortRulesPostMortem.FormatMill(toolsThisTurn, portRules);
                 var pause = await AskPortRulePauseAsync(finding ?? string.Empty, portRules).ConfigureAwait(false);
                 if (pause == FluxMuxGatewayRouting.Cloud)
@@ -6185,6 +6238,156 @@ public sealed class FluxMuxGatewayHost : IDisposable
 
         _portRuleSendAnywayGrace--;
         return true;
+    }
+
+    // ---- Long Investigation Mode (LIM) ----
+
+    /// <summary>
+    /// Scans an assistant message for [LIM:enter …] / [LIM:exit …] markers and updates the
+    /// active state. No-op when the Port-rules switch is off. Returns true when the state changed,
+    /// so the caller can emit the advisory once.
+    /// </summary>
+    private bool ObserveLimMarkers(string? assistantText)
+    {
+        if (string.IsNullOrWhiteSpace(assistantText))
+        {
+            return false;
+        }
+
+        var rules = CurrentRules();
+        if (!rules.LongInvestigationEnabled)
+        {
+            return false;
+        }
+
+        bool changed = false;
+
+        var enter = System.Text.RegularExpressions.Regex.Match(
+            assistantText,
+            @"\[LIM:enter\s+target=([^\]]+?)\s+budget=(\d+)\s+findings=([^\]]+?)\]",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (enter.Success)
+        {
+            lock (_limLock)
+            {
+                _limActive = true;
+                _limTarget = enter.Groups[1].Value.Trim();
+                _limBudget = int.TryParse(enter.Groups[2].Value, out var b) ? b : 0;
+                _limFindings = enter.Groups[3].Value.Trim();
+            }
+            changed = true;
+            Log("LIM active — target: " + _limTarget
+                + ", budget: " + _limBudget + " tools"
+                + ", findings: " + _limFindings);
+            EmitContextEvent("lim_enter",
+                "LIM active — target: " + _limTarget
+                + ", budget: " + _limBudget + " tools"
+                + ", findings: " + _limFindings
+                + ". LIM permits distinct investigation tool calls up to the raised ceiling, that may otherwise look like and be treated as milling. Repeated/near-identical tool calls still halt (genuine milling).");
+            try { ReportLimNotice?.Invoke("LIM active — target: " + _limTarget + ", budget: " + _limBudget + " tools, findings: " + _limFindings); } catch { }
+        }
+
+        var exit = System.Text.RegularExpressions.Regex.Match(
+            assistantText,
+            @"\[LIM:exit\s+reason=([^\]]+?)\]",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (exit.Success)
+        {
+            lock (_limLock)
+            {
+                _limActive = false;
+            }
+            changed = true;
+            Log("LIM concluded — " + exit.Groups[1].Value.Trim());
+            EmitContextEvent("lim_exit", "LIM concluded — " + exit.Groups[1].Value.Trim());
+            try { ReportLimNotice?.Invoke("LIM concluded — " + exit.Groups[1].Value.Trim()); } catch { }
+        }
+
+        return changed;
+    }
+
+    /// <summary>True while a LIM phase is active and the Port-rules switch is on.</summary>
+    private bool IsLimActive()
+    {
+        lock (_limLock)
+        {
+            return _limActive && CurrentRules().LongInvestigationEnabled;
+        }
+    }
+
+    /// <summary>
+    /// The text of the most recent assistant message in the conversation, or null. Used to find
+    /// [LIM:enter]/[LIM:exit] markers the model emitted on its last turn.
+    /// </summary>
+    private static string? LastAssistantText(JsonArray? messages)
+    {
+        if (messages is null)
+        {
+            return null;
+        }
+
+        for (var i = messages.Count - 1; i >= 0; i--)
+        {
+            if (messages[i] is not JsonObject msg)
+            {
+                continue;
+            }
+
+            if (!string.Equals(Str(msg, "role"), "assistant", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var content = msg["content"];
+            if (content is JsonValue value && value.TryGetValue(out string s))
+            {
+                return s;
+            }
+
+            // Anthropic-style content blocks: concatenate the text blocks.
+            if (content is JsonArray blocks)
+            {
+                var parts = new List<string>();
+                foreach (var block in blocks.OfType<JsonObject>())
+                {
+                    if (Str(block, "type") == "text")
+                    {
+                        parts.Add(Str(block, "text"));
+                    }
+                }
+
+                if (parts.Count > 0)
+                {
+                    return string.Concat(parts);
+                }
+            }
+
+            return string.Empty;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The Port rules to feed the Mill check this turn. When LIM is active, the count ceiling
+    /// (RunawayOmittedResults) is raised to the LIM ceiling so distinct investigation gets room;
+    /// the repeat-mill check stays active, so genuine milling still halts.
+    /// </summary>
+    private PortForwardingRules MillRulesForTurn(PortForwardingRules baseRules)
+    {
+        if (!IsLimActive())
+        {
+            return baseRules;
+        }
+
+        var ceiling = baseRules.LongInvestigationToolCeiling;
+        // Never lower the normal ceiling; only raise it.
+        if (ceiling <= baseRules.RunawayOmittedResults)
+        {
+            return baseRules;
+        }
+
+        return baseRules with { RunawayOmittedResults = ceiling };
     }
 
     private void PublishPortRulesTelemetry(PortRulesTelemetry snap)

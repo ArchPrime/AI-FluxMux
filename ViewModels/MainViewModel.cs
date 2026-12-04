@@ -495,6 +495,10 @@ public partial class MainViewModel : ViewModelBase
         {
             SafeUiInvoke(() => ApplyPortRulesPostMortem(message));
         };
+        _runtimeService.LimNotice += message =>
+        {
+            SafeUiInvoke(() => AppendDiagnosticEntry("LIM", message));
+        };
         _runtimeService.PortRulesTelemetryNotice += snap =>
         {
             SafeUiInvoke(() => ApplyPortRulesTelemetry(snap));
@@ -2789,6 +2793,36 @@ public partial class MainViewModel : ViewModelBase
 
     [ObservableProperty]
     public partial bool LocalVariantFitEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Fit VRAM is only applicable to llama-server models. Basalt handles KV overflow to RAM
+    /// natively, so squeezing more context into VRAM is pointless. Greyed out for Basalt.
+    /// </summary>
+    public bool IsFitVramEnabled => !IsLocalVariantBasalt;
+
+    /// <summary>Flash Attention is only applicable to llama-server models. Greyed out for Basalt.</summary>
+    public bool IsFlashAttentionEnabled => !IsLocalVariantBasalt;
+
+    /// <summary>Cache Reuse is only applicable to llama-server models. Greyed out for Basalt.</summary>
+    public bool IsCacheReuseEnabled => !IsLocalVariantBasalt;
+
+    /// <summary>Cache RAM is only applicable to llama-server models. Greyed out for Basalt.</summary>
+    public bool IsCacheRamEnabled => !IsLocalVariantBasalt;
+
+    /// <summary>SWA Full is only applicable to llama-server models. Greyed out for Basalt.</summary>
+    public bool IsSwaFullEnabled => !IsLocalVariantBasalt;
+
+    /// <summary>Batch Size is only applicable to llama-server models. Greyed out for Basalt.</summary>
+    public bool IsBatchSizeEnabled => !IsLocalVariantBasalt;
+
+    /// <summary>Ubatch Size is only applicable to llama-server models. Greyed out for Basalt.</summary>
+    public bool IsUbatchSizeEnabled => !IsLocalVariantBasalt;
+
+    /// <summary>Threads Batch is only applicable to llama-server models. Greyed out for Basalt.</summary>
+    public bool IsThreadsBatchEnabled => !IsLocalVariantBasalt;
+
+    /// <summary>GPU Offload Mode is only applicable to llama-server models. Greyed out for Basalt.</summary>
+    public bool IsGpuOffloadModeEnabled => !IsLocalVariantBasalt;
 
     [ObservableProperty]
     public partial string LocalVariantSwaFull { get; set; } = "Enabled";
@@ -8440,6 +8474,62 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     public partial bool LlamaServerUpdating { get; set; }
 
+    // ------------------------------------------------------------------
+    // "Update all selected" — tick a box beside each component, then one
+    // button closes AI-FluxMux once and updates every selected component in
+    // a single updater run (instead of one exit/restart per component).
+    // ------------------------------------------------------------------
+
+    [ObservableProperty]
+    public partial bool SelectFluxMuxUpdate { get; set; }
+
+    [ObservableProperty]
+    public partial bool SelectLlamaUpdate { get; set; }
+
+    [ObservableProperty]
+    public partial bool SelectBasaltUpdate { get; set; }
+
+    [ObservableProperty]
+    public partial bool SelectHarnessUpdate { get; set; }
+
+    /// <summary>
+    /// True when at least one component is selected for the batch update. Drives the
+    /// enabled state of the "Update selected" button.
+    /// </summary>
+    public bool AnyUpdateSelected =>
+        SelectFluxMuxUpdate || SelectLlamaUpdate || SelectBasaltUpdate || SelectHarnessUpdate;
+
+    /// <summary>
+    /// True when every component that can be updated is selected. Drives the
+    /// "Select all" / "Clear" toggle button label.
+    /// </summary>
+    public bool AllUpdatesSelected =>
+        SelectFluxMuxUpdate && SelectLlamaUpdate && SelectBasaltUpdate && SelectHarnessUpdate;
+
+    partial void OnSelectFluxMuxUpdateChanged(bool value)
+    {
+        OnPropertyChanged(nameof(AnyUpdateSelected));
+        OnPropertyChanged(nameof(AllUpdatesSelected));
+    }
+
+    partial void OnSelectLlamaUpdateChanged(bool value)
+    {
+        OnPropertyChanged(nameof(AnyUpdateSelected));
+        OnPropertyChanged(nameof(AllUpdatesSelected));
+    }
+
+    partial void OnSelectBasaltUpdateChanged(bool value)
+    {
+        OnPropertyChanged(nameof(AnyUpdateSelected));
+        OnPropertyChanged(nameof(AllUpdatesSelected));
+    }
+
+    partial void OnSelectHarnessUpdateChanged(bool value)
+    {
+        OnPropertyChanged(nameof(AnyUpdateSelected));
+        OnPropertyChanged(nameof(AllUpdatesSelected));
+    }
+
     [ObservableProperty]
     public partial string LlamaServerUpdateProgressText { get; set; } =
         "Use Check for updates to look for a newer llama-server of the same family. When one is found, Update llama-server now downloads it and swaps it in place, keeping a backup of the current folder.";
@@ -8501,6 +8591,13 @@ public partial class MainViewModel : ViewModelBase
     public ObservableCollection<InstallGuideRow> CoreInstallGuideRows { get; } = [];
 
     public ObservableCollection<InstallGuideRow> SdkInstallGuideRows { get; } = [];
+
+    /// <summary>
+    /// The GPU driver version and Basalt version from the last environment check.
+    /// Captured in the known-good snapshot so a driver or Basalt update is visible in the comparison.
+    /// </summary>
+    private string _lastGpuDriverVersion = string.Empty;
+    private string _lastBasaltVersion = string.Empty;
 
     public ObservableCollection<string> LocalPriorityOrder { get; } =
     [
@@ -10585,6 +10682,129 @@ public partial class MainViewModel : ViewModelBase
         Environment.Exit(0);
     }
 
+    /// <summary>
+    /// "Update all selected": closes AI-FluxMux once and runs the standalone updater's
+    /// <c>batch</c> subcommand, which updates every ticked component in a single run. If one
+    /// component fails, the rest still run, and the updater prints a copy-pastable report of
+    /// what failed and how to fix it (including how to update it manually).
+    /// </summary>
+    [RelayCommand]
+    private async Task UpdateSelectedNowAsync()
+    {
+        if (!AnyUpdateSelected)
+        {
+            StatusMessage = "Tick at least one component to update.";
+            return;
+        }
+
+        // Resolve the paths/URLs each selected component needs. A component whose path can't be
+        // resolved is skipped (and reported) rather than aborting the whole batch.
+        var notes = new List<string>();
+
+        string? fluxMuxDir = null;
+        string? fluxMuxFeed = null;
+        if (SelectFluxMuxUpdate)
+        {
+            fluxMuxDir = AppContext.BaseDirectory;
+            fluxMuxFeed = !string.IsNullOrWhiteSpace(UpdateFeedUrl?.Trim()) ? UpdateFeedUrl.Trim() : null;
+            if (fluxMuxFeed is null)
+            {
+                notes.Add("AI-FluxMux: no alternative update source set — it will use the default GitHub releases.");
+            }
+        }
+
+        string? llamaDir = null;
+        if (SelectLlamaUpdate)
+        {
+            if (!string.IsNullOrWhiteSpace(LocalServerExecutablePath))
+            {
+                var dir = Path.GetDirectoryName(LocalServerExecutablePath);
+                if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                {
+                    llamaDir = Path.GetFullPath(dir);
+                }
+            }
+            if (llamaDir is null)
+            {
+                llamaDir = ResolveLlamaServerInstallDir();
+            }
+            if (string.IsNullOrWhiteSpace(llamaDir))
+            {
+                notes.Add("llama-server: skipped — no llama-server install found (choose one on the Servers tab).");
+                SelectLlamaUpdate = false;
+            }
+        }
+
+        string? basaltDir = null;
+        if (SelectBasaltUpdate)
+        {
+            var targetExe = ResolveBasaltInstallTarget();
+            if (!string.IsNullOrWhiteSpace(targetExe))
+            {
+                var dir = Path.GetDirectoryName(targetExe);
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    basaltDir = Path.GetFullPath(dir);
+                }
+            }
+            if (string.IsNullOrWhiteSpace(basaltDir))
+            {
+                notes.Add("Basalt: skipped — no Basalt install found (click Install on the Basalt section first).");
+                SelectBasaltUpdate = false;
+            }
+        }
+
+        var doHarness = SelectHarnessUpdate;
+
+        if (!SelectFluxMuxUpdate && llamaDir is null && basaltDir is null && !doHarness)
+        {
+            StatusMessage = "No components could be updated: " + string.Join(" ", notes);
+            return;
+        }
+
+        var args = UpdatePlan.BatchArgs(
+            includeFluxMux: SelectFluxMuxUpdate,
+            fluxMuxInstallDir: fluxMuxDir,
+            fluxMuxFeedUrl: fluxMuxFeed,
+            includeLlama: llamaDir is not null,
+            llamaServerDir: llamaDir,
+            llamaCudaMinor: LlamaCudaMinor,
+            includeBasalt: basaltDir is not null,
+            basaltServerDir: basaltDir,
+            includeHarness: doHarness,
+            harnessDshPath: null);
+
+        var selectedNames = new List<string>();
+        if (SelectFluxMuxUpdate) selectedNames.Add("AI-FluxMux");
+        if (llamaDir is not null) selectedNames.Add("llama-server");
+        if (basaltDir is not null) selectedNames.Add("Basalt");
+        if (doHarness) selectedNames.Add("DeepSeek Harness");
+
+        var noteText = notes.Count > 0 ? "\n\nNote: " + string.Join(" ", notes) : string.Empty;
+
+        await LaunchStandaloneUpdater(
+            "Update selected components",
+            "This closes AI-FluxMux once, then updates: " + string.Join(", ", selectedNames) +
+            ". Each component is updated in turn; if one fails, the others still run, and a " +
+            "copy-pastable report of any failure (with manual-update steps) is shown at the end." +
+            " When it finishes, AI-FluxMux will restart." + noteText,
+            args);
+    }
+
+    /// <summary>
+    /// Toggles all four update checkboxes on or off, depending on whether any are currently
+    /// selected. Backs the "Select all" / "Clear" button in the Updates tab.
+    /// </summary>
+    [RelayCommand]
+    private void ToggleSelectAllUpdates()
+    {
+        var allOn = AllUpdatesSelected;
+        SelectFluxMuxUpdate = !allOn;
+        SelectLlamaUpdate = !allOn;
+        SelectBasaltUpdate = !allOn;
+        SelectHarnessUpdate = !allOn;
+    }
+
     private static string SanitizeArgument(string value)
     {
         if (value.Length > 0 && !value.Contains(' ') && !value.Contains('"'))
@@ -10646,6 +10866,8 @@ public partial class MainViewModel : ViewModelBase
         DependencySummary = report.HardwareSummary +
                             $"\nActive provider: {SelectedCloudProvider} | Orchestrator port: {OrchestratorPort}" +
                             $"\nLocal models with possible vision support: {likelyVisionCount}";
+        _lastGpuDriverVersion = report.GpuDriverVersion;
+        _lastBasaltVersion = report.BasaltVersion;
         DependencyScopeHelpText =
             $"Scope: provider={SelectedCloudProvider}, model-directory={LocalModelDirectory}, port={OrchestratorPort}, scanned-at={DateTime.Now:G}.";
 
@@ -12304,6 +12526,9 @@ public partial class MainViewModel : ViewModelBase
             _lastHealthDetail = detail;
             ConnectionHealthText = detail;
             SwitchBenchmarkResultText = detail;
+            SwitchBenchmarkSummaryText = "The benchmark failed before it could finish. See the result above for the error.";
+            SwitchBenchmarkRecommendationText = "The test did not complete; see the result above for which profile failed to load or answer.";
+            SwitchBenchmarkAdvancedDetailsText = detail;
             _benchmarkStatusActive = false;
             _benchmarkProgressText = string.Empty;
             StopLocalLaunchCountdownMonitor();
@@ -27738,6 +27963,32 @@ public partial class MainViewModel : ViewModelBase
             };
         }
 
+        // Capture the GPU driver version and Basalt version so a driver or Basalt update
+        // is visible in the known-good comparison (they are not in CoreDependencyRows).
+        if (!string.IsNullOrWhiteSpace(_lastGpuDriverVersion))
+        {
+            yield return new JsonObject
+            {
+                ["category"] = "core",
+                ["dependency"] = "NVIDIA driver",
+                ["minimum"] = "",
+                ["installed"] = _lastGpuDriverVersion,
+                ["status"] = "OK"
+            };
+        }
+
+        if (!string.IsNullOrWhiteSpace(_lastBasaltVersion))
+        {
+            yield return new JsonObject
+            {
+                ["category"] = "core",
+                ["dependency"] = "Basalt",
+                ["minimum"] = "",
+                ["installed"] = _lastBasaltVersion,
+                ["status"] = "OK"
+            };
+        }
+
         foreach (var row in ProviderAddonRows)
         {
             yield return new JsonObject
@@ -27766,7 +28017,9 @@ public partial class MainViewModel : ViewModelBase
     private void UpdateDependencyRiskPanels()
     {
         DependencyPinPolicyText =
-            "After you update llama-server or the GPU driver, launch a known profile to confirm it still works.";
+            "Why: llama-server, Basalt, and the GPU driver are tightly coupled — a new llama-server build may need a newer driver, and a driver update can change VRAM behaviour. " +
+            "What to do: after updating any of them, launch a known-good profile and confirm it still works (check the Diagnostics log for errors). " +
+            "If something breaks, the known-good snapshot below (if you captured one) tells you exactly what changed, and the Install guides section has the download pages to roll back or reinstall.";
 
         var baseline = _config.GetObjectArray("DependencyKnownGoodBaseline");
         if (baseline.Count == 0)

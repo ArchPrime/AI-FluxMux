@@ -106,4 +106,69 @@ public static class UpdatePlan
         var args = new List<string> { "basalt", "--server-dir", serverDir };
         return args;
     }
+
+    /// <summary>
+    /// Builds the argument array for the <c>batch</c> subcommand, which updates several
+    /// components in a single run (one close/restart of AI-FluxMux instead of one per
+    /// component). Each component is included only when its <c>include</c> flag is set and
+    /// its required path/URL is present. The updater runs them in a safe order and reports
+    /// each one's result, continuing past failures.
+    /// </summary>
+    public static IReadOnlyList<string> BatchArgs(
+        bool includeFluxMux,
+        string? fluxMuxInstallDir,
+        string? fluxMuxFeedUrl,
+        bool includeLlama,
+        string? llamaServerDir,
+        string? llamaCudaMinor,
+        bool includeBasalt,
+        string? basaltServerDir,
+        bool includeHarness,
+        string? harnessDshPath)
+    {
+        var args = new List<string> { "batch" };
+
+        if (includeFluxMux && !string.IsNullOrWhiteSpace(fluxMuxInstallDir))
+        {
+            args.Add("--fluxmux");
+            args.Add("--install-dir");
+            args.Add(fluxMuxInstallDir!);
+            if (!string.IsNullOrWhiteSpace(fluxMuxFeedUrl))
+            {
+                args.Add("--feed-url");
+                args.Add(fluxMuxFeedUrl!);
+            }
+        }
+
+        if (includeLlama && !string.IsNullOrWhiteSpace(llamaServerDir))
+        {
+            args.Add("--llama");
+            args.Add("--server-dir");
+            args.Add(llamaServerDir!);
+            if (!string.IsNullOrWhiteSpace(llamaCudaMinor))
+            {
+                args.Add("--cuda-minor");
+                args.Add(llamaCudaMinor!);
+            }
+        }
+
+        if (includeBasalt && !string.IsNullOrWhiteSpace(basaltServerDir))
+        {
+            args.Add("--basalt");
+            args.Add("--basalt-dir");
+            args.Add(basaltServerDir!);
+        }
+
+        if (includeHarness)
+        {
+            args.Add("--harness");
+            if (!string.IsNullOrWhiteSpace(harnessDshPath))
+            {
+                args.Add("--dsh-path");
+                args.Add(harnessDshPath!);
+            }
+        }
+
+        return args;
+    }
 }

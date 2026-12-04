@@ -46,7 +46,7 @@ internal static class Program
             return 0;
         }
 
-        if (command is not ("llama" or "fluxmux" or "harness" or "basalt"))
+        if (command is not ("llama" or "fluxmux" or "harness" or "basalt" or "batch"))
         {
             Console.Error.WriteLine($"Unknown command '{command}'.");
             Console.WriteLine();
@@ -73,6 +73,7 @@ internal static class Program
                     "fluxmux" => FluxMuxCommand(options, form),
                     "harness" => HarnessCommand(options, form),
                     "basalt" => BasaltCommand(options, form),
+                    "batch" => BatchCommand(options, form),
                     _ => 2
                 };
             }
@@ -106,6 +107,7 @@ internal static class Program
         "fluxmux" => "Updating AI-FluxMux",
         "harness" => "Updating DeepSeek Harness",
         "basalt" => "Updating Basalt",
+        "batch" => "Updating AI-FluxMux components",
         _ => "AI-FluxMux Updater"
     };
 
@@ -120,6 +122,13 @@ internal static class Program
         Console.WriteLine("            Optional: --dsh-path <custom dsh executable>");
         Console.WriteLine("  basalt    Update Basalt in place (backup + replace basalt.exe).");
         Console.WriteLine("            Requires: --server-dir <folder containing basalt.exe>");
+        Console.WriteLine("  batch     Update several components in one run (one close/restart).");
+        Console.WriteLine("            Flags: --fluxmux --install-dir <dir> --feed-url <url>");
+        Console.WriteLine("                   --llama --server-dir <dir> [--cuda-minor <n>]");
+        Console.WriteLine("                   --basalt --basalt-dir <dir>");
+        Console.WriteLine("                   --harness [--dsh-path <path>]");
+        Console.WriteLine("            Runs in a safe order, continues past failures, and prints");
+        Console.WriteLine("            a copy-pastable report of anything that failed.");
         Console.WriteLine();
         Console.WriteLine("Always close AI-FluxMux before running. On success, you'll be offered to restart it.");
     }
@@ -130,14 +139,223 @@ internal static class Program
         for (var i = 0; i < args.Length; i++)
         {
             var token = args[i];
-            if (token.StartsWith("--", StringComparison.Ordinal) && i + 1 < args.Length)
+            if (token.StartsWith("--", StringComparison.Ordinal))
             {
-                options[token.TrimStart('-')] = args[++i];
+                var key = token.TrimStart('-');
+                // A flag is a --key that is NOT followed by another --key (or is the last arg).
+                // A key-value pair is a --key followed by a value that does NOT start with --.
+                if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                {
+                    options[key] = args[++i];
+                }
+                else
+                {
+                    // It's a flag (no value). Store an empty string so ContainsKey works.
+                    options[key] = string.Empty;
+                }
             }
         }
 
         return options;
     }
+
+    // ---------------------------------------------------------------------
+    // batch: update several components in one run (one close/restart)
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// The result of running one component inside a batch. Captured so the final report can
+    /// list what succeeded and what failed (with a copy-pastable explanation and manual-update
+    /// instructions).
+    /// </summary>
+    private sealed class BatchComponentResult
+    {
+        public string Name = string.Empty;
+        public bool Succeeded;
+        public string Detail = string.Empty;
+        public string ManualSteps = string.Empty;
+    }
+
+    /// <summary>
+    /// Runs the selected components in a safe order, continuing past failures. AI-FluxMux is
+    /// updated last because its own files are locked for the whole run. After all components
+    /// finish, a single summary is printed (and shown in the dialog) that the user can copy and
+    /// paste, including how to fix anything that failed and how to update it manually.
+    /// </summary>
+    private static int BatchCommand(Dictionary<string, string> options, UpdaterForm? form)
+    {
+        var doFluxMux = options.ContainsKey("fluxmux");
+        var doLlama = options.ContainsKey("llama");
+        var doBasalt = options.ContainsKey("basalt");
+        var doHarness = options.ContainsKey("harness");
+
+        if (!doFluxMux && !doLlama && !doBasalt && !doHarness)
+        {
+            Console.Error.WriteLine("batch: no components selected. Pass at least one of --fluxmux, --llama, --basalt, --harness.");
+            return 2;
+        }
+
+        // Safe order: the standalone engines first, the app itself last (its files stay locked
+        // for the whole run, so replacing them last is safest).
+        var steps = new List<(string Name, Func<Dictionary<string, string>, UpdaterForm?, int> Run)>();
+        if (doLlama)
+        {
+            steps.Add(("llama-server", (o, f) => LlamaCommand(o, f)));
+        }
+        if (doBasalt)
+        {
+            steps.Add(("Basalt", (o, f) => BasaltCommand(o, f)));
+        }
+        if (doHarness)
+        {
+            steps.Add(("DeepSeek Harness", (o, f) => HarnessCommand(o, f)));
+        }
+        if (doFluxMux)
+        {
+            steps.Add(("AI-FluxMux", (o, f) => FluxMuxCommand(o, f)));
+        }
+
+        Console.WriteLine("Batch update: " + string.Join(", ", steps.Select(s => s.Name)));
+        Console.WriteLine();
+
+        var results = new List<BatchComponentResult>();
+        var allOk = true;
+
+        foreach (var step in steps)
+        {
+            var result = new BatchComponentResult { Name = step.Name };
+            Console.WriteLine();
+            Console.WriteLine("============================================================");
+            Console.WriteLine("=== " + step.Name + " ===");
+            Console.WriteLine("============================================================");
+            form?.SetStatus("Updating " + step.Name + "...");
+
+            int code;
+            try
+            {
+                code = step.Run(options, form);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(step.Name + ": unexpected error: " + ex.Message);
+                code = 1;
+                result.Detail = ex.ToString();
+            }
+
+            result.Succeeded = code == 0;
+            if (!result.Succeeded)
+            {
+                allOk = false;
+                result.ManualSteps = ManualUpdateStepsFor(step.Name, options);
+            }
+
+            results.Add(result);
+        }
+
+        return PrintBatchReport(results, allOk, form);
+    }
+
+    /// <summary>
+    /// Builds the final batch report: a per-component summary plus, for anything that failed,
+    /// a copy-pastable block explaining what happened and how to update it manually.
+    /// </summary>
+    private static int PrintBatchReport(List<BatchComponentResult> results, bool allOk, UpdaterForm? form)
+    {
+        Console.WriteLine();
+        Console.WriteLine("============================================================");
+        Console.WriteLine("=== Batch update summary ===");
+        Console.WriteLine("============================================================");
+        foreach (var r in results)
+        {
+            var mark = r.Succeeded ? "OK   " : "FAIL ";
+            Console.WriteLine("  " + mark + " " + r.Name);
+        }
+
+        var failures = results.Where(r => !r.Succeeded).ToList();
+
+        if (failures.Count == 0)
+        {
+            Console.WriteLine();
+            Console.WriteLine("All selected components finished successfully.");
+            form?.Finish(true, "Batch update complete", "All selected components finished successfully.");
+            return 0;
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("------------------------------------------------------------");
+        Console.WriteLine("The following components did NOT finish. Copy the block below to share");
+        Console.WriteLine("what happened and how to fix it:");
+        Console.WriteLine("------------------------------------------------------------");
+        Console.WriteLine();
+        Console.WriteLine("AI-FluxMux batch update — " + DateTime.Now.ToString("yyyy-MM-dd HH:mm"));
+        foreach (var f in failures)
+        {
+            Console.WriteLine();
+            Console.WriteLine("FAILED: " + f.Name);
+            if (!string.IsNullOrWhiteSpace(f.Detail))
+            {
+                Console.WriteLine("  Detail: " + f.Detail);
+            }
+            Console.WriteLine("  What to do:");
+            foreach (var line in f.ManualSteps.Split('\n'))
+            {
+                Console.WriteLine("    " + line.TrimEnd());
+            }
+        }
+        Console.WriteLine();
+        Console.WriteLine("------------------------------------------------------------");
+
+        var failedNames = string.Join(", ", failures.Select(f => f.Name));
+        form?.Finish(false, "Batch finished with " + failures.Count + " failure(s)",
+            "Failed: " + failedNames + ". See the report above for how to fix each one.");
+        return 1;
+    }
+
+    /// <summary>
+    /// Returns copy-pastable manual-update instructions for a component that failed in a batch.
+    /// These mirror what the standalone (single-component) updater does, so the user can re-run
+    /// just that one component, or do it by hand.
+    /// </summary>
+    private static string ManualUpdateStepsFor(string name, Dictionary<string, string> options)
+    {
+        switch (name)
+        {
+            case "llama-server":
+            {
+                var dir = options.TryGetValue("server-dir", out var d) ? d : "<your llama-server folder>";
+                return "1. Close AI-FluxMux.\n"
+                    + "2. Re-run just this one: FluxMux.Updates.exe llama --server-dir " + dir + "\n"
+                    + "   (or, by hand: download the newest llama.cpp nightly zip for your GPU from\n"
+                    + "    https://github.com/ggml-org/llama.cpp/releases, and replace the contents\n"
+                    + "    of " + dir + " with it, keeping a backup of the old folder first).";
+            }
+            case "Basalt":
+            {
+                var dir = options.TryGetValue("basalt-dir", out var d) ? d : "<your Basalt folder>";
+                return "1. Close AI-FluxMux.\n"
+                    + "2. Re-run just this one: FluxMux.Updates.exe basalt --server-dir " + dir + "\n"
+                    + "   (or, by hand: download the newest Basalt release zip from its GitHub releases,\n"
+                    + "    extract basalt.exe, and replace " + Path.Combine(dir, "basalt.exe") + ",\n"
+                    + "    keeping a backup of the old basalt.exe first).";
+            }
+            case "DeepSeek Harness":
+                return "1. Close AI-FluxMux.\n"
+                    + "2. Make sure Node.js (npm) is installed: https://nodejs.org/\n"
+                    + "3. Re-run just this one: FluxMux.Updates.exe harness\n"
+                    + "   (or, by hand: run  npm install -g @deepseek-ai/dsh  in a terminal).";
+            case "AI-FluxMux":
+            {
+                var dir = options.TryGetValue("install-dir", out var d) ? d : "<your AI-FluxMux folder>";
+                return "1. Close AI-FluxMux.\n"
+                    + "2. Re-run just this one: FluxMux.Updates.exe fluxmux --install-dir " + dir + " --feed-url <your feed URL>\n"
+                    + "   (or, by hand: download the newest AI-FluxMux release from its GitHub releases\n"
+                    + "    and replace the contents of " + dir + ", keeping a backup of the old folder first).";
+            }
+            default:
+                return "1. Close AI-FluxMux.\n2. Re-run the standalone updater for this component, or update it by hand from its release page.";
+        }
+    }
+
     // ---------------------------------------------------------------------
     // llama-server
     // ---------------------------------------------------------------------
@@ -1340,13 +1558,27 @@ internal sealed class ConsoleRedirect : IDisposable
 
         public override void Write(char value)
         {
+            // Handle carriage return: reset the line buffer (progress bar updates).
+            if (value == '\r')
+            {
+                _line.Clear();
+                return;
+            }
+            // Skip other control characters.
+            if (char.IsControl(value))
+            {
+                return;
+            }
             _line.Append(value);
         }
 
         public override void Write(string? value)
         {
             if (string.IsNullOrEmpty(value)) return;
-            _line.Append(value);
+            foreach (var c in value)
+            {
+                Write(c);
+            }
         }
 
         public override void WriteLine()

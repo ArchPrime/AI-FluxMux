@@ -26,11 +26,32 @@ public static class LocalPromptTokenCounter
     };
 
     /// <summary>
+    /// The result of a token count operation, including the count and whether it came from the
+    /// accurate llama-server input_tokens endpoint or the less accurate Basalt /tokenize endpoint.
+    /// </summary>
+    public readonly record struct TokenCountResult(int Count, bool FromAccurateEndpoint);
+
+    /// <summary>
     /// Returns the real input-token count for <paramref name="payload"/>, or <c>null</c> when the
     /// count cannot be obtained (endpoint missing, request failed, or the payload has no
     /// messages). Callers must treat <c>null</c> as "unknown" and fall back to their estimate.
     /// </summary>
     public static async Task<int?> CountAsync(
+        int localPort,
+        JsonObject payload,
+        string? model = null,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await CountDetailedAsync(localPort, payload, model, cancellationToken).ConfigureAwait(false);
+        return result is { } r ? r.Count : null;
+    }
+
+    /// <summary>
+    /// Returns the token count along with a flag indicating whether it came from the accurate
+    /// llama-server input_tokens endpoint or the less accurate Basalt /tokenize endpoint.
+    /// Returns <c>null</c> when the count cannot be obtained.
+    /// </summary>
+    public static async Task<TokenCountResult?> CountDetailedAsync(
         int localPort,
         JsonObject payload,
         string? model = null,
@@ -45,12 +66,18 @@ public static class LocalPromptTokenCounter
         var llamaCount = await TryLlamaServerInputTokensAsync(localPort, payload, model, cancellationToken).ConfigureAwait(false);
         if (llamaCount is not null)
         {
-            return llamaCount;
+            return new TokenCountResult(llamaCount.Value, FromAccurateEndpoint: true);
         }
 
         // Fall back to Basalt's /tokenize endpoint (llama.cpp-compatible). This works for any
         // engine that exposes /tokenize, including Basalt/Inkling-2.
-        return await TryBasaltTokenizeAsync(localPort, payload, cancellationToken).ConfigureAwait(false);
+        var basaltCount = await TryBasaltTokenizeAsync(localPort, payload, cancellationToken).ConfigureAwait(false);
+        if (basaltCount is not null)
+        {
+            return new TokenCountResult(basaltCount.Value, FromAccurateEndpoint: false);
+        }
+
+        return null;
     }
     /// <summary>
     /// Tries llama-server's POST /v1/chat/completions/input_tokens endpoint. Returns null when the

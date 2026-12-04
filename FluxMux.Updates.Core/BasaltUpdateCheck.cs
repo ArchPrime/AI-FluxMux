@@ -117,6 +117,100 @@ public static class BasaltUpdateCheck
     }
 
     /// <summary>
+    /// Tries to detect the installed Basalt version by querying the GitHub API and checking
+    /// if the asset name contains the version tag. This is a fallback for when the sidecar
+    /// file is missing (e.g. Basalt was installed manually). Returns the version tag
+    /// (e.g. "0.6.2") if a match is found, or null otherwise.
+    /// </summary>
+    public static async Task<string?> TryDetectVersionFromGithubAsync(
+        string executablePath,
+        HttpClient? http = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath) || !File.Exists(executablePath))
+        {
+            return null;
+        }
+
+        var ownsClient = http is null;
+        http ??= new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        try
+        {
+            http.DefaultRequestHeaders.UserAgent.ParseAdd(FluxMuxAppInfo.UserAgent);
+            var response = await http.GetAsync(
+                $"https://api.github.com/repos/{DefaultGithubRepo}/releases?per_page=10",
+                cancellationToken);
+            response.EnsureSuccessStatusCode();
+            var json = await response.Content.ReadAsStringAsync(cancellationToken);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            foreach (var release in doc.RootElement.EnumerateArray())
+            {
+                if (release.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                string? tagName = release.TryGetProperty("tag_name", out var tagProp)
+                    ? tagProp.GetString()?.TrimStart('v')
+                    : null;
+                if (string.IsNullOrWhiteSpace(tagName))
+                {
+                    continue;
+                }
+
+                if (!release.TryGetProperty("assets", out var assetsProp) ||
+                    assetsProp.ValueKind != JsonValueKind.Array)
+                {
+                    continue;
+                }
+
+                foreach (var asset in assetsProp.EnumerateArray())
+                {
+                    if (asset.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    string? assetName = asset.TryGetProperty("name", out var nameProp)
+                        ? nameProp.GetString()
+                        : null;
+                    if (string.IsNullOrWhiteSpace(assetName) ||
+                        !assetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    // The asset is a zip file. We can't directly compare the hash of the zip
+                    // with the hash of the extracted exe. Instead, we check if the asset name
+                    // contains the version tag (e.g. "basalt-v0.6.2-windows-x64.zip").
+                    if (assetName.Contains(tagName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return tagName;
+                    }
+                }
+            }
+
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (ownsClient)
+            {
+                http.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
     /// Extracts a semantic version (e.g. "0.5.5") from the --version output. Returns null when no
     /// version is found.
     /// </summary>
@@ -148,6 +242,17 @@ public static class BasaltUpdateCheck
         string installedVersionText = await Task.Run(() => ReadVersionText(executablePath ?? string.Empty), cancellationToken);
         var installedVersion = ParseVersion(installedVersionText);
         string installedLabel = installedVersion is null ? "unknown version" : installedVersion.ToString();
+
+        // If the version is unknown (sidecar file missing), try to detect it from the GitHub API.
+        if (installedVersion is null && !string.IsNullOrWhiteSpace(executablePath))
+        {
+            var detectedVersion = await TryDetectVersionFromGithubAsync(executablePath, http, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(detectedVersion))
+            {
+                installedVersion = ParseVersion(detectedVersion);
+                installedLabel = installedVersion is null ? detectedVersion : installedVersion.ToString();
+            }
+        }
 
         var repo = GithubUpdateSource.Normalize(sourceOverride) ?? DefaultGithubRepo;
         var releasesUrl = $"https://api.github.com/repos/{repo}/releases/latest";

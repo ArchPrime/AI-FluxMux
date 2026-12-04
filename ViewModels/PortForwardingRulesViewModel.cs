@@ -77,6 +77,13 @@ public partial class PortForwardingRulesViewModel : ObservableObject
     [ObservableProperty]
     public partial bool DiagnosticDumpEnabled { get; set; } = true;
 
+    /// <summary>Long Investigation Mode: raises the tool-call ceiling for bounded, model-declared investigations.</summary>
+    [ObservableProperty]
+    public partial bool LongInvestigationEnabled { get; set; } = false;
+
+    [ObservableProperty]
+    public partial decimal LongInvestigationToolCeiling { get; set; } = 128;
+
     [ObservableProperty]
     public partial decimal CompactWatermarkPercent { get; set; } = 85;
 
@@ -227,6 +234,8 @@ public partial class PortForwardingRulesViewModel : ObservableObject
             RepeatedCommandEnabled = RepeatedCommandEnabled,
             AutoSteerEnabled = AutoSteerEnabled,
             DiagnosticDumpEnabled = DiagnosticDumpEnabled,
+            LongInvestigationEnabled = LongInvestigationEnabled,
+            LongInvestigationToolCeiling = (int)LongInvestigationToolCeiling,
             CompactWatermarkPercent = (int)CompactWatermarkPercent,
             CompactKeepTurns = (int)CompactKeepTurns,
             CompactToolKeepTurns = (int)CompactToolKeepTurns,
@@ -351,6 +360,8 @@ public partial class PortForwardingRulesViewModel : ObservableObject
         RepeatedCommandEnabled = live.RepeatedCommandEnabled;
         AutoSteerEnabled = live.AutoSteerEnabled;
         DiagnosticDumpEnabled = live.DiagnosticDumpEnabled;
+        LongInvestigationEnabled = live.LongInvestigationEnabled;
+        LongInvestigationToolCeiling = live.LongInvestigationToolCeiling;
         CompactWatermarkPercent = live.CompactWatermarkPercent;
         CompactKeepTurns = live.CompactKeepTurns;
         CompactToolKeepTurns = live.CompactToolKeepTurns;

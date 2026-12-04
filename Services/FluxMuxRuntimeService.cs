@@ -557,6 +557,9 @@ public sealed class FluxMuxRuntimeService
 
 	public event Action<string>? PortRulesPostMortemNotice;
 
+	/// <summary>Raised when LIM state changes (enter/exit). The UI displays this as a terminal notice.</summary>
+	public event Action<string>? LimNotice;
+
 	public event Action<PortRulesTelemetry>? PortRulesTelemetryNotice;
 
 	/// <summary>
@@ -1006,6 +1009,7 @@ public sealed class FluxMuxRuntimeService
 		host.EssenceReasserter = new FluxMux.Avalonia.Services.ContextEngine.EssenceReasserter(essenceLog);
 
 		host.ReportPortRulesPostMortem = note => PortRulesPostMortemNotice?.Invoke(note);
+		host.ReportLimNotice = note => LimNotice?.Invoke(note);
 		host.ReportPortRulesTelemetry = snap => PortRulesTelemetryNotice?.Invoke(snap);
 		host.ReportContextUsage = WriteLocalContextUsage;
 		host.ReportServedContextUsage = WriteServedContextUsage;
@@ -4113,7 +4117,18 @@ public sealed class FluxMuxRuntimeService
 		ClearLocalReloadRecommend();
 
 		Process localServerProcess = _localServerProcess;
-		if (localServerProcess == null || localServerProcess.HasExited)
+		// HasExited can throw Win32Exception ("No process is associated with this object")
+		// when the process handle is stale (e.g. after a failed benchmark left the process
+		// in a zombie state). Treat that as "exited" so we fall through to the stale-process
+		// cleanup below instead of crashing. (12 Jan: stuck llama-server after failed switch
+		// benchmark blocked all subsequent local launches.)
+		bool processHasExited = false;
+		if (localServerProcess != null)
+		{
+			try { processHasExited = localServerProcess.HasExited; }
+			catch (Exception) { processHasExited = true; }
+		}
+		if (localServerProcess == null || processHasExited)
 		{
 			// The basalt process might not be tracked in _localServerProcess if it was launched
 			// by a different code path. Try to find and kill any running basalt processes.
@@ -4187,19 +4202,34 @@ public sealed class FluxMuxRuntimeService
 		}
 		try
 		{
-			int pid = _localServerProcess.Id;
+			// .Id can throw Win32Exception ("No process is associated with this object")
+			// when the process has already exited and the handle is stale. Treat that as
+			// "already exited" and skip the kill. (12 Jan: AutoTune click crashed the app.)
+			int pid = 0;
+			try
+			{
+				pid = _localServerProcess.Id;
+			}
+			catch (Exception)
+			{
+				// Process handle is invalid; treat as already exited.
+			}
 			var processToStop = _localServerProcess;
 			await Task.Run(() =>
 			{
 				try
 				{
-					if (!processToStop.HasExited)
+					bool hasExited;
+					try { hasExited = processToStop.HasExited; }
+					catch (Exception) { hasExited = true; }
+					if (!hasExited)
 					{
 						KillProcessTree(processToStop);
 					}
 				}
-				catch (InvalidOperationException)
+				catch (Exception)
 				{
+					// Best-effort; a failed kill must not break the stop flow.
 				}
 			}).ConfigureAwait(false);
 			await WaitForProcessExitOrKillAsync(processToStop, TimeSpan.FromSeconds(4L));
@@ -4567,13 +4597,15 @@ public sealed class FluxMuxRuntimeService
 			if (await IsLlamaEndpointReadyAsync(localBackendPort, launchToken))
 			{
 				localServerProcess = _localServerProcess;
-				// HasExited can throw InvalidOperationException if the process handle is invalid.
-				// Treat that as "exited". (12 Jan: AutoTune click crashed the app.)
+				// HasExited can throw InvalidOperationException or Win32Exception if the
+				// process handle is invalid or stale. Treat that as "exited".
+				// (12 Jan: AutoTune click crashed the app; switch benchmark left a zombie
+				// process that blocked subsequent launches.)
 				bool isAlive = false;
 				if (localServerProcess != null)
 				{
 					try { isAlive = !localServerProcess.HasExited; }
-					catch (InvalidOperationException) { isAlive = false; }
+					catch (Exception) { isAlive = false; }
 				}
 				if (isAlive && _managedLocalPort == localBackendPort && _managedLocalModel.Equals(selectedLocalModel, StringComparison.OrdinalIgnoreCase))
 				{
@@ -4614,13 +4646,13 @@ public sealed class FluxMuxRuntimeService
 			if (await IsLlamaEndpointReadyAsync(localBackendPort, launchToken))
 			{
 				localServerProcess = _localServerProcess;
-				// HasExited can throw InvalidOperationException if the process handle is invalid.
-				// Treat that as "exited". (12 Jan: AutoTune click crashed the app.)
+				// HasExited can throw InvalidOperationException or Win32Exception if the
+				// process handle is invalid or stale. Treat that as "exited".
 				bool hasExited = false;
 				if (localServerProcess != null)
 				{
 					try { hasExited = localServerProcess.HasExited; }
-					catch (InvalidOperationException) { hasExited = true; }
+					catch (Exception) { hasExited = true; }
 				}
 				if (localServerProcess == null || hasExited)
 				{
@@ -4634,13 +4666,13 @@ public sealed class FluxMuxRuntimeService
 				}
 			}
 			localServerProcess = _localServerProcess;
-			// HasExited can throw InvalidOperationException if the process handle is invalid.
-			// Treat that as "exited". (12 Jan: AutoTune click crashed the app.)
+			// HasExited can throw InvalidOperationException or Win32Exception if the
+			// process handle is invalid or stale. Treat that as "exited".
 			bool processAlive = false;
 			if (localServerProcess != null)
 			{
 				try { processAlive = !localServerProcess.HasExited; }
-				catch (InvalidOperationException) { processAlive = false; }
+				catch (Exception) { processAlive = false; }
 			}
 			if (processAlive)
 			{
@@ -4648,11 +4680,16 @@ public sealed class FluxMuxRuntimeService
 				progressReporter?.Invoke("AI-FluxMux is stopping the previous " + engineName);
 				try
 				{
-					KillProcessTree(_localServerProcess);
-					await _localServerProcess.WaitForExitAsync(launchToken);
+					var processToKill = _localServerProcess;
+					if (processToKill != null)
+					{
+						KillProcessTree(processToKill);
+						await processToKill.WaitForExitAsync(launchToken);
+					}
 				}
 				catch
 				{
+					// Best-effort; a failed kill must not block the launch.
 				}
 				stoppedPrevious = true;
 				await WaitForPortToCloseAsync(localBackendPort, launchToken, 15000);
@@ -5332,6 +5369,13 @@ public sealed class FluxMuxRuntimeService
 				await StopCloudAsync();
 				await StopLocalAsync();
 				await WaitForPortToCloseAsync(port + 1, cancellationToken);
+				// Wait for the GPU driver to reclaim VRAM from the previous engine before
+				// launching the next one. Without this, a Basalt launch after a llama-server
+				// stop (or vice versa) can fail with a CUDA OOM because the VRAM hasn't been
+				// released yet. (12 Jan: switch benchmark failed when transitioning between
+				// llama-server and Basalt profiles.)
+				progressReporter?.Invoke("Switch test: waiting for VRAM to be reclaimed...");
+				await WaitForVramToFreeAsync(timeoutMs: 30000);
 				RuntimeActionResult launch = await LaunchRouteSlotAsync(slot, modelDirectory, port, localVisionEnabled, localVisionProjectorPath, localVisionMaxImageEdge, cancellationToken);
 				if (!launch.IsSuccess)
 				{
@@ -5374,6 +5418,9 @@ public sealed class FluxMuxRuntimeService
 					await StopCloudAsync();
 					await StopLocalAsync();
 					await WaitForPortToCloseAsync(port + 1, CancellationToken.None);
+					// Same VRAM wait as the main loop: the previous engine's VRAM may
+					// not have been reclaimed yet.
+					await WaitForVramToFreeAsync(timeoutMs: 30000);
 					await LaunchRouteSlotAsync(slotA, modelDirectory, port, localVisionEnabled, localVisionProjectorPath, localVisionMaxImageEdge, CancellationToken.None);
 				}
 				catch
@@ -11282,7 +11329,16 @@ public sealed class FluxMuxRuntimeService
 	/// </summary>
 	private static void KillProcessTree(Process root)
 	{
-		if (root == null || root.HasExited)
+		if (root == null)
+		{
+			return;
+		}
+		// HasExited can throw Win32Exception ("No process is associated with this object")
+		// when the process handle is stale. Treat that as "exited" and return.
+		bool hasExited;
+		try { hasExited = root.HasExited; }
+		catch (Exception) { hasExited = true; }
+		if (hasExited)
 		{
 			return;
 		}
@@ -11291,13 +11347,18 @@ public sealed class FluxMuxRuntimeService
 			// Collect all descendant PIDs (BFS) before killing, so we don't miss any.
 			// .NET has no direct "get child processes" API, so we enumerate all processes
 			// and filter by ParentProcessId (via Win32_Process).
+			int rootPid;
+			try { rootPid = root.Id; }
+			catch (Exception) { return; }
 			var toKill = new List<Process> { root };
-			var visited = new HashSet<int> { root.Id };
+			var visited = new HashSet<int> { rootPid };
 			int index = 0;
 			while (index < toKill.Count)
 			{
 				var current = toKill[index++];
-				int currentPid = current.Id;
+				int currentPid;
+				try { currentPid = current.Id; }
+				catch (Exception) { continue; }
 				try
 				{
 					using var searcher = new System.Management.ManagementObjectSearcher(

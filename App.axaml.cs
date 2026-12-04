@@ -118,6 +118,19 @@ public partial class App : Application
                 {
                 }
 
+                // Guaranteed final sweep: the main shutdown above is bounded by a 3s Wait and
+                // can time out (or the tracked _localServerProcess handle can be stale), which
+                // previously left the basalt stack (llama-server.exe + python serve.server + its
+                // worker child) alive after the app closed. Kill any remaining local-model
+                // processes now so nothing is orphaned.
+                try
+                {
+                    runtimeService.KillAllLocalModelProcesses();
+                }
+                catch
+                {
+                }
+
                 StopSingleInstanceActivationListener();
                 ReleaseSingleInstance();
             };

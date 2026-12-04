@@ -106,7 +106,9 @@ public sealed class PortForwardingRulesStore
             AutoCompactTriggerPercent = ReadDouble(root, "autoCompactTriggerPercent", defaults.AutoCompactTriggerPercent),
             AutoCompactKeepTurns = ReadInt(root, "autoCompactKeepTurns", defaults.AutoCompactKeepTurns),
             AutoCompactKeepToolResults = ReadInt(root, "autoCompactKeepToolResults", defaults.AutoCompactKeepToolResults),
-            AutoCompactPinUserChars = ReadInt(root, "autoCompactPinUserChars", defaults.AutoCompactPinUserChars)
+            AutoCompactPinUserChars = ReadInt(root, "autoCompactPinUserChars", defaults.AutoCompactPinUserChars),
+            LongInvestigationEnabled = ReadBool(root, "longInvestigationEnabled", defaults.LongInvestigationEnabled),
+            LongInvestigationToolCeiling = ReadInt(root, "longInvestigationToolCeiling", defaults.LongInvestigationToolCeiling)
         };
         return ApplyLegacyEnforceStops(root, rules);
     }
@@ -193,7 +195,9 @@ public sealed class PortForwardingRulesStore
             ["autoCompactTriggerPercent"] = clamped.AutoCompactTriggerPercent,
             ["autoCompactKeepTurns"] = clamped.AutoCompactKeepTurns,
             ["autoCompactKeepToolResults"] = clamped.AutoCompactKeepToolResults,
-            ["autoCompactPinUserChars"] = clamped.AutoCompactPinUserChars
+            ["autoCompactPinUserChars"] = clamped.AutoCompactPinUserChars,
+            ["longInvestigationEnabled"] = clamped.LongInvestigationEnabled,
+            ["longInvestigationToolCeiling"] = clamped.LongInvestigationToolCeiling
         };
     }
 

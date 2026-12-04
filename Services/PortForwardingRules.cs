@@ -49,6 +49,16 @@ public sealed record PortForwardingRules
     public bool DiagnosticDumpEnabled { get; init; } = true;
 
     /// <summary>
+    /// Long Investigation Mode (LIM): when the model declares a bounded investigation
+    /// ([LIM:enter target=… budget=… findings=…]), the gateway raises the tool-call ceiling
+    /// for that phase so distinct investigation gets room. Repeated/near-identical tool calls
+    /// still halt (genuine milling is not exempt). Off by default: no LIM, no advisories.
+    /// </summary>
+    public bool LongInvestigationEnabled { get; init; } = false;
+    /// <summary>Tool-call ceiling while LIM is active. 32-512.</summary>
+    public int LongInvestigationToolCeiling { get; init; } = 128;
+
+    /// <summary>
     /// Auto steer: notes to the model when it loops or keeps failing, before any pause (28 Nov).
     /// Independent of Port rules, so it also works when they are off: the Port rules master
     /// switch means "forward without pausing", and steering adds only a note.
@@ -135,6 +145,7 @@ public sealed record PortForwardingRules
             Loading503Enabled = false,
             RepeatedCommandEnabled = false,
             DiagnosticDumpEnabled = false,
+            LongInvestigationEnabled = false,
             SkipPrefixCacheAfterCompact = false,
             ClientMaxTokensMode = ClientMaxTokensClient,
             StopHygieneMode = StopPassThrough
@@ -174,7 +185,8 @@ public sealed record PortForwardingRules
             AutoCompactTriggerPercent = Math.Clamp(AutoCompactTriggerPercent, 0.60, 0.95),
             AutoCompactKeepTurns = Math.Clamp(AutoCompactKeepTurns, 4, 12),
             AutoCompactKeepToolResults = Math.Clamp(AutoCompactKeepToolResults, 4, 16),
-            AutoCompactPinUserChars = Math.Clamp(AutoCompactPinUserChars, 500, 5000)
+            AutoCompactPinUserChars = Math.Clamp(AutoCompactPinUserChars, 500, 5000),
+            LongInvestigationToolCeiling = Math.Clamp(LongInvestigationToolCeiling, 32, 512)
         };
 
     public static string NormalizeClientMaxTokensMode(string? mode)

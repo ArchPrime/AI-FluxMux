@@ -21,7 +21,7 @@ public sealed class LocalHealthGuidanceTests
 
         Assert.Contains("Context is 8,192", text);
         Assert.Contains("about 42,000 tokens", text);
-        Assert.Contains("raise Context", text);
+        Assert.Contains("start a new chat with a smaller prompt", text);
         Assert.DoesNotContain("5002", text);
         Assert.DoesNotContain("PID", text);
         Assert.DoesNotContain("provider=", text);
@@ -41,7 +41,7 @@ public sealed class LocalHealthGuidanceTests
             stderrTail: "failed to allocate buffer");
 
         Assert.Contains("**Launch** the local model profile again", text);
-        Assert.Contains("llama-server is not answering", text);
+        Assert.Contains("Local model is not answering", text);
         Assert.Contains("Last llama-server output: failed to allocate buffer", text);
         Assert.DoesNotContain("5002", text);
     }
@@ -60,7 +60,7 @@ public sealed class LocalHealthGuidanceTests
             stderrTail: null,
             localModel: "Qwen3.8-27B-Q4_K_M.gguf");
 
-        Assert.Contains("llama-server is still starting", text);
+        Assert.Contains("Local model is still starting", text);
         Assert.Contains("Qwen3.8-27B-Q4_K_M.gguf", text);
         Assert.Contains("**Stop** and **Launch** this model profile again", text);
         Assert.DoesNotContain("local runner", text);
@@ -188,7 +188,7 @@ public sealed class LocalHealthGuidanceTests
             stderrTail: null,
             localModel: @"C:\AI_Workbench\Models\Qwen\Qwen-Local\Qwen3.8-27B-Q4_K_M.gguf");
 
-        Assert.Contains("llama-server is up with Qwen3.8-27B-Q4_K_M.gguf", text);
+        Assert.Contains("Local model is up with Qwen3.8-27B-Q4_K_M.gguf", text);
         Assert.Contains("AI-FluxMux address http://127.0.0.1:5001", text);
         Assert.DoesNotContain("local runner", text);
     }

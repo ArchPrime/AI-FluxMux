@@ -43,8 +43,6 @@ public sealed class DependencyAuditService
         var serverPath = ResolveLlamaServerPath(llamaServerPath, defaultServerPath, scriptRoot);
 
         var logDirectory = Path.Combine(workbenchRoot, "Logs");
-        var stateFolder = Path.Combine(defaultLlamaDirectory, "kv_cache_slots");
-        var scratchpadPath = Path.Combine(workspaceRoot, ".vscode", "workspace_scratchpad.md");
 
         var llamaTask = GetLlamaVersionAsync(serverPath, cancellationToken);
         var hardwareTask = BuildHardwareSummaryAsync(cancellationToken);
@@ -53,9 +51,18 @@ public sealed class DependencyAuditService
 
         var llamaRaw = llamaTask.Result;
 
+        // Read the Basalt version from the sidecar file (empty when Basalt is not installed).
+        var basaltExePath = Path.Combine(workbenchRoot, "basalt", "basalt.exe");
+        var basaltVersion = FluxMux.Updates.Core.BasaltUpdateCheck.ReadVersionText(basaltExePath);
+        if (string.IsNullOrWhiteSpace(basaltVersion))
+        {
+            basaltVersion = string.Empty;
+        }
+
         var coreDependencies = new List<DependencyMatrixRow>
         {
-            BuildLlamaServerRow(llamaRaw, serverPath)
+            BuildLlamaServerRow(llamaRaw, serverPath),
+            BuildBasaltRow(basaltVersion, basaltExePath)
         };
 
         var providerRequirements = new List<ProviderRequirementRow>
@@ -66,7 +73,7 @@ public sealed class DependencyAuditService
                 Sdk = "HTTPS",
                 RequiredFiles = $"{_configPath}; {secretsPath}",
                 RequiredFields = "Config: ActiveCloud, ActiveCloudModel; Secrets: GeminiApiKey",
-                Guidance = "Needed when running the Gemini cloud route."
+                Guidance = "Cloud provider (Google Gemini API). Not related to the GPU driver or local model launch."
             },
             new()
             {
@@ -121,10 +128,31 @@ public sealed class DependencyAuditService
             },
             new()
             {
+                Dependency = "Basalt",
+                InstallOrUpdate = "Download the latest Basalt release zip and extract basalt.exe to the Basalt folder (default: workspace\\basalt\\basalt.exe). Set the executable path on the Servers tab. Basalt is a single-binary engine for NVIDIA Blackwell GPUs.",
+                Source = "https://github.com/jesdga95/basalt/releases",
+                Guidance = "Used for local model launch on NVIDIA Blackwell GPUs. Handles KV overflow to RAM natively, so context is not hard-limited by VRAM."
+            },
+            new()
+            {
                 Dependency = "NVIDIA driver",
-                InstallOrUpdate = "Install the current NVIDIA driver for this GPU so CUDA llama-server builds and VRAM readout work.",
+                InstallOrUpdate = "Install the current NVIDIA driver for this GPU so CUDA llama-server builds, Basalt, and VRAM readout work.",
                 Source = "https://www.nvidia.com/Download/index.aspx",
-                Guidance = "Used for GPU telemetry on this tab and for CUDA llama-server builds."
+                Guidance = "Used for GPU telemetry on this tab, CUDA llama-server builds, and Basalt."
+            },
+            new()
+            {
+                Dependency = "DeepSeek Harness (dsh)",
+                InstallOrUpdate = "Install Node.js, then run: npm install -g @deepseek-ai/dsh. The AI-FluxMux updater can do this automatically (Environment → DeepSeek Harness → Install).",
+                Source = "https://www.npmjs.com/package/@deepseek-ai/dsh",
+                Guidance = "Used for the DeepSeek Harness web chat route. Requires Node.js (npm)."
+            },
+            new()
+            {
+                Dependency = "Node.js",
+                InstallOrUpdate = "Install Node.js (LTS) from nodejs.org. Required for the DeepSeek Harness (dsh) npm install and updates.",
+                Source = "https://nodejs.org/",
+                Guidance = "Required for DeepSeek Harness. Not needed for llama-server, Basalt, or the cloud routes."
             }
         };
 
@@ -134,25 +162,31 @@ public sealed class DependencyAuditService
             BuildPathStatusRow("Orchestrator config", "File", _configPath, false),
             BuildPathStatusRow("Orchestrator secrets", "File", secretsPath, false),
             BuildPathStatusRow("Local model directory", "Folder", modelDirectory, true),
-            BuildPathStatusRow("llama-server executable", "File", serverPath, false)
+            BuildPathStatusRow("llama-server executable", "File", serverPath, false),
+            BuildPathStatusRow("Basalt executable", "File", basaltExePath, false)
         };
 
         var runtimePaths = new List<PathStatusRow>
         {
             BuildRuntimePathStatusRow("Log directory", "Folder", logDirectory),
-            BuildRuntimePathStatusRow("KV cache state folder", "Folder", stateFolder),
-            BuildRuntimePathStatusRow("Workspace scratchpad", "File", scratchpadPath),
             BuildRuntimePathStatusRow("Proxy runtime state", "File", Path.Combine(logDirectory, "Proxy_Runtime_State.json")),
             BuildRuntimePathStatusRow("Proxy handshake log", "File", Path.Combine(logDirectory, "Proxy_Cloud_Handshake.log")),
-            BuildRuntimePathStatusRow("Combined runtime log", "File", Path.Combine(logDirectory, "Orchestrator_Runtime_Combined.log"))
+            BuildRuntimePathStatusRow("Combined runtime log", "File", Path.Combine(logDirectory, "Orchestrator_Runtime_Combined.log")),
+            BuildRuntimePathStatusRow("llama-server output log", "File", Path.Combine(logDirectory, "llama_server_output.log")),
+            BuildRuntimePathStatusRow("Basalt config", "File", Path.Combine(workbenchRoot, "basalt", "basalt_config.json")),
+            BuildRuntimePathStatusRow("Basalt updater log", "File", Path.Combine(logDirectory, "basalt-updater.log")),
+            BuildRuntimePathStatusRow("Basalt version", "File", Path.Combine(workbenchRoot, "basalt", "basalt.version"))
         };
 
-        var hardwareSummary = hardwareTask.Result;
+        var hardwareSummary = hardwareTask.Result.Summary;
+        var gpuDriverVersion = hardwareTask.Result.DriverVersion;
         var localCapabilities = BuildLocalModelCapabilities(modelDirectory);
 
         return new DependencyAuditReport
         {
             HardwareSummary = hardwareSummary,
+            GpuDriverVersion = gpuDriverVersion,
+            BasaltVersion = basaltVersion,
             CoreDependencies = coreDependencies,
             ProviderAddons = [],
             CoreInstallGuide = coreInstallGuide,
@@ -226,6 +260,29 @@ public sealed class DependencyAuditService
         {
             Dependency = "llama-server",
             Minimum = LlamaMinimumLabel,
+            Installed = string.IsNullOrWhiteSpace(installed) ? "Unknown" : installed,
+            Status = status,
+            Guidance = guidance
+        };
+    }
+
+    private static DependencyMatrixRow BuildBasaltRow(string installed, string basaltExePath)
+    {
+        const string guidance =
+            "Used to launch local models on NVIDIA Blackwell GPUs. Handles KV overflow to RAM natively, so context is not hard-limited by VRAM.";
+
+        var filePresent = !string.IsNullOrWhiteSpace(basaltExePath) && File.Exists(basaltExePath);
+        var status = "OK";
+
+        if (!filePresent || string.IsNullOrWhiteSpace(installed))
+        {
+            status = "Missing";
+        }
+
+        return new DependencyMatrixRow
+        {
+            Dependency = "Basalt",
+            Minimum = "Any",
             Installed = string.IsNullOrWhiteSpace(installed) ? "Unknown" : installed,
             Status = status,
             Guidance = guidance
@@ -402,7 +459,7 @@ public sealed class DependencyAuditService
         return "Unknown";
     }
 
-    private static async Task<string> BuildHardwareSummaryAsync(CancellationToken cancellationToken)
+    private static async Task<(string Summary, string DriverVersion)> BuildHardwareSummaryAsync(CancellationToken cancellationToken)
     {
         var output = await RunCommandAsync(
             "nvidia-smi",
@@ -411,7 +468,7 @@ public sealed class DependencyAuditService
 
         if (string.IsNullOrWhiteSpace(output) || output.Contains("not recognized", StringComparison.OrdinalIgnoreCase))
         {
-            return "GPU telemetry unavailable (nvidia-smi not found).";
+            return ("GPU telemetry unavailable (nvidia-smi not found).", string.Empty);
         }
 
         var lines = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
@@ -449,7 +506,7 @@ public sealed class DependencyAuditService
 
         if (gpuCount == 0)
         {
-            return "GPU telemetry unavailable (no NVIDIA adapters reported).";
+            return ("GPU telemetry unavailable (no NVIDIA adapters reported).", string.Empty);
         }
 
         var totalGb = Math.Round(totalMb / 1024.0, 1);
@@ -462,7 +519,8 @@ public sealed class DependencyAuditService
             driverAdvice = "Driver recommendation: installed driver appears older; check NVIDIA App for newer performance/stability updates.";
         }
 
-        return $"GPU: {(gpuCount == 1 ? primaryName : $"{gpuCount}x NVIDIA adapters ({primaryName} primary)")} | VRAM free {freeGb} GB / {totalGb} GB | Driver {driver} | {RuntimeInformation.OSDescription} | {driverAdvice}";
+        var summary = $"GPU: {(gpuCount == 1 ? primaryName : $"{gpuCount}x NVIDIA adapters ({primaryName} primary)")} | VRAM free {freeGb} GB / {totalGb} GB | Driver {driver} | {RuntimeInformation.OSDescription} | {driverAdvice}";
+        return (summary, driver);
     }
 
     private static string RunCommandSync(string fileName, string arguments, int timeoutMs)

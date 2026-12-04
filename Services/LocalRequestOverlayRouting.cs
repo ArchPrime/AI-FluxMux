@@ -243,11 +243,18 @@ public static class LocalRequestOverlayRouting
             return false;
         }
 
-        // Prefer the model's real token count (from llama-server's input_tokens endpoint) over
-        // the chars/4 estimate. The estimate over-counts for dense tokenizers (Qwen, ~3-4
-        // chars/token), so a prompt well under the window can read as "prompt + headroom >
-        // window" and get hard-blocked even though the bar shows it half full. When we have the
-        // real count, use it; otherwise fall back to the estimate.
+        // Use the measured token count when available (from llama-server's input_tokens endpoint,
+        // which is accurate). When not available, fall back to the chars/4 estimate.
+        //
+        // The caller (FluxMuxGatewayHost) is responsible for ensuring that measuredPromptTokens
+        // is only passed when it comes from an accurate endpoint. When the count comes from
+        // Basalt's /tokenize endpoint (which under-counts because it only counts raw text
+        // content, not the full structured chat payload with tool calls and chat template
+        // overhead), the caller passes null so the estimate is used instead.
+        //
+        // A false block is recoverable (the user can retry or use a larger context), but a
+        // missed overflow is not (llama-server rejects the request with exceed_context_size_error,
+        // and the Hail Mary banner appears even though the context gauge shows plenty of room).
         var promptTokens = measuredPromptTokens ?? EstimatePromptTokens(payload);
         return promptTokens + 1 + Math.Max(0, headroom) > hotContext;
     }

@@ -574,6 +574,39 @@ namespace FluxMux.Avalonia.Services
 			int maxContext = ReadInt(profile, "OverrideContext", fallback: 262144);
 			bool specOn = ReadBool(profile, "BasaltSpec", fallback: true);
 
+			// YaRN context extension: the profile's "Extend context into RAM" checkbox sets
+			// LocalRopeScaling="yarn" and LocalRopeScale=<factor>. For llama-server these are
+			// passed as --rope-scaling/--rope-scale CLI args; for Basalt they go into the model
+			// entry of the JSON config. Only include them when the user has explicitly enabled
+			// YaRN (LocalRopeScaling is set and not "Auto") AND the requested context exceeds
+			// the model's native context — otherwise YaRN adds nothing and Basalt may reject
+			// it. Many Basalt models already ship with large native context (262K-1M), so this
+			// is a no-op for most profiles; it only activates when the user has raised Context
+			// past the native window and ticked the YaRN checkbox.
+			string ropeScaling = ReadString(profile, "LocalRopeScaling");
+			double ropeScale = ReadDouble(profile, "LocalRopeScale", fallback: 0.0);
+			bool useYarn = !string.IsNullOrWhiteSpace(ropeScaling)
+				&& !ropeScaling.Equals("Auto", StringComparison.OrdinalIgnoreCase)
+				&& ropeScale > 0.0;
+
+			// Cap the requested context at the model's native context — but only when YaRN is
+			// NOT enabled. The profile's OverrideContext is a llama-server concept (it can be
+			// pushed past the trained length via YaRN). When YaRN is off, requesting more
+			// context than the model was trained for forces Basalt to allocate a KV cache it
+			// can't use well (and on a tight card, to spill it to RAM). When YaRN is on, the
+			// user has explicitly asked to extend past the native window, so we keep the
+			// requested context and let Basalt's rope-scaling handle the extension.
+			// Many Basalt models already ship with large native context (262K-1M), so when
+			// OverrideContext is at or below the native ceiling this is a no-op; it only
+			// clamps the case where the profile asks for more than the model supports AND
+			// YaRN is off. ReadBasaltMaxContext returns 0 when the metadata is missing, in
+			// which case we keep the profile value untouched.
+			int nativeContext = ReadBasaltMaxContext(modelPath);
+			if (!useYarn && nativeContext > 0 && maxContext > nativeContext)
+			{
+				maxContext = nativeContext;
+			}
+
 			// NOTE: no auto-enable of mmap-experts here. Basalt already keeps the routed experts
 			// on the card and spills only the least-routed ones to system RAM when the context
 			// needs the room (the model card's "experts spilled to RAM as needed"). Forcing the
@@ -584,19 +617,32 @@ namespace FluxMux.Avalonia.Services
 
 			// Write the config to the log directory (runtime state, not part of the workspace).
 			string configPath = Path.Combine(logDirectory, "basalt_config.json");
+			var modelEntry = new JsonObject
+			{
+				["model"] = modelPath,
+				["gpu"] = gpu,
+				["kv"] = kv,
+				["max-context"] = maxContext,
+				["fit-max-tokens"] = true
+			};
+
+			// YaRN context extension (opt-in). Only included when the user has explicitly
+			// enabled it AND the requested context exceeds the model's native context.
+			// Basalt's rope-scaling/rope-scale settings are per-model, so they go in the
+			// model entry. When the context fits the native window, YaRN adds nothing and
+			// is omitted (matching the llama-server behavior where the checkbox is unticked).
+			if (useYarn)
+			{
+				modelEntry["rope-scaling"] = ropeScaling.ToLowerInvariant();
+				modelEntry["rope-scale"] = ropeScale;
+			}
+
 			var config = new JsonObject
 			{
 				["version"] = 2,
 				["models"] = new JsonArray
 				{
-					new JsonObject
-					{
-						["model"] = modelPath,
-						["gpu"] = gpu,
-						["kv"] = kv,
-						["max-context"] = maxContext,
-						["fit-max-tokens"] = true
-					}
+					modelEntry
 				},
 				["engine"] = new JsonObject
 				{
@@ -769,8 +815,22 @@ namespace FluxMux.Avalonia.Services
 			// model doesn't support (e.g. Qwen NVFP4 models only accept fp16, int8 or nvfp4;
 			// Inkling-2 accepts fp8). Map llama-style KV types to the nearest Basalt one that
 			// the model actually supports.
+			//
+			// Per-model optimal types (from the Basalt configuration reference):
+			//   - Flash-Next: int8 halves VRAM, but k8v4/k8v5 are smaller still (k8v5 is
+			//     ~45% of fp16). So Flash-Next can use the low-VRAM k8v* types.
+			//   - Qwen3.8-27B / Qwen3.6-35B-A3B: nvfp4 is ~1/4 the memory of fp16.
+			//   - Inkling 2 Mini: fp8 halves the full-attention caches, nvfp4 is smallest.
+			//   - Qwen3.5 / Qwen3.5-MoE / Qwen4-Exp: only fp16, int8, nvfp4 (no fp8).
 			string arch = (architecture ?? string.Empty).Trim().ToLowerInvariant();
+			bool isFlashNext = arch.Contains("flash", StringComparison.OrdinalIgnoreCase)
+				|| arch.Contains("next", StringComparison.OrdinalIgnoreCase);
 			bool supportsFp8 = arch != "qwen35" && arch != "qwen35moe" && arch != "qwen4exp";
+			// k8v4/k8v5 (hybrid KV) are documented for Flash-Next. We allow them for any
+			// model that is not a Qwen variant (Qwen models reject them), and they are the
+			// recommended low-VRAM choice for Flash-Next.
+			bool supportsHybridKv = isFlashNext
+				|| (arch != "qwen35" && arch != "qwen35moe" && arch != "qwen4exp" && arch != "qwen38" && arch != "qwen36");
 
 			switch (raw.Trim().ToLowerInvariant())
 			{
@@ -784,6 +844,17 @@ namespace FluxMux.Avalonia.Services
 					return "int8";
 				case "nvfp4":
 					return "nvfp4";
+				case "k8v4":
+				case "k8v5":
+					// Hybrid KV (smaller than int8). Only for models that support it; otherwise
+					// fall back to int8 so the engine doesn't reject the launch.
+					return supportsHybridKv ? raw.Trim().ToLowerInvariant() : "int8";
+				case "q4_0":
+				case "q5_0":
+				case "q5_1":
+					// llama.cpp's low-VRAM KV types. Basalt has no q4/q5 KV; the closest
+					// supported low-VRAM types are the hybrid k8v* (when available) or int8.
+					return supportsHybridKv ? "k8v5" : "int8";
 				case "bf16":
 				case "f16":
 					return "fp16";
@@ -854,6 +925,20 @@ namespace FluxMux.Avalonia.Services
 				return (int)doubleResult;
 			}
 
+			return fallback;
+		}
+
+		private static double ReadDouble(JsonObject root, string key, double fallback)
+		{
+			string s = ReadString(root, key);
+			if (string.IsNullOrWhiteSpace(s))
+			{
+				return fallback;
+			}
+			if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double result))
+			{
+				return result;
+			}
 			return fallback;
 		}
 

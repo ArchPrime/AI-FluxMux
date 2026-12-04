@@ -215,6 +215,11 @@ public static class FluxMuxGatewayRouting
         // chars/token), so a prompt well under the window can read as "prompt + reply budget >
         // window" and get hard-blocked. When we have the real count, use it; otherwise fall
         // back to the estimate.
+        //
+        // Note: the caller (FluxMuxGatewayHost) is responsible for ensuring that
+        // measuredPromptTokens is only passed when it comes from an accurate endpoint. When the
+        // count comes from Basalt's /tokenize endpoint (which under-counts), the caller passes
+        // null so the estimate is used instead.
         var promptStd = measuredPromptTokens ?? LocalRequestOverlayRouting.EstimatePromptTokens(payload);
         var maxTokens = Math.Max(MaxTokensForTurn(state, payload), 0);
         if (LocalChatPayloadSignals.PayloadHasImage(payload)
@@ -330,6 +335,11 @@ public static class FluxMuxGatewayRouting
 
         // Prefer the model's real token count over the chars/4 estimate (which over-counts for
         // dense tokenizers). Same preference as PromptExceedsContext.
+        //
+        // Note: the caller (FluxMuxGatewayHost) is responsible for ensuring that
+        // measuredPromptTokens is only passed when it comes from an accurate endpoint. When the
+        // count comes from Basalt's /tokenize endpoint (which under-counts), the caller passes
+        // null so the estimate is used instead.
         var promptTokens = measuredPromptTokens ?? LocalRequestOverlayRouting.EstimatePromptTokens(payload);
         return promptTokens > hotContext;
     }
@@ -350,6 +360,11 @@ public static class FluxMuxGatewayRouting
 
         // Prefer the model's real token count over the chars/4 estimate for the compact trigger
         // too, so dense-tokenizer prompts are not compacted on an over-count.
+        //
+        // Note: the caller (FluxMuxGatewayHost) is responsible for ensuring that
+        // measuredPromptTokens is only passed when it comes from an accurate endpoint. When the
+        // count comes from Basalt's /tokenize endpoint (which under-counts), the caller passes
+        // null so the estimate is used instead.
         var promptStd = measuredPromptTokens ?? LocalRequestOverlayRouting.EstimatePromptTokens(payload);
         var maxTokens = Math.Max(MaxTokensForTurn(state, payload), 0);
         if (LocalChatPayloadSignals.PayloadHasImage(payload)
