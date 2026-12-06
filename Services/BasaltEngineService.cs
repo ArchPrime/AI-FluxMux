@@ -569,7 +569,13 @@ namespace FluxMux.Avalonia.Services
 				gpu = "0";
 			}
 
-			bool residentExperts = ReadBool(profile, "BasaltResidentExperts", fallback: true);
+			// resident-experts is the low-RAM mode that keeps a subset of routed experts on the
+			// card; it requires an expert profile file (data/profiles or --expert-profile). Most
+			// Basalt models (including Qwen4) are self-contained and do NOT ship a profile, so the
+			// default must be OFF — forcing it on makes the engine look for a profile that doesn't
+			// exist and fail to load. Users who have a profile and want the low-RAM mode can enable
+			// it via the profile's BasaltResidentExperts key.
+			bool residentExperts = ReadBool(profile, "BasaltResidentExperts", fallback: false);
 			bool mmapExperts = ReadBool(profile, "BasaltMmapExperts", fallback: false);
 			int maxContext = ReadInt(profile, "OverrideContext", fallback: 262144);
 			bool specOn = ReadBool(profile, "BasaltSpec", fallback: true);
