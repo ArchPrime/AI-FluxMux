@@ -981,6 +981,11 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     public partial bool BasaltResidentExperts { get; set; } = false;
 
+    // Path to the expert profile file (.prof) for resident-experts mode. When set and
+    // BasaltResidentExperts is true, this is passed to the engine via --expert-profile.
+    [ObservableProperty]
+    public partial string BasaltExpertProfilePath { get; set; } = string.Empty;
+
     // DSpark drafter (speculative decoding). On by default in Basalt — this is what gives the
     // 300-600 tok/s. Turning it off drops to ~30-50 tok/s.
     [ObservableProperty]
@@ -9936,6 +9941,66 @@ public partial class MainViewModel : ViewModelBase
     }
 
     [RelayCommand]
+    private async Task BrowseBasaltExpertProfileAsync()
+    {
+        var desktop = Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime;
+        var owner = desktop?.MainWindow;
+        if (owner is null || owner.StorageProvider is null)
+        {
+            StatusMessage = "Expert profile picker unavailable in current session.";
+            return;
+        }
+
+        IStorageFolder? startLocation = null;
+        try
+        {
+            var currentDirectory = Path.GetDirectoryName(BasaltExpertProfilePath);
+            if (!string.IsNullOrWhiteSpace(currentDirectory) && Directory.Exists(currentDirectory))
+            {
+                startLocation = await owner.StorageProvider.TryGetFolderFromPathAsync(currentDirectory);
+            }
+        }
+        catch
+        {
+        }
+
+        var selected = await owner.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "Select Basalt expert profile",
+            SuggestedStartLocation = startLocation,
+            AllowMultiple = false,
+            FileTypeFilter =
+            [
+                new FilePickerFileType("Expert profile")
+                {
+                    Patterns = ["*.prof"]
+                },
+                new FilePickerFileType("All Files")
+                {
+                    Patterns = ["*.*"]
+                }
+            ]
+        });
+
+        var file = selected.FirstOrDefault();
+        if (file is null)
+        {
+            return;
+        }
+
+        try
+        {
+            BasaltExpertProfilePath = file.Path.LocalPath;
+            StatusMessage = "Expert profile set to: " + BasaltExpertProfilePath;
+            _config.SetString("BasaltExpertProfilePath", BasaltExpertProfilePath);
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = "Could not set the expert profile path: " + ex.Message;
+        }
+    }
+
+    [RelayCommand]
     private async Task CheckForBasaltUpdatesAsync()
     {
         BasaltUpdateStatusText = "Checking Basalt releases...";
@@ -16128,6 +16193,7 @@ public partial class MainViewModel : ViewModelBase
         BasaltExecutablePath = FirstNonEmpty(_config.GetString("BasaltExecutablePath", BasaltExecutablePath), BasaltExecutablePath);
         BasaltKvCache = FirstNonEmpty(_config.GetString("BasaltKvCache", BasaltKvCache), BasaltKvCache);
         BasaltResidentExperts = _config.GetBool("BasaltResidentExperts", BasaltResidentExperts);
+        BasaltExpertProfilePath = FirstNonEmpty(_config.GetString("BasaltExpertProfilePath", BasaltExpertProfilePath), BasaltExpertProfilePath);
         BasaltSpec = _config.GetBool("BasaltSpec", BasaltSpec);
         BasaltVision = _config.GetBool("BasaltVision", BasaltVision);
         BasaltUpdateSource = FirstNonEmpty(_config.GetString("BasaltUpdateSource", BasaltUpdateSource), BasaltUpdateSource);
@@ -17920,6 +17986,7 @@ public partial class MainViewModel : ViewModelBase
         _config.SetString("BasaltExecutablePath", BasaltExecutablePath?.Trim() ?? string.Empty);
         _config.SetString("BasaltKvCache", BasaltKvCache?.Trim() ?? "int8");
         _config.SetBool("BasaltResidentExperts", BasaltResidentExperts);
+        _config.SetString("BasaltExpertProfilePath", BasaltExpertProfilePath?.Trim() ?? string.Empty);
         _config.SetBool("BasaltSpec", BasaltSpec);
         _config.SetBool("BasaltVision", BasaltVision);
         _config.SetString("BasaltUpdateSource", BasaltUpdateSource?.Trim() ?? string.Empty);

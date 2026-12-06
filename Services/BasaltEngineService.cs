@@ -577,6 +577,7 @@ namespace FluxMux.Avalonia.Services
 			// it via the profile's BasaltResidentExperts key.
 			bool residentExperts = ReadBool(profile, "BasaltResidentExperts", fallback: false);
 			bool mmapExperts = ReadBool(profile, "BasaltMmapExperts", fallback: false);
+			string expertProfilePath = ReadString(profile, "BasaltExpertProfilePath");
 			int maxContext = ReadInt(profile, "OverrideContext", fallback: 262144);
 			bool specOn = ReadBool(profile, "BasaltSpec", fallback: true);
 
@@ -660,6 +661,14 @@ namespace FluxMux.Avalonia.Services
 					["port"] = port
 				}
 			};
+			// Pass the expert profile path to the engine when resident-experts is on and a
+			// profile is specified. Without this, the engine looks in data/profiles/ (relative
+			// to its working dir) and fails if it's not there.
+			if (residentExperts && !string.IsNullOrWhiteSpace(expertProfilePath))
+			{
+				var engineConfig = (JsonObject)config["engine"]!;
+				engineConfig["expert-profile"] = expertProfilePath;
+			}
 			File.WriteAllText(configPath, config.ToJsonString());
 
 			var args = new List<string> { "serve", "--config", configPath };
