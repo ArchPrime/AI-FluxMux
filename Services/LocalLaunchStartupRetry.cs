@@ -252,8 +252,9 @@ public static class LocalLaunchStartupRetry
 
     /// <summary>
     /// A short, user-facing explanation for a missing-required-file launch failure. Names the
-    /// file when it can be determined and says what to do about it. Returns an empty string
-    /// when the output does not look like a missing-file failure.
+    /// file when it can be determined and says what to do about it. Kept concise (one sentence)
+    /// so it fits in the UI's single-line status display without being clipped by an ellipsis.
+    /// Returns an empty string when the output does not look like a missing-file failure.
     /// </summary>
     public static string DescribeMissingRequiredFile(string? stderr)
     {
@@ -264,10 +265,7 @@ public static class LocalLaunchStartupRetry
 
         string path = ExtractMissingFilePath(stderr);
         string file = path.Length > 0 ? path : "a required file";
-        return "A required file is missing, so this model cannot load: " + file +
-            ". This is not a transient error — retrying will not help. " +
-            "Obtain the file (it is usually shipped with the model pack or the engine's data/ directory) " +
-            "and place it at the path above, then launch again.";
+        return "Missing file: " + file + " — get it (shipped with model pack or engine data/ dir), then relaunch.";
     }
 
     public static bool VramLooksBusy(double usedGiB, double totalGiB)

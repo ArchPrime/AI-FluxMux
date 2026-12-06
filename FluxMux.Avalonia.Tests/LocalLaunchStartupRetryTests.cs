@@ -122,11 +122,11 @@ public sealed class LocalLaunchStartupRetryTests
     [Theory]
     [InlineData("[server] error: expert profile not found: C:\\AI_Workbench\\data\\profiles\\qwen4exp-40x256.prof; ship data/profiles with the engine")]
     [InlineData("llama-server: failed to open model file '/home/user/models/model.gguf'")]
-    public void DescribeMissingRequiredFile_names_the_file_and_says_it_is_permanent(string stderr)
+    public void DescribeMissingRequiredFile_names_the_file_and_says_what_to_do(string stderr)
     {
         string note = LocalLaunchStartupRetry.DescribeMissingRequiredFile(stderr);
-        Assert.Contains("A required file is missing", note);
-        Assert.Contains("retrying will not help", note);
+        Assert.Contains("Missing file:", note);
+        Assert.Contains("get it", note);
         // The named path must appear in the note.
         string path = LocalLaunchStartupRetry.ExtractMissingFilePath(stderr);
         Assert.Contains(path, note);
@@ -137,7 +137,7 @@ public sealed class LocalLaunchStartupRetryTests
     {
         string note = LocalLaunchStartupRetry.DescribeMissingRequiredFile("error: no such file");
         Assert.Contains("a required file", note);
-        Assert.Contains("retrying will not help", note);
+        Assert.Contains("get it", note);
     }
 
     [Fact]
