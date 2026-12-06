@@ -54,6 +54,97 @@ public static class LocalLaunchStartupRetry
             "is not a valid gguf");
     }
 
+    /// <summary>
+    /// True when the engine's startup output says a REQUIRED file is missing (a model
+    /// dependency such as an expert-routing profile, a projector, or the model itself).
+    /// These are permanent: retrying the same launch cannot make the file appear, so the
+    /// caller should stop retrying and tell the user exactly which file to obtain.
+    /// </summary>
+    public static bool LooksMissingRequiredFile(string? stderr)
+    {
+        var text = stderr ?? string.Empty;
+        if (text.Length == 0)
+        {
+            return false;
+        }
+
+        return ContainsAny(
+            text,
+            "profile not found",
+            "expert profile not found",
+            "ship data/profiles",
+            "file not found",
+            "not found:",
+            "no such file",
+            "cannot find the file",
+            "failed to open");
+    }
+
+    /// <summary>
+    /// Extracts the path of the missing file the engine named, when it can be found in the
+    /// output. The engine phrases it as "... not found: &lt;path&gt;" (e.g. an expert profile).
+    /// Returns an empty string when no path can be determined.
+    /// </summary>
+    public static string ExtractMissingFilePath(string? stderr)
+    {
+        var text = stderr ?? string.Empty;
+        foreach (var marker in new[] { "not found: ", "failed to open " })
+        {
+            int idx = text.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                continue;
+            }
+
+            string rest = text[(idx + marker.Length)..].Trim();
+            // The path runs to the first ';', '(', or whitespace that is not part of a Windows
+            // path (a drive letter colon is fine; we stop at the first non-path separator).
+            int end = rest.Length;
+            for (int i = 0; i < rest.Length; i++)
+            {
+                char c = rest[i];
+                if (c == ';' || c == '(' || c == ')' || c == '"' || c == '\'' || c == ',' || c == '\r' || c == '\n')
+                {
+                    end = i;
+                    break;
+                }
+                if (c == ' ' && i > 0 && rest[i - 1] != '\\')
+                {
+                    end = i;
+                    break;
+                }
+            }
+
+            string path = rest[..end].Trim();
+            if (path.Length > 0)
+            {
+                return path;
+            }
+        }
+
+        return string.Empty;
+    }
+
+    /// <summary>
+    /// A short, user-facing explanation for a missing-required-file launch failure. Names the
+    /// file when it can be determined and says what to do about it. Returns an empty string
+    /// when the output does not look like a missing-file failure.
+    /// </summary>
+    public static string DescribeMissingRequiredFile(string? stderr)
+    {
+        if (!LooksMissingRequiredFile(stderr))
+        {
+            return string.Empty;
+        }
+
+        string path = ExtractMissingFilePath(stderr);
+        string file = path.Length > 0 ? path : "a required file";
+        return "A required file is missing, so this model cannot load: " + file +
+            ". This is not a transient error — retrying will not help. " +
+            "Obtain the file (it is usually shipped with the model pack or the engine's data/ directory) " +
+            "and place it at the path above, then launch again.";
+    }
+
     public static bool VramLooksBusy(double usedGiB, double totalGiB)
     {
         if (usedGiB < BusyUsedGiB)

@@ -767,19 +767,24 @@ public sealed class FluxMuxRuntimeService
 				return 0;
 			}
 
-			// HasExited can throw InvalidOperationException if the process handle is invalid.
-			// Treat that as "exited" (return 0). (12 Jan: AutoTune click crashed the app.)
+			// HasExited can throw InvalidOperationException or Win32Exception if the
+			// process handle is invalid or stale. Treat that as "exited" (return 0).
+			// (12 Jan: AutoTune click crashed the app; switch benchmark left a zombie
+			// process that blocked subsequent launches.)
 			bool hasExited;
 			try
 			{
 				hasExited = localServerProcess.HasExited;
 			}
-			catch (InvalidOperationException)
+			catch (Exception)
 			{
 				return 0;
 			}
 
-			return hasExited ? 0 : localServerProcess.Id;
+			int pid;
+			try { pid = localServerProcess.Id; }
+			catch (Exception) { return 0; }
+			return hasExited ? 0 : pid;
 		}
 	}
 
@@ -851,10 +856,17 @@ public sealed class FluxMuxRuntimeService
 			try
 			{
 				Process? p = _localServerProcess;
-				if (p != null && !p.HasExited)
+				if (p != null)
 				{
-					KillProcessTree(p);
-					_localServerProcess = null;
+					// HasExited can throw Win32Exception on a stale handle.
+					bool pHasExited;
+					try { pHasExited = p.HasExited; }
+					catch (Exception) { pHasExited = true; }
+					if (!pHasExited)
+					{
+						KillProcessTree(p);
+						_localServerProcess = null;
+					}
 				}
 			}
 			catch
@@ -1561,16 +1573,16 @@ public sealed class FluxMuxRuntimeService
 			return false;
 		}
 
-		// HasExited can throw InvalidOperationException if the process handle is invalid
-		// (e.g. the process was disposed or the OS reaped it). Treat that as "not alive".
-		// (12 Jan: AutoTune click crashed the app with "No process is associated with this object"
-		// because the llama-server process had exited and the Process object was stale.)
+		// HasExited can throw InvalidOperationException or Win32Exception if the
+		// process handle is invalid or stale. Treat that as "not alive".
+		// (12 Jan: AutoTune click crashed the app; switch benchmark left a zombie
+		// process that blocked subsequent launches.)
 		bool hasExited;
 		try
 		{
 			hasExited = localServerProcess.HasExited;
 		}
-		catch (InvalidOperationException)
+		catch (Exception)
 		{
 			return false;
 		}
@@ -1588,14 +1600,14 @@ public sealed class FluxMuxRuntimeService
 			return false;
 		}
 
-		// HasExited can throw InvalidOperationException if the process handle is invalid.
-		// Treat that as "not alive". (12 Jan: AutoTune click crashed the app.)
+		// HasExited can throw InvalidOperationException or Win32Exception if the
+		// process handle is invalid or stale. Treat that as "not alive".
 		bool hasExited;
 		try
 		{
 			hasExited = localServerProcess.HasExited;
 		}
-		catch (InvalidOperationException)
+		catch (Exception)
 		{
 			return false;
 		}
@@ -3029,7 +3041,14 @@ public sealed class FluxMuxRuntimeService
 		if (_managedLocalPort == localBackendPort)
 		{
 			Process localServerProcess = _localServerProcess;
-			managedServerCanBeRestarted = localServerProcess != null && !localServerProcess.HasExited;
+			// HasExited can throw Win32Exception on a stale handle.
+			bool lsHasExited = true;
+			if (localServerProcess != null)
+			{
+				try { lsHasExited = localServerProcess.HasExited; }
+				catch (Exception) { lsHasExited = true; }
+			}
+			managedServerCanBeRestarted = localServerProcess != null && !lsHasExited;
 		}
 		else
 		{
@@ -3110,7 +3129,14 @@ public sealed class FluxMuxRuntimeService
 		if (_managedLocalPort == localBackendPort)
 		{
 			Process localServerProcess = _localServerProcess;
-			managedServerCanBeRestarted = localServerProcess != null && !localServerProcess.HasExited;
+			// HasExited can throw Win32Exception on a stale handle.
+			bool bsHasExited = true;
+			if (localServerProcess != null)
+			{
+				try { bsHasExited = localServerProcess.HasExited; }
+				catch (Exception) { bsHasExited = true; }
+			}
+			managedServerCanBeRestarted = localServerProcess != null && !bsHasExited;
 		}
 		else
 		{
@@ -3671,7 +3697,13 @@ public sealed class FluxMuxRuntimeService
 	public async Task<RuntimeActionResult> CheckLocalHealthAsync(int port, CancellationToken cancellationToken = default(CancellationToken))
 	{
 		Process localServerProcess = _localServerProcess;
-		bool managedAlive = localServerProcess != null && !localServerProcess.HasExited;
+		// HasExited can throw Win32Exception on a stale handle.
+		bool managedAlive = false;
+		if (localServerProcess != null)
+		{
+			try { managedAlive = !localServerProcess.HasExited; }
+			catch (Exception) { managedAlive = false; }
+		}
 		int probePort = LocalHealthGuidance.ResolveLlamaHealthProbePort(managedAlive, _managedLocalPort, port);
 		bool ready = await IsLlamaEndpointReadyAsync(probePort, cancellationToken);
 		// While the Client app is generating, /health can time out even though llama-server is fine.
@@ -3751,7 +3783,14 @@ public sealed class FluxMuxRuntimeService
 	public async Task<LocalGenerationTimingResult> TimeShortLocalReplyAsync(int publicGatewayPort, string model, CancellationToken cancellationToken = default(CancellationToken))
 	{
 		Process localServerProcess = _localServerProcess;
-		int probePort = ((localServerProcess != null && !localServerProcess.HasExited && _managedLocalPort > 0) ? _managedLocalPort : (publicGatewayPort + 1));
+		// HasExited can throw Win32Exception on a stale handle.
+		bool lsAlive = false;
+		if (localServerProcess != null)
+		{
+			try { lsAlive = !localServerProcess.HasExited; }
+			catch (Exception) { lsAlive = false; }
+		}
+		int probePort = ((lsAlive && _managedLocalPort > 0) ? _managedLocalPort : (publicGatewayPort + 1));
 		return await TimeShortReadyReplyAsync(probePort, model, "Short reply completed", "The short reply test did not complete.", cancellationToken, 90000);
 	}
 
@@ -3766,7 +3805,14 @@ public sealed class FluxMuxRuntimeService
 	public async Task<LocalGenerationTimingResult> TimeLocalGenerationSpeedAsync(int publicGatewayPort, string model, CancellationToken cancellationToken = default(CancellationToken))
 	{
 		Process localServerProcess = _localServerProcess;
-		int probePort = ((localServerProcess != null && !localServerProcess.HasExited && _managedLocalPort > 0) ? _managedLocalPort : (publicGatewayPort + 1));
+		// HasExited can throw Win32Exception on a stale handle.
+		bool genAlive = false;
+		if (localServerProcess != null)
+		{
+			try { genAlive = !localServerProcess.HasExited; }
+			catch (Exception) { genAlive = false; }
+		}
+		int probePort = ((genAlive && _managedLocalPort > 0) ? _managedLocalPort : (publicGatewayPort + 1));
 		JsonArray messages = new JsonArray
 		{
 			new JsonObject
@@ -3809,7 +3855,14 @@ public sealed class FluxMuxRuntimeService
 	public async Task<LocalGenerationTimingResult> TimeLocalPromptReadingAsync(int publicGatewayPort, string model, CancellationToken cancellationToken = default(CancellationToken))
 	{
 		Process localServerProcess = _localServerProcess;
-		int probePort = ((localServerProcess != null && !localServerProcess.HasExited && _managedLocalPort > 0) ? _managedLocalPort : (publicGatewayPort + 1));
+		// HasExited can throw Win32Exception on a stale handle.
+		bool prAlive = false;
+		if (localServerProcess != null)
+		{
+			try { prAlive = !localServerProcess.HasExited; }
+			catch (Exception) { prAlive = false; }
+		}
+		int probePort = ((prAlive && _managedLocalPort > 0) ? _managedLocalPort : (publicGatewayPort + 1));
 		JsonArray messages = new JsonArray
 		{
 			new JsonObject
@@ -4055,7 +4108,14 @@ public sealed class FluxMuxRuntimeService
 		try
 		{
 			var process = _localServerProcess;
-			if (process is null || process.HasExited)
+			// HasExited can throw Win32Exception on a stale handle.
+			bool wdHasExited = true;
+			if (process != null)
+			{
+				try { wdHasExited = process.HasExited; }
+				catch (Exception) { wdHasExited = true; }
+			}
+			if (process is null || wdHasExited)
 			{
 				return;
 			}
@@ -4704,6 +4764,13 @@ public sealed class FluxMuxRuntimeService
 						Details = detail
 					};
 				}
+				// Wait for the GPU driver to reclaim VRAM from the previous engine before
+				// launching the new one. Without this, a Basalt launch after a llama-server
+				// stop (or vice versa) can fail with a CUDA OOM because the VRAM hasn't been
+				// released yet. (12 Jan: switch benchmark failed when transitioning between
+				// llama-server and Basalt profiles; same issue affects manual model switches.)
+				progressReporter?.Invoke("Waiting for VRAM to be reclaimed...");
+				await WaitForVramToFreeAsync(timeoutMs: 30000);
 			}
 			return null;
 		});
@@ -5008,12 +5075,17 @@ public sealed class FluxMuxRuntimeService
 				}
 
 				ClearLocalRuntimeState("local-exited-during-startup");
-				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "failed", engineName + " exited during startup.", GetGatewayPid());
+				// A missing REQUIRED file (e.g. a MoE model's expert-routing profile) is permanent:
+				// retrying cannot make the file appear. Tell the user exactly which file is missing
+				// and how to obtain it, instead of just dumping the raw engine output.
+				string missingFileNote = LocalLaunchStartupRetry.DescribeMissingRequiredFile(_lastLocalStderrTail);
+				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "failed", engineName + " exited during startup." + (missingFileNote.Length > 0 ? " " + missingFileNote : string.Empty), GetGatewayPid());
 				return new RuntimeActionResult
 				{
 					IsSuccess = false,
-					Status = "Local launch failed",
-					Details = engineName + " exited during startup." + (string.IsNullOrWhiteSpace(_lastLocalStderrTail) ? string.Empty : (" Last " + engineName + " output: " + _lastLocalStderrTail))
+					Status = missingFileNote.Length > 0 ? "Local launch failed: missing required file" : "Local launch failed",
+					Details = (missingFileNote.Length > 0 ? missingFileNote + Environment.NewLine + Environment.NewLine : string.Empty) +
+						engineName + " exited during startup." + (string.IsNullOrWhiteSpace(_lastLocalStderrTail) ? string.Empty : (Environment.NewLine + "Last " + engineName + " output: " + _lastLocalStderrTail))
 				};
 			}
 			if (await IsLlamaEndpointReadyAsync(localBackendPort, launchToken))
@@ -6622,6 +6694,23 @@ public sealed class FluxMuxRuntimeService
 		// Poll nvidia-smi for free VRAM. If nvidia-smi is unavailable, fall back to a
 		// fixed short delay (the driver usually reclaims VRAM within 2-3 seconds).
 		bool usedNvidiaSmi = false;
+		// Read total VRAM once so the threshold is GPU-aware (not hardcoded).
+		double totalGiB = 0;
+		try
+		{
+			if (LocalGpuVramSample.TryRead(out _, out double total, out _))
+			{
+				totalGiB = total;
+			}
+		}
+		catch
+		{
+			// Best-effort; fall through to the heuristic threshold.
+		}
+		// Consider VRAM "freed" when at least 80% of total is free (i.e. < 20% in use).
+		// This is a heuristic — the exact threshold depends on the GPU and other processes.
+		// If total VRAM couldn't be read, fall back to 20 GB (works for most GPUs).
+		int freeThresholdMib = totalGiB > 0 ? (int)(totalGiB * 1024 * 0.8) : 20000;
 		while (DateTime.UtcNow < deadline)
 		{
 			try
@@ -6643,9 +6732,7 @@ public sealed class FluxMuxRuntimeService
 				if (int.TryParse(output.Split('\n')[0].Trim(), out int freeMib))
 				{
 					usedNvidiaSmi = true;
-					// Consider VRAM "freed" when at least 80% of total is free (i.e. < 20% in use).
-					// This is a heuristic — the exact threshold depends on the GPU and other processes.
-					if (freeMib > 20000) // ~20 GB free is enough for most models
+					if (freeMib >= freeThresholdMib)
 					{
 						return;
 					}
@@ -11150,12 +11237,29 @@ public sealed class FluxMuxRuntimeService
 				return 0;
 			}
 			Process? localServerProcess = _localServerProcess;
-			if (localServerProcess != null && !localServerProcess.HasExited && localServerProcess.Id == localPid)
+			// HasExited and Id can throw Win32Exception on a stale handle.
+			bool trackedAlive = false;
+			int trackedPid = 0;
+			if (localServerProcess != null)
+			{
+				try { trackedAlive = !localServerProcess.HasExited; }
+				catch (Exception) { trackedAlive = false; }
+				if (trackedAlive)
+				{
+					try { trackedPid = localServerProcess.Id; }
+					catch (Exception) { trackedAlive = false; }
+				}
+			}
+			if (trackedAlive && trackedPid == localPid)
 			{
 				return 0;
 			}
 			Process processById = Process.GetProcessById(localPid);
-			if (processById.HasExited || !IsLikelyManagedLlamaProcess(processById))
+			// HasExited can throw Win32Exception on a stale handle.
+			bool staleHasExited;
+			try { staleHasExited = processById.HasExited; }
+			catch (Exception) { staleHasExited = true; }
+			if (staleHasExited || !IsLikelyManagedLlamaProcess(processById))
 			{
 				return 0;
 			}
@@ -11242,7 +11346,17 @@ public sealed class FluxMuxRuntimeService
 				{
 					try
 					{
-						if (process.HasExited || !seen.Add(process.Id))
+						// HasExited and Id can throw Win32Exception on a stale handle.
+						bool basaltHasExited;
+						int basaltPid = 0;
+						try { basaltHasExited = process.HasExited; }
+						catch (Exception) { basaltHasExited = true; }
+						if (!basaltHasExited)
+						{
+							try { basaltPid = process.Id; }
+							catch (Exception) { basaltHasExited = true; basaltPid = 0; }
+						}
+						if (basaltHasExited || !seen.Add(basaltPid))
 						{
 							continue;
 						}
@@ -11250,14 +11364,21 @@ public sealed class FluxMuxRuntimeService
 						// unrelated python process (e.g. the user's own scripts).
 						if (name.Equals("python", StringComparison.OrdinalIgnoreCase))
 						{
-							string cmd = SafeGetCommandLine(process.Id);
+							int procId;
+							try { procId = process.Id; }
+							catch (Exception) { procId = 0; }
+							string cmd = procId > 0 ? SafeGetCommandLine(procId) : null;
 							if (string.IsNullOrEmpty(cmd) ||
 								!cmd.Contains("serve.server", StringComparison.OrdinalIgnoreCase))
 							{
 								continue;
 							}
 						}
-						if (!process.HasExited)
+						// HasExited can throw Win32Exception on a stale handle.
+						bool killHasExited;
+						try { killHasExited = process.HasExited; }
+						catch (Exception) { killHasExited = true; }
+						if (!killHasExited)
 						{
 							KillProcessTree(process);
 							killedAny = true;
@@ -11393,7 +11514,11 @@ public sealed class FluxMuxRuntimeService
 			{
 				try
 				{
-					if (!toKill[i].HasExited)
+					// HasExited can throw Win32Exception on a stale handle.
+					bool childHasExited;
+					try { childHasExited = toKill[i].HasExited; }
+					catch (Exception) { childHasExited = true; }
+					if (!childHasExited)
 					{
 						toKill[i].Kill(entireProcessTree: true);
 					}
@@ -11443,7 +11568,11 @@ public sealed class FluxMuxRuntimeService
 				try
 				{
 					Process processById = Process.GetProcessById(result);
-					if (processById.HasExited || !IsLikelyManagedLlamaProcess(processById))
+					// HasExited can throw Win32Exception on a stale handle.
+					bool ownerHasExited;
+					try { ownerHasExited = processById.HasExited; }
+					catch (Exception) { ownerHasExited = true; }
+					if (ownerHasExited || !IsLikelyManagedLlamaProcess(processById))
 					{
 						continue;
 					}
@@ -11492,7 +11621,11 @@ public sealed class FluxMuxRuntimeService
 				try
 				{
 					Process processById = Process.GetProcessById(result);
-					if (processById.HasExited)
+					// HasExited can throw Win32Exception on a stale handle.
+					bool getHasExited;
+					try { getHasExited = processById.HasExited; }
+					catch (Exception) { getHasExited = true; }
+					if (getHasExited)
 					{
 						continue;
 					}
