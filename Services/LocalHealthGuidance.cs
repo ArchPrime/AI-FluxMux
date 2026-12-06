@@ -34,7 +34,7 @@ public static class LocalHealthGuidance
     }
 
     /// <summary>
-    /// One-line profile-panel status. Raw llama-server tails stay in Diagnostics.
+    /// One-line profile-panel status. Raw engine tails stay in Diagnostics.
     /// </summary>
     public static string FormatProfilePanelWarning(string? details)
     {
@@ -51,20 +51,50 @@ public static class LocalHealthGuidance
 
         if (text.Contains("exited during startup", StringComparison.OrdinalIgnoreCase))
         {
-            return "llama-server exited during startup. Open Diagnostics for Last llama-server output.";
+            // Extract the engine name from the details (e.g. "Basalt exited during startup"
+            // or "llama-server exited during startup") instead of hardcoding it.
+            string engineName = ExtractEngineName(text, "exited during startup");
+            return engineName + " exited during startup. Open Diagnostics for Last " + engineName + " output.";
         }
 
-        var lastOutputAt = text.IndexOf("Last llama-server output:", StringComparison.OrdinalIgnoreCase);
-        if (lastOutputAt > 0)
+        // Look for "Last <engine> output:" in the text. The engine name varies (llama-server,
+        // Basalt), so find the pattern generically.
+        var lastOutputMatch = System.Text.RegularExpressions.Regex.Match(text, @"Last (\S+) output:");
+        if (lastOutputMatch.Success)
         {
+            string engineName = lastOutputMatch.Groups[1].Value;
+            int lastOutputAt = lastOutputMatch.Index;
             var prefix = text[..lastOutputAt].Trim();
             if (prefix.Length > 0)
             {
-                return TrimStatus(prefix + " Open Diagnostics for Last llama-server output.");
+                return TrimStatus(prefix + " Open Diagnostics for Last " + engineName + " output.");
             }
         }
 
         return TrimStatus(text);
+    }
+
+    /// <summary>
+    /// Extracts the engine name from text like "Basalt exited during startup" or
+    /// "llama-server exited during startup." Returns "engine" if the name cannot be determined.
+    /// </summary>
+    private static string ExtractEngineName(string text, string marker)
+    {
+        int idx = text.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (idx <= 0)
+        {
+            return "engine";
+        }
+        string prefix = text[..idx].Trim();
+        // The engine name is the last word(s) before the marker. Take up to 2 words to handle
+        // "llama-server" (hyphenated) and "Basalt."
+        var parts = prefix.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0)
+        {
+            return "engine";
+        }
+        int start = Math.Max(0, parts.Length - 2);
+        return string.Join(" ", parts[start..]);
     }
 
     private static string CollapseWhitespace(string? details)

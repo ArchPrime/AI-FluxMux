@@ -18846,9 +18846,9 @@ public partial class MainViewModel : ViewModelBase
     private string BuildActiveLocalStartingTelemetry(RouteSlotViewModel slot)
     {
         var estimateMs = _runtimeService.GetLocalLaunchEstimateMs(slot.LocalModel, slot.LocalVariant);
-        return estimateMs > 0
-            ? $"Starting llama-server \u00b7 cold load ~{FormatFriendlyDurationMs(estimateMs)}"
-            : "Starting llama-server…";
+        string engineName = slot.LocalModel.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase) ? "Basalt" : "llama-server"; return estimateMs > 0
+            ? $"Starting {engineName} \u00b7 cold load ~{FormatFriendlyDurationMs(estimateMs)}"
+            : $"Starting {engineName}…";
     }
 
     private string BuildActiveCloudQuickSelectTelemetry(RouteSlotViewModel slot)
