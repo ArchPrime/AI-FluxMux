@@ -4639,7 +4639,10 @@ public sealed class FluxMuxRuntimeService
 				return gateway;
 			}
 			progressReporter?.Invoke("AI-FluxMux is checking the previous " + engineName);
-			int stoppedLeftover = StopStaleManagedLocalFromRuntimeState(clearStateIfStopped: true);
+			// Stop any currently-running local model before launching. If the tracked process
+			// is alive and is a DIFFERENT model than the one being launched, it must be stopped
+			// first so its RAM/VRAM is freed. If it is the SAME model, it is kept (reused).
+			int stoppedLeftover = StopStaleManagedLocalFromRuntimeState(clearStateIfStopped: true, targetModel: selectedLocalModel);
 			stoppedPrevious = stoppedLeftover > 0;
 			// Also kill any process on the target port that is NOT in the runtime state.
 			// A stuck llama-server process (e.g., from a previous failed launch) might still
@@ -11263,7 +11266,7 @@ public sealed class FluxMuxRuntimeService
 		}
 	}
 
-	private int StopStaleManagedLocalFromRuntimeState(bool clearStateIfStopped)
+	private int StopStaleManagedLocalFromRuntimeState(bool clearStateIfStopped, string? targetModel = null)
 	{
 		try
 		{
@@ -11295,9 +11298,20 @@ public sealed class FluxMuxRuntimeService
 					catch (Exception) { trackedAlive = false; }
 				}
 			}
+			// If the tracked process is alive and matches the PID in the runtime state, it is
+			// the currently-running local model. Only skip stopping it if it is the SAME model
+			// as the one being launched. If a DIFFERENT model is being launched, the current
+			// model must be stopped first so its RAM/VRAM is freed (otherwise the new model
+			// cannot load, or loads in a degraded mode).
 			if (trackedAlive && trackedPid == localPid)
 			{
-				return 0;
+				string runningModelPath = GetString(root, "local_model_path");
+				string runningModelName = Path.GetFileName(runningModelPath);
+				string targetModelName = Path.GetFileName(targetModel ?? string.Empty);
+				if (targetModelName.Length > 0 && runningModelName.Equals(targetModelName, StringComparison.OrdinalIgnoreCase))
+				{
+					return 0;
+				}
 			}
 			Process processById = Process.GetProcessById(localPid);
 			// HasExited can throw Win32Exception on a stale handle.
