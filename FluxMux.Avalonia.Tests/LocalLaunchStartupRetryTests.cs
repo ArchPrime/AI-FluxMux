@@ -74,6 +74,13 @@ public sealed class LocalLaunchStartupRetryTests
     [InlineData("[server] error: expert profile not found: C:\\AI_Workbench\\data\\profiles\\qwen4exp-40x256.prof; ship data/profiles with the engine")]
     [InlineData("failed to open 'missing.gguf': no such file")]
     [InlineData("error: file not found: /models/mmproj.gguf")]
+    // Different engines and different kinds of missing dependency — the classifier must be
+    // generic, not tied to one model or one engine's phrasing.
+    [InlineData("llama-server: failed to open model file '/home/user/models/model.gguf'")]
+    [InlineData("gguf_init_from_file: failed to open file: /data/models/llama-3-8b.gguf")]
+    [InlineData("error: cannot find the file 'C:\\models\\projector.safetensors'")]
+    [InlineData("No such file or directory: /etc/basalt/config.json")]
+    [InlineData("error: failed to open C:\\Users\\me\\models\\weights.bin")]
     public void LooksMissingRequiredFile_matches_a_missing_dependency(string stderr)
     {
         Assert.True(LocalLaunchStartupRetry.LooksMissingRequiredFile(stderr));
@@ -82,6 +89,8 @@ public sealed class LocalLaunchStartupRetryTests
     [Theory]
     [InlineData("CUDA error: out of memory")]
     [InlineData("error: unknown argument --not-a-flag")]
+    [InlineData("ggml_backend_cuda: failed to allocate")]
+    [InlineData("[server] ready http://127.0.0.1:5002/v1")]
     [InlineData("")]
     [InlineData(null)]
     public void LooksMissingRequiredFile_ignores_non_missing_failures(string? stderr)
@@ -89,19 +98,45 @@ public sealed class LocalLaunchStartupRetryTests
         Assert.False(LocalLaunchStartupRetry.LooksMissingRequiredFile(stderr));
     }
 
-    [Fact]
-    public void ExtractMissingFilePath_pulls_the_named_path()
+    [Theory]
+    // Windows absolute path (the Basalt expert-profile case).
+    [InlineData("[server] error: expert profile not found: C:\\AI_Workbench\\data\\profiles\\qwen4exp-40x256.prof; ship data/profiles", @"C:\AI_Workbench\data\profiles\qwen4exp-40x256.prof")]
+    // POSIX absolute path (llama-server / Linux).
+    [InlineData("llama-server: failed to open model file '/home/user/models/model.gguf'", "/home/user/models/model.gguf")]
+    // Quoted path.
+    [InlineData("error: failed to open 'C:\\models\\weights.bin'", @"C:\models\weights.bin")]
+    // Relative path.
+    [InlineData("error: file not found: models/mmproj.gguf", "models/mmproj.gguf")]
+    public void ExtractMissingFilePath_pulls_the_named_path(string stderr, string expected)
     {
-        string tail = "[server] error: expert profile not found: C:\\AI_Workbench\\data\\profiles\\qwen4exp-40x256.prof; ship data/profiles with the engine (or pass --mmap-experts)";
-        Assert.Equal(@"C:\AI_Workbench\data\profiles\qwen4exp-40x256.prof", LocalLaunchStartupRetry.ExtractMissingFilePath(tail));
+        Assert.Equal(expected, LocalLaunchStartupRetry.ExtractMissingFilePath(stderr));
     }
 
     [Fact]
-    public void DescribeMissingRequiredFile_names_the_file_and_says_it_is_permanent()
+    public void ExtractMissingFilePath_is_empty_when_no_path_is_named()
     {
-        string tail = "[server] error: expert profile not found: C:\\AI_Workbench\\data\\profiles\\qwen4exp-40x256.prof; ship data/profiles with the engine";
-        string note = LocalLaunchStartupRetry.DescribeMissingRequiredFile(tail);
-        Assert.Contains(@"C:\AI_Workbench\data\profiles\qwen4exp-40x256.prof", note);
+        // A missing-file error that does not name a path (e.g. a bare "no such file").
+        Assert.Equal(string.Empty, LocalLaunchStartupRetry.ExtractMissingFilePath("error: no such file"));
+    }
+
+    [Theory]
+    [InlineData("[server] error: expert profile not found: C:\\AI_Workbench\\data\\profiles\\qwen4exp-40x256.prof; ship data/profiles with the engine")]
+    [InlineData("llama-server: failed to open model file '/home/user/models/model.gguf'")]
+    public void DescribeMissingRequiredFile_names_the_file_and_says_it_is_permanent(string stderr)
+    {
+        string note = LocalLaunchStartupRetry.DescribeMissingRequiredFile(stderr);
+        Assert.Contains("A required file is missing", note);
+        Assert.Contains("retrying will not help", note);
+        // The named path must appear in the note.
+        string path = LocalLaunchStartupRetry.ExtractMissingFilePath(stderr);
+        Assert.Contains(path, note);
+    }
+
+    [Fact]
+    public void DescribeMissingRequiredFile_falls_back_to_generic_when_no_path_is_named()
+    {
+        string note = LocalLaunchStartupRetry.DescribeMissingRequiredFile("error: no such file");
+        Assert.Contains("a required file", note);
         Assert.Contains("retrying will not help", note);
     }
 

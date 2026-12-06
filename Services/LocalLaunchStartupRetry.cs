@@ -82,8 +82,10 @@ public static class LocalLaunchStartupRetry
 
     /// <summary>
     /// Extracts the path of the missing file the engine named, when it can be found in the
-    /// output. The engine phrases it as "... not found: &lt;path&gt;" (e.g. an expert profile).
-    /// Returns an empty string when no path can be determined.
+    /// output. Engines phrase it variously: "... not found: &lt;path&gt;", "failed to open
+    /// '&lt;path&gt;'", "failed to open model file '&lt;path&gt;'". Handles Windows absolute
+    /// paths, POSIX paths, relative paths, and quoted paths. Returns an empty string when no
+    /// path can be determined.
     /// </summary>
     public static string ExtractMissingFilePath(string? stderr)
     {
@@ -97,25 +99,7 @@ public static class LocalLaunchStartupRetry
             }
 
             string rest = text[(idx + marker.Length)..].Trim();
-            // The path runs to the first ';', '(', or whitespace that is not part of a Windows
-            // path (a drive letter colon is fine; we stop at the first non-path separator).
-            int end = rest.Length;
-            for (int i = 0; i < rest.Length; i++)
-            {
-                char c = rest[i];
-                if (c == ';' || c == '(' || c == ')' || c == '"' || c == '\'' || c == ',' || c == '\r' || c == '\n')
-                {
-                    end = i;
-                    break;
-                }
-                if (c == ' ' && i > 0 && rest[i - 1] != '\\')
-                {
-                    end = i;
-                    break;
-                }
-            }
-
-            string path = rest[..end].Trim();
+            string path = ExtractPathFromRest(rest);
             if (path.Length > 0)
             {
                 return path;
@@ -123,6 +107,147 @@ public static class LocalLaunchStartupRetry
         }
 
         return string.Empty;
+    }
+
+    /// <summary>
+    /// Given the text immediately after a "not found: " / "failed to open " marker, extracts
+    /// the file path. Handles:
+    ///   - quoted paths: 'C:\models\weights.bin' or "/home/user/model.gguf"
+    ///   - unquoted Windows paths: C:\AI_Workbench\data\profiles\x.prof; ship ...
+    ///   - unquoted POSIX paths: /home/user/models/model.gguf
+    ///   - relative paths: models/mmproj.gguf
+    ///   - paths preceded by a descriptor: "failed to open model file '/home/...'"
+    /// Stops at the first character that cannot be part of a path (semicolon, comma, newline,
+    /// or — for unquoted paths — whitespace or a closing quote/paren).
+    /// </summary>
+    private static string ExtractPathFromRest(string rest)
+    {
+        if (rest.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        // Quoted path: the path runs to the matching closing quote.
+        char first = rest[0];
+        if (first == '\'' || first == '"')
+        {
+            int close = rest.IndexOf(first, 1);
+            if (close > 0)
+            {
+                return rest[1..close];
+            }
+            // No closing quote; take the rest.
+            return rest[1..];
+        }
+
+        // Unquoted: if the first token looks like a path (starts with /, \, a drive letter,
+        // or is a relative path like "models/mmproj.gguf"), extract it. Otherwise, the marker
+        // may be followed by a descriptor word (e.g. "model file") before the actual path —
+        // scan forward for a quoted path or a path-like token.
+        if (LooksLikePathStart(rest))
+        {
+            return ExtractUnquotedPath(rest);
+        }
+
+        // Scan forward for a quoted path or a path-like token.
+        for (int i = 0; i < rest.Length; i++)
+        {
+            char c = rest[i];
+            if (c == '\'' || c == '"')
+            {
+                int close = rest.IndexOf(c, i + 1);
+                if (close > i + 1)
+                {
+                    string candidate = rest[(i + 1)..close];
+                    if (LooksLikePath(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+            // A path-like token starting at a word boundary.
+            if ((c == '/' || c == '\\' || (char.IsLetter(c) && i + 1 < rest.Length && rest[i + 1] == ':'))
+                && (i == 0 || rest[i - 1] == ' '))
+            {
+                string candidate = ExtractUnquotedPath(rest[i..]);
+                if (LooksLikePath(candidate))
+                {
+                    return candidate;
+                }
+            }
+        }
+
+        return string.Empty;
+    }
+
+    /// <summary>True when the text starts like a file path (POSIX /, Windows \, a drive letter,
+    /// or a relative path containing a separator like "models/mmproj.gguf").</summary>
+    private static bool LooksLikePathStart(string text)
+    {
+        if (text.Length == 0)
+        {
+            return false;
+        }
+        char c = text[0];
+        if (c == '/' || c == '\\')
+        {
+            return true;
+        }
+        // Drive letter: "C:" or "C:\"
+        if (char.IsLetter(c) && text.Length > 1 && text[1] == ':')
+        {
+            return true;
+        }
+        // Relative path: the first token (up to whitespace or a non-path char) contains a
+        // separator. A bare word like "model" does not; "models/mmproj.gguf" does.
+        int end = 0;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char ch = text[i];
+            if (ch == ' ' || ch == ';' || ch == ',' || ch == '\r' || ch == '\n' || ch == ')' || ch == '\'' || ch == '"')
+            {
+                end = i;
+                break;
+            }
+            end = i + 1;
+        }
+        string token = text[..end];
+        return token.Contains('/') || token.Contains('\\');
+    }
+
+    /// <summary>True when the text looks like a file path (contains a separator or a drive letter).</summary>
+    private static bool LooksLikePath(string text)
+    {
+        if (text.Length == 0)
+        {
+            return false;
+        }
+        return text.Contains('/') || text.Contains('\\') || (text.Length > 1 && text[1] == ':');
+    }
+
+    /// <summary>Extracts an unquoted path from the start of the text, stopping at the first
+    /// character that cannot be part of a path.</summary>
+    private static string ExtractUnquotedPath(string rest)
+    {
+        int end = rest.Length;
+        for (int i = 0; i < rest.Length; i++)
+        {
+            char c = rest[i];
+            // Semicolon, comma, newline, and closing paren/quote are never part of a path.
+            if (c == ';' || c == ',' || c == '\r' || c == '\n' || c == ')' || c == '\'' || c == '"')
+            {
+                end = i;
+                break;
+            }
+            // Whitespace ends an unquoted path (but not a backslash-escaped Windows separator).
+            if (c == ' ' && i > 0 && rest[i - 1] != '\\')
+            {
+                end = i;
+                break;
+            }
+        }
+
+        return rest[..end].Trim();
     }
 
     /// <summary>
