@@ -587,17 +587,6 @@ namespace FluxMux.Avalonia.Services
 			// a handful of concurrent slots, so default to 4. Users who want more parallel
 			// conversations can raise it via the profile's BasaltMaxRunning key.
 			int maxRunning = ReadInt(profile, "BasaltMaxRunning", fallback: 4);
-			// expert-cache: how many expert blobs to keep resident in VRAM. When mmap-experts
-			// is on, the engine needs an explicit size (the "auto" mode can fail with
-			// "needs the profile-filled VRAM expert tier" on some MoE builds). Default to 256,
-			// which the engine's own error message suggests as a starting point. Users can
-			// lower it if they get "ExpertCache: N slots ... but only X GiB of VRAM is free."
-			int expertCache = ReadInt(profile, "BasaltExpertCache", fallback: 256);
-			// ple-io: where the per-layer n-gram table is read from. "ram" (default for large
-			// MoE models) locks the table into system RAM at startup for faster lookups;
-			// "direct" reads it from SSD on demand (slower, less RAM). The Qwen4 docs recommend
-			// "ram" for a 32 GB card. Users can override via the profile's BasaltPleIo key.
-			string pleIo = ReadString(profile, "BasaltPleIo", fallback: "ram");
 
 			// YaRN context extension: the profile's "Extend context into RAM" checkbox sets
 			// LocalRopeScaling="yarn" and LocalRopeScale=<factor>. For llama-server these are
@@ -673,8 +662,7 @@ namespace FluxMux.Avalonia.Services
 				{
 					["resident-experts"] = residentExperts,
 					["mmap-experts"] = mmapExperts,
-					["max-running"] = maxRunning,
-					["ple-io"] = pleIo
+					["max-running"] = maxRunning
 				},
 				["server"] = new JsonObject
 				{
@@ -688,14 +676,6 @@ namespace FluxMux.Avalonia.Services
 			{
 				var engineConfig = (JsonObject)config["engine"]!;
 				engineConfig["expert-profile"] = expertProfilePath;
-			}
-			// When mmap-experts is on, pass an explicit expert-cache size. The "auto" mode can
-			// fail with "needs the profile-filled VRAM expert tier" on some MoE builds; an
-			// explicit size lets the engine size the tier deterministically.
-			if (mmapExperts && expertCache > 0)
-			{
-				var engineConfig = (JsonObject)config["engine"]!;
-				engineConfig["expert-cache"] = expertCache;
 			}
 			File.WriteAllText(configPath, config.ToJsonString());
 
