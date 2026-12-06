@@ -5173,8 +5173,8 @@ public sealed class FluxMuxRuntimeService
 						// definitive failure (e.g. "needs the profile-filled VRAM expert tier"
 						// which means the model needs mmap-experts). If found, set the retry
 						// flag and tell the user to retry with mmap-experts.
-						string engineLog = ReadLocalEngineLog();
-						if (useBasalt && LocalLaunchStartupRetry.LooksNeedsMmapExperts(engineLog) && _basaltMmapRetryModel != selectedLocalModel)
+						string engineLogFor503 = ReadLocalEngineLog();
+						if (useBasalt && LocalLaunchStartupRetry.LooksNeedsMmapExperts(engineLogFor503) && _basaltMmapRetryModel != selectedLocalModel)
 						{
 							_basaltMmapRetryModel = selectedLocalModel;
 							ClearLocalRuntimeState("local-needs-mmap-experts");
@@ -5184,7 +5184,7 @@ public sealed class FluxMuxRuntimeService
 							{
 								IsSuccess = false,
 								Status = "Local launch failed: retry with mmap-experts",
-								Details = mmapNote + Environment.NewLine + Environment.NewLine + "The engine reported: " + ExtractEngineErrorLine(engineLog)
+								Details = mmapNote + Environment.NewLine + Environment.NewLine + "The engine reported: " + ExtractEngineErrorLine(engineLogFor503)
 							};
 						}
 							WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "warming", $"{engineName} is responding on the daemon port; the public endpoint has been failing for over 30 seconds.");
