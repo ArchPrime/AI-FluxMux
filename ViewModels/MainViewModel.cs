@@ -974,8 +974,12 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     public partial string BasaltKvCache { get; set; } = "int8";
 
+    // Resident experts: the low-RAM mode that keeps a subset of routed experts on the card.
+    // Requires an expert profile file (data/profiles or --expert-profile). Most Basalt models
+    // are self-contained and do NOT ship a profile, so this is off by default. Enable it only
+    // when you have a profile and want the low-RAM resident mode.
     [ObservableProperty]
-    public partial bool BasaltResidentExperts { get; set; } = true;
+    public partial bool BasaltResidentExperts { get; set; } = false;
 
     // DSpark drafter (speculative decoding). On by default in Basalt — this is what gives the
     // 300-600 tok/s. Turning it off drops to ~30-50 tok/s.
