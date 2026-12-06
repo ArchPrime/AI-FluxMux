@@ -686,13 +686,6 @@ public sealed class FluxMuxRuntimeService
 
 	private string _lastLocalStderrTail = string.Empty;
 
-	// Set when a Basalt launch fails with "needs the profile-filled VRAM expert tier" /
-	// "use --resident-experts or --mmap-experts". On the next launch of the same model, the
-	// profile's BasaltMmapExperts is forced to true (with an explicit expert-cache size) so
-	// the engine can size the expert tier. Cleared after one retry so a persistent failure
-	// is not masked.
-	private string _basaltMmapRetryModel = string.Empty;
-
 	private string _lastCloudProxyTail = string.Empty;
 
 	private bool _hasUnmanagedLocalEndpoint;
@@ -4498,7 +4491,7 @@ public sealed class FluxMuxRuntimeService
 		}
 	}
 
-	public async Task<RuntimeActionResult> LaunchLocalAsync(string selectedLocalModel, string selectedVariant, string modelDirectory, int port, bool localVisionEnabled, string localVisionProjectorPath, int localVisionMaxImageEdge, CancellationToken cancellationToken = default(CancellationToken), Action<string>? progressReporter = null, bool recordLastLaunched = true, bool interactiveLaunch = false)
+	public async Task<RuntimeActionResult> LaunchLocalAsync(string selectedLocalModel, string selectedVariant, string modelDirectory, int port, bool localVisionEnabled, string localVisionProjectorPath, int localVisionMaxImageEdge, CancellationToken cancellationToken = default(CancellationToken), Action<string>? progressReporter = null, bool recordLastLaunched = true, bool interactiveLaunch = false, bool forceMmapExperts = false)
 	{
 		JsonObject root = LoadJsonCached(_configPath);
 		int localBackendPort = port + 1;
@@ -4796,14 +4789,14 @@ public sealed class FluxMuxRuntimeService
 		string helpText = useBasalt ? string.Empty : GetLlamaHelpText(serverPath);
 		_lastLocalStderrTail = string.Empty;
 		JsonObject profile = (ResolveLocalProfile(root, selectedLocalModel, selectedVariant).DeepClone() as JsonObject) ?? new JsonObject();
-		// If the previous launch of this model failed with "needs the profile-filled VRAM
-		// expert tier" / "use --resident-experts or --mmap-experts", force mmap-experts on
-		// (with an explicit expert-cache size) so the engine can size the expert tier. This
-		// is a one-shot retry: the flag is cleared below so a persistent failure is not masked.
-		if (useBasalt && selectedLocalModel == _basaltMmapRetryModel)
+		// If the engine reported that this model needs mmap-experts (some MoE builds fail in
+		// the default expert-cache mode with "needs the profile-filled VRAM expert tier"),
+		// force mmap-experts on (with an explicit expert-cache size) so the engine can size
+		// the expert tier. This is passed in via the forceMmapExperts parameter when the
+		// launch is re-invoked after the detection fires.
+		if (useBasalt && forceMmapExperts)
 		{
 			profile["BasaltMmapExperts"] = true;
-			_basaltMmapRetryModel = string.Empty;
 		}
 		ApplyRecommendedAutoLaunchSettings(profile, modelPath, selectedVariant);
 		_managedLocalReasoning = GetString(profile, "LocalReasoning");
@@ -5171,21 +5164,21 @@ public sealed class FluxMuxRuntimeService
 						// profile-filled VRAM expert tier" which means the model needs
 						// mmap-experts). Do this on the first 503, not after 30 seconds,
 						// because the engine log shows the error immediately.
-						if (publicProbeFailCount == 1 && useBasalt && _basaltMmapRetryModel != selectedLocalModel)
+						if (publicProbeFailCount == 1 && useBasalt && !forceMmapExperts)
 						{
 							string engineLogFor503 = ReadLocalEngineLog();
 							if (LocalLaunchStartupRetry.LooksNeedsMmapExperts(engineLogFor503))
 							{
-								_basaltMmapRetryModel = selectedLocalModel;
+								// The model needs mmap-experts to run. Stop the current process
+								// and re-launch with mmap-experts forced on. This is a one-shot
+								// retry: the re-invocation passes forceMmapExperts=true, so this
+								// block does not fire again (the guard above checks !forceMmapExperts).
+								LogLaunchMonitor("engine needs mmap-experts; stopping process and re-launching with mmap-experts");
+								string mmapNote = "This model needs mmap-experts to run on this machine. AI-FluxMux is retrying with that setting.";
+								progressReporter?.Invoke(mmapNote);
+								try { process.Kill(entireProcessTree: true); } catch (Exception) { }
 								ClearLocalRuntimeState("local-needs-mmap-experts");
-								string mmapNote = "This model needs mmap-experts to run on this machine. AI-FluxMux will retry with that setting on the next launch.";
-								WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "failed", mmapNote, GetGatewayPid());
-								return new RuntimeActionResult
-								{
-									IsSuccess = false,
-									Status = "Local launch failed: retry with mmap-experts",
-									Details = mmapNote + Environment.NewLine + Environment.NewLine + "The engine reported: " + ExtractEngineErrorLine(engineLogFor503)
-								};
+								return await LaunchLocalAsync(selectedLocalModel, selectedVariant, modelDirectory, port, localVisionEnabled, localVisionProjectorPath, localVisionMaxImageEdge, cancellationToken, progressReporter, recordLastLaunched, interactiveLaunch, forceMmapExperts: true);
 							}
 						}
 
@@ -5217,24 +5210,6 @@ public sealed class FluxMuxRuntimeService
 					// profile): the engine's log says so. Surface the real cause and mark the
 					// launch as FAILED (not ready), so the user sees the actual problem instead
 					// of being told the model is ready and then getting a 404 when they use it.
-
-					// First, check if the engine needs mmap-experts (some MoE builds fail in
-					// the default expert-cache mode). If so, set the retry flag so the next
-					// launch forces mmap-experts on, and tell the user to retry.
-					string engineLog = ReadLocalEngineLog();
-					if (useBasalt && LocalLaunchStartupRetry.LooksNeedsMmapExperts(engineLog) && _basaltMmapRetryModel != selectedLocalModel)
-					{
-						_basaltMmapRetryModel = selectedLocalModel;
-						ClearLocalRuntimeState("local-needs-mmap-experts");
-						string mmapNote = "This model needs mmap-experts to run on this machine. AI-FluxMux will retry with that setting on the next launch.";
-						WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "failed", mmapNote, GetGatewayPid());
-						return new RuntimeActionResult
-						{
-							IsSuccess = false,
-							Status = "Local launch failed: retry with mmap-experts",
-							Details = mmapNote + Environment.NewLine + Environment.NewLine + "The engine reported: " + ExtractEngineErrorLine(engineLog)
-						};
-					}
 
 					string modelLoadFailureNote = DescribeLocalModelLoadFailureFromLog();
 					if (modelLoadFailureNote.Length > 0)
