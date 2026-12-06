@@ -5168,6 +5168,25 @@ public sealed class FluxMuxRuntimeService
 						var elapsedSinceFirstFail = (DateTime.UtcNow - publicProbeFirstFailUtc).TotalSeconds;
 						if (elapsedSinceFirstFail > 30)
 						{
+						// The public endpoint has been 503-ing for over 30 seconds. Before
+						// assuming the model is just slow to load, check the engine log for a
+						// definitive failure (e.g. "needs the profile-filled VRAM expert tier"
+						// which means the model needs mmap-experts). If found, set the retry
+						// flag and tell the user to retry with mmap-experts.
+						string engineLog = ReadLocalEngineLog();
+						if (useBasalt && LocalLaunchStartupRetry.LooksNeedsMmapExperts(engineLog) && _basaltMmapRetryModel != selectedLocalModel)
+						{
+							_basaltMmapRetryModel = selectedLocalModel;
+							ClearLocalRuntimeState("local-needs-mmap-experts");
+							string mmapNote = "This model needs mmap-experts to run on this machine. AI-FluxMux will retry with that setting on the next launch.";
+							WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "failed", mmapNote, GetGatewayPid());
+							return new RuntimeActionResult
+							{
+								IsSuccess = false,
+								Status = "Local launch failed: retry with mmap-experts",
+								Details = mmapNote + Environment.NewLine + Environment.NewLine + "The engine reported: " + ExtractEngineErrorLine(engineLog)
+							};
+						}
 							WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "warming", $"{engineName} is responding on the daemon port; the public endpoint has been failing for over 30 seconds.");
 							WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "warming", probeDetails, GetGatewayPid());
 							return new RuntimeActionResult
