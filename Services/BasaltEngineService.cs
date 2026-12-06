@@ -661,12 +661,12 @@ namespace FluxMux.Avalonia.Services
 				["engine"] = new JsonObject
 				{
 					["resident-experts"] = residentExperts,
-					["mmap-experts"] = mmapExperts
+					["mmap-experts"] = mmapExperts,
+					["max-running"] = maxRunning
 				},
 				["server"] = new JsonObject
 				{
-					["port"] = port,
-					["max-running"] = maxRunning
+					["port"] = port
 				}
 			};
 			// Pass the expert profile path to the engine when resident-experts is on and a
