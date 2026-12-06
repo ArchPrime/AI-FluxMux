@@ -686,6 +686,13 @@ public sealed class FluxMuxRuntimeService
 
 	private string _lastLocalStderrTail = string.Empty;
 
+	// Set when a Basalt launch fails with "needs the profile-filled VRAM expert tier" /
+	// "use --resident-experts or --mmap-experts". On the next launch of the same model, the
+	// profile's BasaltMmapExperts is forced to true (with an explicit expert-cache size) so
+	// the engine can size the expert tier. Cleared after one retry so a persistent failure
+	// is not masked.
+	private string _basaltMmapRetryModel = string.Empty;
+
 	private string _lastCloudProxyTail = string.Empty;
 
 	private bool _hasUnmanagedLocalEndpoint;
@@ -4789,6 +4796,15 @@ public sealed class FluxMuxRuntimeService
 		string helpText = useBasalt ? string.Empty : GetLlamaHelpText(serverPath);
 		_lastLocalStderrTail = string.Empty;
 		JsonObject profile = (ResolveLocalProfile(root, selectedLocalModel, selectedVariant).DeepClone() as JsonObject) ?? new JsonObject();
+		// If the previous launch of this model failed with "needs the profile-filled VRAM
+		// expert tier" / "use --resident-experts or --mmap-experts", force mmap-experts on
+		// (with an explicit expert-cache size) so the engine can size the expert tier. This
+		// is a one-shot retry: the flag is cleared below so a persistent failure is not masked.
+		if (useBasalt && selectedLocalModel == _basaltMmapRetryModel)
+		{
+			profile["BasaltMmapExperts"] = true;
+			_basaltMmapRetryModel = string.Empty;
+		}
 		ApplyRecommendedAutoLaunchSettings(profile, modelPath, selectedVariant);
 		_managedLocalReasoning = GetString(profile, "LocalReasoning");
 		if (string.IsNullOrWhiteSpace(_managedLocalReasoning))
@@ -5178,6 +5194,25 @@ public sealed class FluxMuxRuntimeService
 					// profile): the engine's log says so. Surface the real cause and mark the
 					// launch as FAILED (not ready), so the user sees the actual problem instead
 					// of being told the model is ready and then getting a 404 when they use it.
+
+					// First, check if the engine needs mmap-experts (some MoE builds fail in
+					// the default expert-cache mode). If so, set the retry flag so the next
+					// launch forces mmap-experts on, and tell the user to retry.
+					string engineLog = ReadLocalEngineLog();
+					if (useBasalt && LocalLaunchStartupRetry.LooksNeedsMmapExperts(engineLog) && _basaltMmapRetryModel != selectedLocalModel)
+					{
+						_basaltMmapRetryModel = selectedLocalModel;
+						ClearLocalRuntimeState("local-needs-mmap-experts");
+						string mmapNote = "This model needs mmap-experts to run on this machine. AI-FluxMux will retry with that setting on the next launch.";
+						WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "failed", mmapNote, GetGatewayPid());
+						return new RuntimeActionResult
+						{
+							IsSuccess = false,
+							Status = "Local launch failed: retry with mmap-experts",
+							Details = mmapNote + Environment.NewLine + Environment.NewLine + "The engine reported: " + ExtractEngineErrorLine(engineLog)
+						};
+					}
+
 					string modelLoadFailureNote = DescribeLocalModelLoadFailureFromLog();
 					if (modelLoadFailureNote.Length > 0)
 					{
@@ -8598,6 +8633,49 @@ public sealed class FluxMuxRuntimeService
 		{
 			return string.Empty;
 		}
+	}
+
+	/// <summary>
+	/// Reads the engine's launch log (llama_server_output.log). Returns an empty string when the
+	/// log does not exist or cannot be read.
+	/// </summary>
+	private string ReadLocalEngineLog()
+	{
+		try
+		{
+			string logPath = Path.Combine(_logDirectory, "llama_server_output.log");
+			if (!File.Exists(logPath))
+			{
+				return string.Empty;
+			}
+			return File.ReadAllText(logPath);
+		}
+		catch
+		{
+			return string.Empty;
+		}
+	}
+
+	/// <summary>
+	/// Extracts the most relevant error line from the engine log (the last line containing
+	/// "error:"), for display in the failure message. Returns an empty string when no error
+	/// line is found.
+	/// </summary>
+	private string ExtractEngineErrorLine(string log)
+	{
+		if (string.IsNullOrWhiteSpace(log))
+		{
+			return string.Empty;
+		}
+		string? lastError = null;
+		foreach (string line in log.Split('\n'))
+		{
+			if (line.Contains("error:", StringComparison.OrdinalIgnoreCase))
+			{
+				lastError = line.Trim();
+			}
+		}
+		return lastError ?? string.Empty;
 	}
 
 	private string ModelTemplateTraitsPath => Path.Combine(_logDirectory, "model_template_traits.json");
