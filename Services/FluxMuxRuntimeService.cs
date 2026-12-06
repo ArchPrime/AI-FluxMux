@@ -5169,13 +5169,23 @@ public sealed class FluxMuxRuntimeService
 
 					modelLoadWaitActive = false;
 
-					WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "ready", $"{engineName} is responding on the daemon port; Port check failed.");
-					WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "ready", probeDetails, GetGatewayPid());
+					// The daemon port is up but the model never loaded, so the public endpoint
+					// returns a 404 "model not found on Local". That message is misleading when
+					// the real cause is a missing REQUIRED file (e.g. a MoE model's expert-routing
+					// profile): the engine's log says so. Surface the real cause instead of just
+					// "choose a different model".
+					string modelLoadFailureNote = DescribeLocalModelLoadFailureFromLog();
+					string probeDetailsForUser = modelLoadFailureNote.Length > 0
+						? modelLoadFailureNote + Environment.NewLine + Environment.NewLine + "The public endpoint reports the model is not loaded, which is why the launch failed: " + probeDetails
+						: probeDetails;
+
+					WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "ready", $"{engineName} is responding on the daemon port; Port check failed." + (modelLoadFailureNote.Length > 0 ? " " + modelLoadFailureNote : string.Empty));
+					WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "ready", probeDetailsForUser, GetGatewayPid());
 					return new RuntimeActionResult
 					{
 						IsSuccess = true,
 						Status = LocalLaunchStatus.BackendReady,
-						Details = engineName + " is running on the daemon port, but a short reply through Port (the public AI-FluxMux address) did not succeed. " + probeDetails
+						Details = engineName + " is running on the daemon port, but a short reply through Port (the public AI-FluxMux address) did not succeed. " + probeDetailsForUser
 					};
 				}
 				// Reset the public probe fail counter on success.
@@ -8549,6 +8559,32 @@ public sealed class FluxMuxRuntimeService
 		catch
 		{
 			// Learning is best-effort; a bad log never affects a launch or advice.
+		}
+	}
+
+	/// <summary>
+	/// Reads the engine's launch log and returns a short, user-facing note about why the model
+	/// failed to load, when the log names a missing REQUIRED file (e.g. a MoE model's
+	/// expert-routing profile). This is the case where the daemon port comes up but the model
+	/// never loads, so the public-endpoint probe returns a 404 "model not found on Local" —
+	/// which is misleading, because the real cause is the missing file. Returns an empty string
+	/// when the log does not look like a missing-file failure.
+	/// </summary>
+	private string DescribeLocalModelLoadFailureFromLog()
+	{
+		try
+		{
+			string logPath = Path.Combine(_logDirectory, "llama_server_output.log");
+			if (!File.Exists(logPath))
+			{
+				return string.Empty;
+			}
+			string log = File.ReadAllText(logPath);
+			return LocalLaunchStartupRetry.DescribeMissingRequiredFile(log);
+		}
+		catch
+		{
+			return string.Empty;
 		}
 	}
 
