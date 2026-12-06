@@ -145,4 +145,22 @@ public sealed class LocalLaunchStartupRetryTests
     {
         Assert.Equal(string.Empty, LocalLaunchStartupRetry.DescribeMissingRequiredFile("CUDA error: out of memory"));
     }
+
+    [Theory]
+    [InlineData("[server] error: verify: needs the profile-filled VRAM expert tier (the model file's profile and --expert-cache); with --expert-cache auto, no VRAM was left for it")]
+    [InlineData("[server] error: the experts need 16.9 GiB of RAM, 15.9 GiB can be pinned; use --resident-experts or --mmap-experts")]
+    public void LooksNeedsMmapExperts_matches_expert_tier_failures(string stderr)
+    {
+        Assert.True(LocalLaunchStartupRetry.LooksNeedsMmapExperts(stderr));
+    }
+
+    [Theory]
+    [InlineData("CUDA error: out of memory")]
+    [InlineData("[server] ready http://127.0.0.1:5002/v1")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void LooksNeedsMmapExperts_ignores_other_failures(string? stderr)
+    {
+        Assert.False(LocalLaunchStartupRetry.LooksNeedsMmapExperts(stderr));
+    }
 }

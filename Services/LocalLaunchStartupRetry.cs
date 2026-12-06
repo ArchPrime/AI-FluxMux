@@ -55,6 +55,30 @@ public static class LocalLaunchStartupRetry
     }
 
     /// <summary>
+    /// True when the engine reports that the model cannot run in its default expert-cache
+    /// mode and needs either --resident-experts or --mmap-experts. This happens with some
+    /// MoE builds (e.g. Qwen4 35B-A3B) whose experts need more pinned RAM than is available,
+    /// so the default "auto" expert-cache tier cannot be filled. The fix is to retry with
+    /// mmap-experts on and an explicit expert-cache size. This is detected from the engine's
+    /// own error text, not from the model name, so it applies generically.
+    /// </summary>
+    public static bool LooksNeedsMmapExperts(string? stderr)
+    {
+        var text = stderr ?? string.Empty;
+        if (text.Length == 0)
+        {
+            return false;
+        }
+
+        return ContainsAny(
+            text,
+            "use --resident-experts or --mmap-experts",
+            "needs the profile-filled vram expert tier",
+            "no vram was left for it",
+            "expert-cache auto, no vram");
+    }
+
+    /// <summary>
     /// True when the engine's startup output says a REQUIRED file is missing (a model
     /// dependency such as an expert-routing profile, a projector, or the model itself).
     /// These are permanent: retrying the same launch cannot make the file appear, so the
