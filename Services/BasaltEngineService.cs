@@ -580,6 +580,13 @@ namespace FluxMux.Avalonia.Services
 			string expertProfilePath = ReadString(profile, "BasaltExpertProfilePath");
 			int maxContext = ReadInt(profile, "OverrideContext", fallback: 262144);
 			bool specOn = ReadBool(profile, "BasaltSpec", fallback: true);
+			// max-running: the most requests that run at once. The engine's default is the
+			// model's maximum (often 64), which reserves a full-context KV slot for each —
+			// on a large-context MoE model that eats the VRAM the expert cache needs and
+			// causes "no VRAM left for the expert cache." A single-user chat app only needs
+			// a handful of concurrent slots, so default to 4. Users who want more parallel
+			// conversations can raise it via the profile's BasaltMaxRunning key.
+			int maxRunning = ReadInt(profile, "BasaltMaxRunning", fallback: 4);
 
 			// YaRN context extension: the profile's "Extend context into RAM" checkbox sets
 			// LocalRopeScaling="yarn" and LocalRopeScale=<factor>. For llama-server these are
@@ -658,7 +665,8 @@ namespace FluxMux.Avalonia.Services
 				},
 				["server"] = new JsonObject
 				{
-					["port"] = port
+					["port"] = port,
+					["max-running"] = maxRunning
 				}
 			};
 			// Pass the expert profile path to the engine when resident-experts is on and a
