@@ -5172,20 +5172,29 @@ public sealed class FluxMuxRuntimeService
 					// The daemon port is up but the model never loaded, so the public endpoint
 					// returns a 404 "model not found on Local". That message is misleading when
 					// the real cause is a missing REQUIRED file (e.g. a MoE model's expert-routing
-					// profile): the engine's log says so. Surface the real cause instead of just
-					// "choose a different model".
+					// profile): the engine's log says so. Surface the real cause and mark the
+					// launch as FAILED (not ready), so the user sees the actual problem instead
+					// of being told the model is ready and then getting a 404 when they use it.
 					string modelLoadFailureNote = DescribeLocalModelLoadFailureFromLog();
-					string probeDetailsForUser = modelLoadFailureNote.Length > 0
-						? modelLoadFailureNote + Environment.NewLine + Environment.NewLine + "The public endpoint reports the model is not loaded, which is why the launch failed: " + probeDetails
-						: probeDetails;
+					if (modelLoadFailureNote.Length > 0)
+					{
+						ClearLocalRuntimeState("local-model-not-loaded");
+						WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "failed", modelLoadFailureNote, GetGatewayPid());
+						return new RuntimeActionResult
+						{
+							IsSuccess = false,
+							Status = "Local launch failed: missing required file",
+							Details = modelLoadFailureNote + Environment.NewLine + Environment.NewLine + "The public endpoint reports the model is not loaded, which is why the launch failed: " + probeDetails
+						};
+					}
 
-					WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "ready", $"{engineName} is responding on the daemon port; Port check failed." + (modelLoadFailureNote.Length > 0 ? " " + modelLoadFailureNote : string.Empty));
-					WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "ready", probeDetailsForUser, GetGatewayPid());
+					WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "ready", $"{engineName} is responding on the daemon port; Port check failed.");
+					WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "ready", probeDetails, GetGatewayPid());
 					return new RuntimeActionResult
 					{
 						IsSuccess = true,
 						Status = LocalLaunchStatus.BackendReady,
-						Details = engineName + " is running on the daemon port, but a short reply through Port (the public AI-FluxMux address) did not succeed. " + probeDetailsForUser
+						Details = engineName + " is running on the daemon port, but a short reply through Port (the public AI-FluxMux address) did not succeed. " + probeDetails
 					};
 				}
 				// Reset the public probe fail counter on success.
