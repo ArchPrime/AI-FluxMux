@@ -91,31 +91,6 @@ public partial class App : Application
                 // Always mark observed so the finalizer thread never rethrows and crashes.
                 args.SetObserved();
             };
-            // Catch unhandled exceptions on background threads (which bypass the UI-thread
-            // Dispatcher.UnhandledException handler). These can close the app without writing
-            // a crash file. Write to a log file so we can diagnose the actual exception.
-            System.Threading.Thread.UnhandledException += (_, args) =>
-            {
-                try
-                {
-                    if (args.ExceptionObject is Exception ex)
-                    {
-                        if (!IsBenignShutdownException(ex))
-                        {
-                            var logPath = System.IO.Path.Combine(
-                                System.IO.Path.GetDirectoryName(typeof(App).Assembly.Location) ?? AppContext.BaseDirectory,
-                                "Logs", "thread_unhandled.log");
-                            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(logPath) ?? ".");
-                            System.IO.File.AppendAllText(logPath,
-                                $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] Thread.UnhandledException: {ex}\n");
-                        }
-                    }
-                }
-                catch
-                {
-                    // Best-effort; a failure to log must not crash the app.
-                }
-            };
 
             if (!TryAcquireSingleInstance())
             {
