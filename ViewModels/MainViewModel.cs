@@ -15992,7 +15992,20 @@ public partial class MainViewModel : ViewModelBase
 
     private void RefreshInstalledLocalServerOptions(IReadOnlyList<InstalledLocalServerCandidate>? candidates = null)
     {
-        candidates ??= _runtimeService.GetInstalledLocalServers();
+        // Run the GetInstalledLocalServers call in a background thread to avoid blocking the
+        // UI thread. The `where` command and the `--help` check can be slow (especially if the
+        // PATH is long), and calling them synchronously on the UI thread freezes the app at
+        // startup before the window even appears.
+        if (candidates is null)
+        {
+            _ = Task.Run(() =>
+            {
+                var backgroundCandidates = _runtimeService.GetInstalledLocalServers();
+                SafeUiInvoke(() => RefreshInstalledLocalServerOptions(backgroundCandidates));
+            });
+            return;
+        }
+
         InstalledLocalServerOptions.Clear();
 
         foreach (var server in candidates)
