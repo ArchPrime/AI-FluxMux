@@ -4379,19 +4379,21 @@ public sealed class FluxMuxRuntimeService
 	/// gateway. This is what makes "mashing Launch on the same profile while it loads" a no-op
 	/// instead of a cancel-and-restart loop. Only a genuine profile CHANGE supersedes.
 	/// </remarks>
-	private CancellationTokenSource SupersedeInProgressLocalLaunch(CancellationToken callerToken, string model, string variant)
+	private (CancellationTokenSource Cts, bool AttachedToExisting) SupersedeInProgressLocalLaunch(CancellationToken callerToken, string model, string variant)
 	{
 		lock (_localLaunchLock)
 		{
 			// Same profile already loading? Attach to the in-flight launch instead of
 			// superseding it. The re-click just re-observes the same load (countdown keeps
-			// ticking); we do NOT cancel the launch or the gateway handlers.
+			// ticking); we do NOT cancel the launch or the gateway handlers. The caller
+			// should NOT start a new launch loop in this case — it should just wait for the
+			// in-flight launch to complete.
 			if (_inProgressLocalLaunchCts is { } existing
 				&& _inProgressLocalLaunchModel.Equals(model ?? string.Empty, StringComparison.OrdinalIgnoreCase)
 				&& _inProgressLocalLaunchVariant.Equals(variant ?? string.Empty, StringComparison.OrdinalIgnoreCase))
 			{
-				LogLaunchMonitor("same-profile re-launch while loading: attaching to in-flight launch (no supersede)");
-				return existing;
+				LogLaunchMonitor("same-profile re-launch while loading: attaching to in-flight launch (no supersede, no new loop)");
+				return (existing, true);
 			}
 
 			// Genuine profile change (or first launch): cancel the previous in-progress launch.
@@ -4443,7 +4445,7 @@ public sealed class FluxMuxRuntimeService
 			_inProgressLocalLaunchCts = newCts;
 			_inProgressLocalLaunchModel = model ?? string.Empty;
 			_inProgressLocalLaunchVariant = variant ?? string.Empty;
-			return newCts;
+			return (newCts, false);
 		}
 	}
 
@@ -4615,8 +4617,26 @@ public sealed class FluxMuxRuntimeService
 		// (no cancel, no gateway signal), so mashing Launch on the same profile is a no-op.
 		// The returned token is linked to the caller's cancellationToken, so the launch aborts
 		// if either the caller cancels OR a newer launch supersedes this one.
-		using var launchCts = SupersedeInProgressLocalLaunch(cancellationToken, selectedLocalModel, selectedVariant);
+		var (launchCts, attachedToExisting) = SupersedeInProgressLocalLaunch(cancellationToken, selectedLocalModel, selectedVariant);
+		using var launchCtsDisposable = launchCts;
 		var launchToken = launchCts.Token;
+
+		// If we attached to an in-flight launch (same profile already loading), do NOT start a
+		// new launch loop. The in-flight launch is already polling the process; starting a
+		// second loop would create concurrent gateways and flood the telemetry with GATE turns.
+		// Instead, return immediately with a "launch in progress" status. The UI will continue
+		// showing the in-flight launch's progress (the countdown keeps ticking).
+		if (attachedToExisting)
+		{
+			LogLaunchMonitor("attached to in-flight launch; returning immediately (no new loop)");
+			return new RuntimeActionResult
+			{
+				IsSuccess = true,
+				Status = LocalLaunchStatus.BackendReady,
+				Details = "Launch already in progress; waiting for it to complete."
+			};
+		}
+
 		try
 		{
 		progressReporter?.Invoke("AI-FluxMux is preparing the public endpoint");
