@@ -4379,7 +4379,7 @@ public sealed class FluxMuxRuntimeService
 	/// gateway. This is what makes "mashing Launch on the same profile while it loads" a no-op
 	/// instead of a cancel-and-restart loop. Only a genuine profile CHANGE supersedes.
 	/// </remarks>
-	private (CancellationTokenSource Cts, bool AttachedToExisting) SupersedeInProgressLocalLaunch(CancellationToken callerToken, string model, string variant)
+	private (CancellationTokenSource Cts, bool AttachedToExisting) SupersedeInProgressLocalLaunch(CancellationToken callerToken, string model, string variant, bool forceMmapExperts = false)
 	{
 		lock (_localLaunchLock)
 		{
@@ -4388,7 +4388,12 @@ public sealed class FluxMuxRuntimeService
 			// ticking); we do NOT cancel the launch or the gateway handlers. The caller
 			// should NOT start a new launch loop in this case — it should just wait for the
 			// in-flight launch to complete.
-			if (_inProgressLocalLaunchCts is { } existing
+			// EXCEPTION: if forceMmapExperts is true, this is a mmap-experts re-launch (the
+			// engine reported that the model needs mmap-experts). This is a DIFFERENT launch
+			// (with different settings), so it should NOT attach to the in-flight launch — it
+			// should start a new loop with the mmap-experts settings.
+			if (!forceMmapExperts
+				&& _inProgressLocalLaunchCts is { } existing
 				&& _inProgressLocalLaunchModel.Equals(model ?? string.Empty, StringComparison.OrdinalIgnoreCase)
 				&& _inProgressLocalLaunchVariant.Equals(variant ?? string.Empty, StringComparison.OrdinalIgnoreCase))
 			{
@@ -4617,7 +4622,7 @@ public sealed class FluxMuxRuntimeService
 		// (no cancel, no gateway signal), so mashing Launch on the same profile is a no-op.
 		// The returned token is linked to the caller's cancellationToken, so the launch aborts
 		// if either the caller cancels OR a newer launch supersedes this one.
-		var (launchCts, attachedToExisting) = SupersedeInProgressLocalLaunch(cancellationToken, selectedLocalModel, selectedVariant);
+		var (launchCts, attachedToExisting) = SupersedeInProgressLocalLaunch(cancellationToken, selectedLocalModel, selectedVariant, forceMmapExperts);
 		using var launchCtsDisposable = launchCts;
 		var launchToken = launchCts.Token;
 
