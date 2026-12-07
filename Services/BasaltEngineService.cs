@@ -689,13 +689,21 @@ namespace FluxMux.Avalonia.Services
 				var engineConfig = (JsonObject)config["engine"]!;
 				engineConfig["expert-profile"] = expertProfilePath;
 			}
-			// When mmap-experts is on, pass an explicit expert-cache size. The "auto" mode can
-			// fail with "needs the profile-filled VRAM expert tier" on some MoE builds; an
-			// explicit size lets the engine size the tier deterministically.
-			if (mmapExperts && expertCache > 0)
+			// When mmap-experts is on, pass an expert-cache size. Use "auto" when the profile
+			// doesn't specify a value (expertCache == 0), because a fixed size can fail with
+			// "only N fit" if the available VRAM is too small. "auto" lets the engine size the
+			// tier to fit the available VRAM.
+			if (mmapExperts)
 			{
 				var engineConfig = (JsonObject)config["engine"]!;
-				engineConfig["expert-cache"] = expertCache;
+				if (expertCache > 0)
+				{
+					engineConfig["expert-cache"] = expertCache;
+				}
+				else
+				{
+					engineConfig["expert-cache"] = "auto";
+				}
 			}
 			File.WriteAllText(configPath, config.ToJsonString());
 
