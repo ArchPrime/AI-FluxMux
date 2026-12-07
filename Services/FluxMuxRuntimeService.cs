@@ -5116,12 +5116,15 @@ public sealed class FluxMuxRuntimeService
 				// retrying cannot make the file appear. Tell the user exactly which file is missing
 				// and how to obtain it, instead of just dumping the raw engine output.
 				string missingFileNote = LocalLaunchStartupRetry.DescribeMissingRequiredFile(_lastLocalStderrTail);
-				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "failed", engineName + " exited during startup." + (missingFileNote.Length > 0 ? " " + missingFileNote : string.Empty), GetGatewayPid());
+				// Also check if the engine needs an expert profile (MoE models like Qwen4).
+				string missingExpertProfileNote = LocalLaunchStartupRetry.DescribeMissingExpertProfile(_lastLocalStderrTail);
+				string launchFailureNote = missingExpertProfileNote.Length > 0 ? missingExpertProfileNote : missingFileNote;
+				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "failed", engineName + " exited during startup." + (launchFailureNote.Length > 0 ? " " + launchFailureNote : string.Empty), GetGatewayPid());
 				return new RuntimeActionResult
 				{
 					IsSuccess = false,
-					Status = missingFileNote.Length > 0 ? "Local launch failed: missing required file" : "Local launch failed",
-					Details = (missingFileNote.Length > 0 ? missingFileNote + Environment.NewLine + Environment.NewLine : string.Empty) +
+					Status = launchFailureNote.Length > 0 ? "Local launch failed: " + (missingExpertProfileNote.Length > 0 ? "missing expert profile" : "missing required file") : "Local launch failed",
+					Details = (launchFailureNote.Length > 0 ? launchFailureNote + Environment.NewLine + Environment.NewLine : string.Empty) +
 						engineName + " exited during startup." + (string.IsNullOrWhiteSpace(_lastLocalStderrTail) ? string.Empty : (Environment.NewLine + "Last " + engineName + " output: " + _lastLocalStderrTail))
 				};
 			}
