@@ -21053,6 +21053,7 @@ public partial class MainViewModel : ViewModelBase
         _ = Task.Run(async () =>
         {
             var observedPhaseVersion = _localLaunchPhaseVersion;
+            var lastStatusUpdateUtc = DateTime.MinValue;
             try
             {
                 while (!cts.Token.IsCancellationRequested)
@@ -21066,11 +21067,25 @@ public partial class MainViewModel : ViewModelBase
                     if (observedPhaseVersion != _localLaunchPhaseVersion)
                     {
                         observedPhaseVersion = _localLaunchPhaseVersion;
+                        // Phase changed: update the status immediately.
+                        lastStatusUpdateUtc = DateTime.MinValue;
                     }
 
                     var phase = _localLaunchPhase;
                     var elapsedMs = (int)Math.Min(int.MaxValue, Math.Max(0, (DateTime.UtcNow - _localLaunchCountdownStartUtc).TotalMilliseconds));
                     var remainingMs = estimateMs - elapsedMs;
+
+                    // Throttle status updates to every 5 seconds (or on phase change) to avoid
+                    // flooding the terminal with "loading ... elapsed · Ns" every second for
+                    // long cold loads (e.g. Qwen4 with mmap-experts can take 60-90s).
+                    var nowUtc = DateTime.UtcNow;
+                    if (lastStatusUpdateUtc != DateTime.MinValue && (nowUtc - lastStatusUpdateUtc).TotalSeconds < 5)
+                    {
+                        await Task.Delay(1000, cts.Token);
+                        continue;
+                    }
+                    lastStatusUpdateUtc = nowUtc;
+
                     SafeUiInvoke(() =>
                     {
                         // Guard on the UI thread, atomically with the write. Checking this on
