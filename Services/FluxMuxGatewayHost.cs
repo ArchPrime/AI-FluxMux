@@ -1099,6 +1099,11 @@ public sealed class FluxMuxGatewayHost : IDisposable
         int? measuredPromptTokens = null;
         bool measuredFromAccurateEndpoint = false;
         int? overflowCheckPromptTokens = null;
+        // Set when this request went through the 503-retry-wait (i.e., it was queued while the
+        // local model was still loading). Such requests are not "real" user turns — they are
+        // queued requests that got through when the model became ready. We suppress the
+        // "[turn N]" log line for them to avoid flooding the telemetry during a launch.
+        bool wentThroughLoadingWait = false;
         // VIBE_STATE bookkeeping for this turn. It used to run twice on some turns (once in the
         // measured-token path and again in the reinflating-client path), recording everything
         // twice; this flag makes it once per request.
@@ -1994,9 +1999,13 @@ public sealed class FluxMuxGatewayHost : IDisposable
             int startSupersedeGeneration = CurrentSupersedeGeneration;
             // The per-turn timeout still governs the upstream send + 503-retry waits.
             var handlerToken2 = timeoutCts.Token;
-            // Only log the [turn] line when we have a real token measurement. During launch
-            // (503 retries) the measurement is null, and logging "n/a tokens" is just noise.
-            if (measuredPromptTokens is not null)
+            // Only log the [turn] line when we have a real token measurement AND the request
+            // did not go through the 503-retry-wait. During launch (503 retries) the
+            // measurement is null, and logging "n/a tokens" is just noise. Requests that went
+            // through the loading wait are queued requests that got through when the model
+            // became ready — they are not "real" user turns, so we suppress the log line to
+            // avoid flooding the telemetry during a launch.
+            if (measuredPromptTokens is not null && !wentThroughLoadingWait)
             {
                 // Requests can be handled concurrently; a plain ++ could give two turns one number.
                 Interlocked.Increment(ref SharedTurnCounter);
@@ -2070,6 +2079,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
                             // same signal instead of spawning their own retry loop. This prevents
                             // the concurrent 503 retry storm that can interfere with the launch.
                             var loadingSignal = BeginLocalLoadingWait();
+                            wentThroughLoadingWait = true;
                             // Wait for either the shared signal (model became ready) or the retry
                             // delay to elapse. If the signal is set, the model is ready and we can
                             // retry immediately. If the delay elapses first, we retry after the
