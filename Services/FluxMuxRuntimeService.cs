@@ -8497,6 +8497,8 @@ public sealed class FluxMuxRuntimeService
 			// pure auto defaults.
 			JsonObject defaults = BuildDefaultLocalProfile(root);
 			JsonObject? saved = FindSavedLocalProfile(root, model, "(defaults)");
+			// Diagnostic: log whether the profile was found and what BasaltMmapExperts is.
+			System.Diagnostics.Debug.WriteLine($"[ResolveLocalProfile] model={model} saved={saved != null} BasaltMmapExperts={saved?["BasaltMmapExperts"]?.GetValue<string>()}");
 			if (saved is not null)
 			{
 				foreach (KeyValuePair<string, JsonNode?> setting in saved)
