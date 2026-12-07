@@ -5201,7 +5201,10 @@ public sealed class FluxMuxRuntimeService
 								LogLaunchMonitor("engine needs mmap-experts; stopping process and re-launching with mmap-experts");
 								string mmapNote = "This model needs mmap-experts to run on this machine. AI-FluxMux is retrying with that setting.";
 								progressReporter?.Invoke(mmapNote);
-								try { process.Kill(entireProcessTree: true); } catch (Exception) { }
+	int oldPid = process.Id;
+	bool killSucceeded = false;
+	try { process.Kill(entireProcessTree: true); killSucceeded = true; } catch (Exception killEx) { LogLaunchMonitor($"mmap-experts re-launch: process.Kill FAILED for PID {oldPid}: {killEx.Message}"); }
+	LogLaunchMonitor($"mmap-experts re-launch: killed PID {oldPid} (success={killSucceeded}); re-invoking LaunchLocalAsync with forceMmapExperts=true");
 								ClearLocalRuntimeState("local-needs-mmap-experts");
 								return await LaunchLocalAsync(selectedLocalModel, selectedVariant, modelDirectory, port, localVisionEnabled, localVisionProjectorPath, localVisionMaxImageEdge, cancellationToken, progressReporter, recordLastLaunched, interactiveLaunch, forceMmapExperts: true);
 							}
