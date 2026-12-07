@@ -595,6 +595,10 @@ namespace FluxMux.Avalonia.Services
 			// (0.06 GiB) fits. Users can raise it if they get "ExpertCache: N slots ... but only
 			// X GiB of VRAM is free."
 			int expertCache = ReadInt(profile, "BasaltExpertCache", fallback: 32);
+				// Diagnostic: log the mmap-experts settings so we can verify the profile is being
+				// passed correctly to the config builder. This helps debug why the re-launch is not
+				// applying forceMmapExperts: true.
+				System.Diagnostics.Debug.WriteLine($"[BasaltEngineService] BuildBasaltArgs: mmapExperts={mmapExperts}, expertCache={expertCache}, residentExperts={residentExperts}");
 
 			// YaRN context extension: the profile's "Extend context into RAM" checkbox sets
 			// LocalRopeScaling="yarn" and LocalRopeScale=<factor>. For llama-server these are
