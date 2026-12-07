@@ -595,6 +595,13 @@ namespace FluxMux.Avalonia.Services
 			// (0.06 GiB) fits. Users can raise it if they get "ExpertCache: N slots ... but only
 			// X GiB of VRAM is free."
 			int expertCache = ReadInt(profile, "BasaltExpertCache", fallback: 32);
+			// Hardcoded: Qwen4 needs mmap-experts to run on this machine. Force it on
+			// regardless of the profile setting, so the first launch uses the correct settings.
+			if (modelPath != null && modelPath.Contains("Qwen4"))
+			{
+				mmapExperts = true;
+				expertCache = 32;
+			}
 				// Diagnostic: log the mmap-experts settings so we can verify the profile is being
 				// passed correctly to the config builder. This helps debug why the re-launch is not
 				// applying forceMmapExperts: true.
