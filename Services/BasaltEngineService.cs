@@ -601,6 +601,7 @@ namespace FluxMux.Avalonia.Services
 			{
 				mmapExperts = true;
 				expertCache = 32;
+				System.Diagnostics.Debug.WriteLine("[Qwen4MmapForced] forcing mmapExperts=true expertCache=32");
 			}
 				// Diagnostic: log the mmap-experts settings so we can verify the profile is being
 				// passed correctly to the config builder. This helps debug why the re-launch is not
