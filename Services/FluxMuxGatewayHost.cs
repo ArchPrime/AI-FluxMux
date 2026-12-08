@@ -375,6 +375,20 @@ public sealed class FluxMuxGatewayHost : IDisposable
     public Action<string>? ReportHailMaryOffer { get; set; }
 
     /// <summary>
+    /// Raised when the Hail Mary banner should be dismissed because the chat has continued
+    /// successfully for a couple of turns without further context warnings. The UI clears the
+    /// banner when this is invoked.
+    /// </summary>
+    public Action? DismissHailMaryOffer { get; set; }
+
+    // Tracks when the Hail Mary banner was last shown and how many successful turns have
+    // passed since. When the banner is shown, _hailMaryBannerTurnsSinceShow is reset to 0.
+    // On each subsequent successful turn (no context warning), it is incremented. When it
+    // reaches 2, the banner is dismissed (the chat has proven it can continue).
+    private int _hailMaryBannerTurnsSinceShow = 0;
+    private bool _hailMaryBannerShown = false;
+
+    /// <summary>
     /// Raised for every gateway log line (Hail Mary results, context
     /// measurements, route decisions, etc.) so the UI diagnostic terminal can show them live.
     /// This is the "report results to terminal" path: previously Log() only wrote to a file.
@@ -979,6 +993,22 @@ public sealed class FluxMuxGatewayHost : IDisposable
         var compactOn = ParseBool(Str(localReload, "forward_compact"));
         // Only the Compact button sets compact_now; forward_compact alone means "Compact is on".
         var compactNow = ParseBool(Str(localReload, "compact_now"));
+
+        // Auto-dismiss the Hail Mary banner if the chat has continued successfully for a couple
+        // of turns without further context warnings. The banner is shown when a turn is refused
+        // as too large. If the next 2 turns complete without a context warning, the banner is
+        // no longer relevant (the chat has proven it can continue), so it is dismissed.
+        if (_hailMaryBannerShown && !isProbeRequest)
+        {
+            _hailMaryBannerTurnsSinceShow++;
+            if (_hailMaryBannerTurnsSinceShow >= 2)
+            {
+                _hailMaryBannerShown = false;
+                _hailMaryBannerTurnsSinceShow = 0;
+                DismissHailMaryOffer?.Invoke();
+                Log("hail-mary banner dismissed: chat continued for 2 turns without context warning");
+            }
+        }
         // Probe/stress-test requests must reach the model at their INTENDED fill level. If the
         // gateway auto-compacted them, the model would see a shrunken prompt and the test's
         // TTFT/tok/s readings would be meaningless (and the context gauge would disagree with
@@ -1664,6 +1694,8 @@ public sealed class FluxMuxGatewayHost : IDisposable
                         // over brief, or Hail Mary's rebuild in the Client app's own files.
                         ReportHailMaryOffer?.Invoke(
                             HailMaryOfferText);
+                        _hailMaryBannerShown = true;
+                        _hailMaryBannerTurnsSinceShow = 0;
                     }
                     return;
                 }
@@ -2280,6 +2312,8 @@ public sealed class FluxMuxGatewayHost : IDisposable
                         // Offer the Hail Mary banner (upstream 400 path).
                         ReportHailMaryOffer?.Invoke(
                             HailMaryOfferText);
+                        _hailMaryBannerShown = true;
+                        _hailMaryBannerTurnsSinceShow = 0;
                     }
                 }
                 else if (routeKind.Equals("local", StringComparison.OrdinalIgnoreCase)

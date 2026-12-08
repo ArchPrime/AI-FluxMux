@@ -517,6 +517,10 @@ public partial class MainViewModel : ViewModelBase
         {
             SafeUiInvoke(() => ApplyHailMaryOffer(line));
         };
+        _runtimeService.HailMaryDismissed += () =>
+        {
+            SafeUiInvoke(() => DismissHailMaryBanner());
+        };
         // Surface every gateway log line (Hail Mary results, context
         // measurements, route decisions) into the live diagnostic terminal so the user can see
         // what is happening, especially during significant delays.
@@ -6102,7 +6106,16 @@ public partial class MainViewModel : ViewModelBase
     [RelayCommand]
     private void DismissHailMaryBanner()
     {
+        if (!HailMaryBannerVisible)
+        {
+            return;
+        }
+
         HailMaryBannerVisible = false;
+        HailMaryBannerText = string.Empty;
+        HailMaryBannerTooltip = string.Empty;
+        SetHailMaryOutcome("Banner dismissed (chat continued)");
+        AppendDiagnosticEntry("HAIL-MARY", "Banner dismissed: chat continued without context warning", "AI-FluxMux");
         _runtimeService.DismissHailMaryBanner();
     }
 

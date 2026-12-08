@@ -588,6 +588,13 @@ public sealed class FluxMuxRuntimeService
 	public event Action<string>? HailMaryOffered;
 
 	/// <summary>
+	/// Raised when the Hail Mary banner should be dismissed because the chat has continued
+	/// successfully for a couple of turns without further context warnings. The UI clears the
+	/// banner when this is invoked.
+	/// </summary>
+	public event Action? HailMaryDismissed;
+
+	/// <summary>
 	/// Raised for every gateway log line (Hail Mary results, context
 	/// measurements, route decisions, etc.) so the UI diagnostic terminal can show them live.
 	/// </summary>
@@ -1028,6 +1035,7 @@ public sealed class FluxMuxRuntimeService
 		host.ReportServedContextUsage = WriteServedContextUsage;
 		host.BackfillTokenDensityRatio = BackfillProfileTokenDensityRatio;
 		host.ReportHailMaryOffer = line => OfferHailMary(line);
+		host.DismissHailMaryOffer = () => DismissHailMaryBanner();
 		host.ReportLog = line =>
 		{
 			// Only forward user-relevant lines to the terminal. The gateway logs many internal
@@ -2361,11 +2369,19 @@ public sealed class FluxMuxRuntimeService
 
 	/// <summary>
 	/// Dismisses the Hail Mary banner without running the middle-cut. The user chose to
-	/// start a fresh chat or take another action instead.
+	/// start a fresh chat or take another action instead. Also called automatically when
+	/// the chat has continued successfully for a couple of turns without further context
+	/// warnings (the banner is no longer relevant).
 	/// </summary>
 	public void DismissHailMaryBanner()
 	{
-		// No state to clear — the banner visibility is owned by the ViewModel.
+		try
+		{
+			HailMaryDismissed?.Invoke();
+		}
+		catch
+		{
+		}
 	}
 
 	/// <summary>
