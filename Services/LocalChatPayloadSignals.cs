@@ -173,7 +173,10 @@ public static class LocalChatPayloadSignals
 
         if (dropped > 0)
         {
-            AppendPictureDropNote(lastUser ?? LastUserMessage(payload));
+            // The picture-drop note ("Older pictures were not forwarded to llama-server...") was
+            // removed (12/8): it was wrong for Basalt (which has vision built in, not "llama-server")
+            // and redundant (the VIBE STATE already strips it). The pictures are still dropped;
+            // the note is no longer injected into the payload.
         }
 
         return dropped;
