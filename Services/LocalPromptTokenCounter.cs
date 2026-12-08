@@ -89,6 +89,35 @@ public static class LocalPromptTokenCounter
         string? model,
         CancellationToken cancellationToken)
     {
+        // Retry a few times with a short delay: on the first message after launch, llama-server's
+        // input_tokens endpoint may not be ready yet (the model is still finishing load). Without
+        // a retry, the call fails and we fall back to the less-accurate /tokenize endpoint, which
+        // causes the overflow check to use the over-counting chars/4 estimate. A short retry gives
+        // the endpoint time to become ready, so MoE models get the same accurate count as gguf.
+        const int maxAttempts = 3;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            var count = await TryLlamaServerInputTokensOnceAsync(localPort, payload, model, cancellationToken).ConfigureAwait(false);
+            if (count is not null)
+            {
+                return count;
+            }
+
+            if (attempt < maxAttempts)
+            {
+                await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        return null;
+    }
+
+    private static async Task<int?> TryLlamaServerInputTokensOnceAsync(
+        int localPort,
+        JsonObject payload,
+        string? model,
+        CancellationToken cancellationToken)
+    {
         try
         {
             var body = new JsonObject

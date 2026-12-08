@@ -1333,7 +1333,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
                     payload,
                     cloudRecommendStatus,
                     forceRoute,
-                    measuredPromptTokens))
+                    overflowCheckPromptTokens))
             {
                 // Diagnostic: log every value the blocking decision used, so we can see exactly
                 // which check fired and why. This is the key to diagnosing false "context full"
