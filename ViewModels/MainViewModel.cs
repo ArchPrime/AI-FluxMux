@@ -2740,6 +2740,14 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     public partial string LocalVariantChatTemplate { get; set; } = "Auto";
 
+    /// <summary>
+    /// Multi-user mode for llama-server: controls the number of parallel slots.
+    /// Enabled = 4 slots (--parallel 4), Disabled = 1 slot (--parallel 1).
+    /// 
+    /// DUAL ROLE: This setting applies to llama-server models only. For Basalt models,
+    /// the equivalent setting is LocalVariantMaxRunning (BasaltMaxRunning). Both control
+    /// the number of concurrent chat slots, but for different engines.
+    /// </summary>
     [ObservableProperty]
     public partial string LocalVariantMultiUserMode { get; set; } = "Disabled";
 
@@ -2812,6 +2820,10 @@ public partial class MainViewModel : ViewModelBase
     /// <summary>
     /// Basalt max-running: the number of simultaneously running chats (slots). Each slot
     /// reserves a full-context KV cache, so more slots = more VRAM. Default is 4.
+    /// 
+    /// DUAL ROLE: This setting applies to Basalt models only. For llama-server models,
+    /// the equivalent setting is LocalMultiUserMode (Enabled = 4 slots, Disabled = 1 slot).
+    /// Both control the number of concurrent chat slots, but for different engines.
     /// </summary>
     [ObservableProperty]
     public partial int LocalVariantMaxRunning { get; set; } = 4;
