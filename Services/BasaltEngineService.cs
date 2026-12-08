@@ -576,6 +576,11 @@ namespace FluxMux.Avalonia.Services
 			// exist and fail to load. Users who have a profile and want the low-RAM mode can enable
 			// it via the profile's BasaltResidentExperts key.
 			bool residentExperts = ReadBool(profile, "BasaltResidentExperts", fallback: false);
+			// mmap-experts is OFF by default. It is only meaningful for MoE models (where experts
+			// can spill to system RAM on smaller cards). For non-MoE models, --mmap-experts is
+			// NOT a no-op — it changes the expert-cache behavior and can trigger the "needs the
+			// profile-filled VRAM expert tier" error. Enable it explicitly in the profile for
+			// MoE models that need it (e.g. Qwen4 on smaller cards).
 			bool mmapExperts = ReadBool(profile, "BasaltMmapExperts", fallback: false);
 			string expertProfilePath = ReadString(profile, "BasaltExpertProfilePath");
 			int maxContext = ReadInt(profile, "OverrideContext", fallback: 262144);
@@ -594,11 +599,10 @@ namespace FluxMux.Avalonia.Services
 			// takes most of the VRAM, leaving only ~0.07 GiB for the expert cache, so 32 slots
 			// (0.06 GiB) fits. Users can raise it if they get "ExpertCache: N slots ... but only
 			// X GiB of VRAM is free."
-			int expertCache = ReadInt(profile, "BasaltExpertCache", fallback: 32);
-				// Diagnostic: log the mmap-experts settings so we can verify the profile is being
-				// passed correctly to the config builder. This helps debug why the re-launch is not
-				// applying forceMmapExperts: true.
-				System.Diagnostics.Debug.WriteLine($"[BasaltEngineService] BuildBasaltArgs: mmapExperts={mmapExperts}, expertCache={expertCache}, residentExperts={residentExperts}");
+			// expert-cache: how many expert blobs to keep resident in VRAM. Use "auto" by default
+			// (expertCache == 0) so the engine sizes the tier to fit the available VRAM. A fixed
+			// size (e.g. 32) can fail with "only N fit" if the available VRAM is too small.
+			int expertCache = ReadInt(profile, "BasaltExpertCache", fallback: 0);
 
 			// YaRN context extension: the profile's "Extend context into RAM" checkbox sets
 			// LocalRopeScaling="yarn" and LocalRopeScale=<factor>. For llama-server these are
@@ -681,10 +685,10 @@ namespace FluxMux.Avalonia.Services
 					["port"] = port
 				}
 			};
-			// Pass the expert profile path to the engine when resident-experts is on and a
-			// profile is specified. Without this, the engine looks in data/profiles/ (relative
-			// to its working dir) and fails if it's not there.
-			if (residentExperts && !string.IsNullOrWhiteSpace(expertProfilePath))
+			// Pass the expert profile path to the engine when mmap-experts or resident-experts
+			// is on and a profile is specified. Without this, the engine looks in data/profiles/
+			// (relative to its working dir) and fails if it's not there.
+			if ((mmapExperts || residentExperts) && !string.IsNullOrWhiteSpace(expertProfilePath))
 			{
 				var engineConfig = (JsonObject)config["engine"]!;
 				engineConfig["expert-profile"] = expertProfilePath;
@@ -929,9 +933,12 @@ namespace FluxMux.Avalonia.Services
 				}
 				if (node is JsonValue)
 				{
+					// Handle JSON strings, numbers, and booleans. GetValue<string>() only works
+					// for JSON string values; a number or boolean would throw. Use the raw JSON
+					// text so all scalar types are read correctly.
 					try
 					{
-						return node.GetValue<string>()?.Trim() ?? string.Empty;
+						return node.ToJsonString().Trim().Trim('"');
 					}
 					catch
 					{
@@ -948,6 +955,27 @@ namespace FluxMux.Avalonia.Services
 
 		private static bool ReadBool(JsonObject root, string key, bool fallback)
 		{
+			// Handle JSON boolean values directly (e.g. "BasaltMmapExperts": true), not just
+			// string values ("true"). ReadString only reads JSON string values, so a boolean
+			// stored without quotes would otherwise fall through to the fallback.
+			if (root[key] is JsonValue boolNode)
+			{
+				try
+				{
+					if (boolNode.GetValueKind() == System.Text.Json.JsonValueKind.True)
+					{
+						return true;
+					}
+					if (boolNode.GetValueKind() == System.Text.Json.JsonValueKind.False)
+					{
+						return false;
+					}
+				}
+				catch
+				{
+					// Fall through to string parsing below.
+				}
+			}
 			string s = ReadString(root, key);
 			if (string.IsNullOrWhiteSpace(s))
 			{

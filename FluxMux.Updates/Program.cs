@@ -948,7 +948,9 @@ internal static class Program
 
             Log("Copying CUDA runtime DLLs...");
             CopyCudaRuntimeDllsForBasalt(serverDir);
-            Log("CUDA DLL copy complete. Installing Python dependencies...");
+            Log("CUDA DLL copy complete. Copying data/ folder (profiles, bench fixtures)...");
+            CopyBasaltDataFolder(extractDir, serverDir, Log);
+            Log("data/ folder copy complete. Installing Python dependencies...");
             InstallBasaltPythonDependencies(serverDir, http, Log);
             Log("Python dependencies install complete.");
 
@@ -1408,6 +1410,56 @@ internal static class Program
         catch (Exception ex)
         {
             Console.WriteLine("  Could not copy CUDA runtime DLLs: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Copies the data/ folder (including data/profiles/ with MoE expert profiles, and
+    /// data/bench/ with benchmark fixtures) from the extract dir to the Basalt server dir.
+    /// This ensures that when a new MoE .basalt model is dropped in, its matching
+    /// &lt;arch&gt;-&lt;layers&gt;x&lt;experts&gt;.prof is already present.
+    /// </summary>
+    private static void CopyBasaltDataFolder(string extractDir, string serverDir, Action<string> log)
+    {
+        try
+        {
+            string srcDataDir = Path.Combine(extractDir, "data");
+            if (!Directory.Exists(srcDataDir))
+            {
+                log("  data/ folder not found in extract dir; skipping.");
+                return;
+            }
+
+            string dstDataDir = Path.Combine(serverDir, "data");
+            Directory.CreateDirectory(dstDataDir);
+
+            int copied = 0;
+            foreach (string srcFile in Directory.GetFiles(srcDataDir, "*", SearchOption.AllDirectories))
+            {
+                string relativePath = Path.GetRelativePath(srcDataDir, srcFile);
+                string dstFile = Path.Combine(dstDataDir, relativePath);
+                string dstDir = Path.GetDirectoryName(dstFile) ?? dstDataDir;
+                Directory.CreateDirectory(dstDir);
+
+                if (!File.Exists(dstFile) || File.GetLastWriteTimeUtc(srcFile) > File.GetLastWriteTimeUtc(dstFile))
+                {
+                    File.Copy(srcFile, dstFile, overwrite: true);
+                    copied++;
+                }
+            }
+
+            if (copied > 0)
+            {
+                log("  Copied " + copied + " file(s) from data/ to the Basalt folder.");
+            }
+            else
+            {
+                log("  data/ folder already up to date in the Basalt folder.");
+            }
+        }
+        catch (Exception ex)
+        {
+            log("  Could not copy data/ folder: " + ex.Message);
         }
     }
 

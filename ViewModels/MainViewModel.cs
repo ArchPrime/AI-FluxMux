@@ -22826,6 +22826,24 @@ public partial class MainViewModel : ViewModelBase
             FirstNonEmpty(SelectedLocalProfile, string.Empty),
             LocalModelDirectory,
             normalized);
+
+        // Copy Basalt MoE settings from the source profile (the variant being copied from).
+        // These settings are not exposed in the UI, so they must be copied explicitly to ensure
+        // that new variants inherit them (e.g. BasaltMmapExperts for MoE models like Qwen4).
+        var sourceVariant = SelectedLocalVariant ?? FindLocalModelDefaultVariantName(SelectedLocalProfile);
+        var sourceKey = $"{(SelectedLocalProfile ?? string.Empty).Trim()}::{sourceVariant}";
+        JsonObject? sourceJson = profiles[sourceKey] as JsonObject;
+        if (sourceJson is not null)
+        {
+            foreach (var key in new[] { "BasaltMmapExperts", "BasaltExpertCache", "BasaltExpertProfilePath" })
+            {
+                if (sourceJson[key] is JsonNode sourceValue)
+                {
+                    created[key] = sourceValue.DeepClone();
+                }
+            }
+        }
+
         if (normalized.Equals(BaseVariantDisplayName, StringComparison.OrdinalIgnoreCase))
         {
             StampModelDefaultMetadata(created, unlocked: false);
