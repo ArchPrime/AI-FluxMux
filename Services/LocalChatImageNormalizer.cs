@@ -42,7 +42,8 @@ public static class LocalChatImageNormalizer
         JsonObject payload,
         HttpClient? http = null,
         Action<string>? log = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool useFilePaths = false)
     {
         if (payload is null)
         {
@@ -68,13 +69,13 @@ public static class LocalChatImageNormalizer
                     PromoteInlineImageUrls(message);
                 }
 
-                converted += await NormalizeMessageAsync(message, client, cache, log, cancellationToken).ConfigureAwait(false);
+                converted += await NormalizeMessageAsync(message, client, cache, log, cancellationToken, useFilePaths).ConfigureAwait(false);
             }
         }
 
         if (payload["images"] is JsonArray images)
         {
-            converted += await NormalizeImageListAsync(images, client, cache, log, cancellationToken).ConfigureAwait(false);
+            converted += await NormalizeImageListAsync(images, client, cache, log, cancellationToken, useFilePaths).ConfigureAwait(false);
         }
 
         return converted;
@@ -85,17 +86,18 @@ public static class LocalChatImageNormalizer
         HttpClient http,
         Dictionary<string, string> cache,
         Action<string>? log,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool useFilePaths = false)
     {
         var content = message["content"];
         if (content is JsonArray parts)
         {
-            return await NormalizeImageListAsync(parts, http, cache, log, cancellationToken).ConfigureAwait(false);
+            return await NormalizeImageListAsync(parts, http, cache, log, cancellationToken, useFilePaths).ConfigureAwait(false);
         }
 
         if (content is JsonObject part && LooksLikeImagePart(part))
         {
-            var normalized = await NormalizeImagePartAsync(part, http, cache, log, cancellationToken).ConfigureAwait(false);
+            var normalized = await NormalizeImagePartAsync(part, http, cache, log, cancellationToken, useFilePaths).ConfigureAwait(false);
             message["content"] = new JsonArray { normalized.Part };
             return normalized.Embedded ? 1 : 0;
         }
@@ -108,7 +110,8 @@ public static class LocalChatImageNormalizer
         HttpClient http,
         Dictionary<string, string> cache,
         Action<string>? log,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool useFilePaths = false)
     {
         var converted = 0;
         for (var i = 0; i < parts.Count; i++)
@@ -118,7 +121,7 @@ public static class LocalChatImageNormalizer
                 continue;
             }
 
-            var normalized = await NormalizeImagePartAsync(part, http, cache, log, cancellationToken).ConfigureAwait(false);
+            var normalized = await NormalizeImagePartAsync(part, http, cache, log, cancellationToken, useFilePaths).ConfigureAwait(false);
             if (!ReferenceEquals(normalized.Part, part))
             {
                 parts[i] = normalized.Part;
@@ -269,12 +272,22 @@ public static class LocalChatImageNormalizer
         HttpClient http,
         Dictionary<string, string> cache,
         Action<string>? log,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool useFilePaths = false)
     {
         var url = ResolveImageUrl(part);
         if (string.IsNullOrWhiteSpace(url))
         {
             return (part, false);
+        }
+
+        // For Basalt models (useFilePaths=true), keep the image as a file path or URL instead of
+        // converting it to a base64 data URI. Basalt supports file: URLs and file paths natively,
+        // so this keeps the payload small (no megabytes of base64 on every turn).
+        if (useFilePaths && !url.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+        {
+            log?.Invoke("local chat: keeping image as file path/URL for Basalt: " + url);
+            return (CreateImageUrlPart(url), false);
         }
 
         var dataUri = await ToDataUriAsync(url, http, cache, log, cancellationToken).ConfigureAwait(false);

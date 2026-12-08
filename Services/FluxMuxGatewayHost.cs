@@ -4451,11 +4451,17 @@ public sealed class FluxMuxGatewayHost : IDisposable
             }
         }
 
-        var preparedImages = await LocalChatImageNormalizer.NormalizeAsync(payload, log: Log).ConfigureAwait(false);
+        var preparedImages = await LocalChatImageNormalizer.NormalizeAsync(payload, log: Log, useFilePaths: IsBasaltModel(state)).ConfigureAwait(false);
         if (preparedImages > 0)
         {
             Log("local chat: embedded " + preparedImages + " image(s) for llama-server");
         }
+    }
+
+    private static bool IsBasaltModel(JsonObject state)
+    {
+        var model = Str(state, "local_preferred_model") ?? "";
+        return model.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase);
     }
 
     private JsonArray NormalizeLocalChatMessages(JsonArray messages)
