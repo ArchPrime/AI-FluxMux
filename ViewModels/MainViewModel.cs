@@ -2751,6 +2751,11 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     public partial string LocalVariantMultiUserMode { get; set; } = "Disabled";
 
+    /// <summary>
+    /// Multi-user mode (llama-server only). For Basalt, use LocalVariantMaxRunning.
+    /// </summary>
+    public ServerType LocalVariantMultiUserModeAppliesTo => ServerType.LlamaServer;
+
 
     [ObservableProperty]
     public partial bool LocalVariantAutoCompressEnabled { get; set; } = true;
@@ -2814,8 +2819,18 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     public partial bool LocalVariantExtendContextIntoRam { get; set; }
 
+    /// <summary>
+    /// YaRN context extension (llama-server only). Basalt has its own context extension mechanism.
+    /// </summary>
+    public ServerType LocalVariantExtendContextIntoRamAppliesTo => ServerType.LlamaServer;
+
     [ObservableProperty]
     public partial string LocalVariantYarnMaxContext { get; set; } = "Auto";
+
+    /// <summary>
+    /// YaRN max context (llama-server only). Basalt has its own context extension mechanism.
+    /// </summary>
+    public ServerType LocalVariantYarnMaxContextAppliesTo => ServerType.LlamaServer;
 
     /// <summary>
     /// Basalt max-running: the number of simultaneously running chats (slots). Each slot
@@ -2827,6 +2842,11 @@ public partial class MainViewModel : ViewModelBase
     /// </summary>
     [ObservableProperty]
     public partial int LocalVariantMaxRunning { get; set; } = 4;
+
+    /// <summary>
+    /// Basalt max-running (Basalt only). For llama-server, use LocalMultiUserMode.
+    /// </summary>
+    public ServerType LocalVariantMaxRunningAppliesTo => ServerType.Basalt;
 
     [ObservableProperty]
     public partial string LocalVariantFit { get; set; } = "Enabled";
