@@ -1010,6 +1010,48 @@ public sealed class FluxMuxGatewayHost : IDisposable
         {
         }
 
+        // DIAG: dump the payload image structure so we can see why n_chars diverges between
+        // Basalt (2.88M) and llama-server (489K). Count the images and whether they are
+        // base64 data URIs (large) or references (small). This reveals where the divergence
+        // happens (before line 1007, so it's not the normalizer).
+        if (decision.Kind.Equals("local", StringComparison.OrdinalIgnoreCase))
+        {
+            var imageCount = 0;
+            var base64Count = 0;
+            var totalImageChars = 0;
+            if (payload["messages"] is JsonArray diagMessages)
+            {
+                foreach (var msg in diagMessages.OfType<JsonObject>())
+                {
+                    var content = msg["content"];
+                    if (content is JsonArray parts)
+                    {
+                        foreach (var part in parts.OfType<JsonObject>())
+                        {
+                            var type = (part["type"]?.ToString() ?? "").Trim().ToLowerInvariant();
+                            if (type.Contains("image", StringComparison.Ordinal) || part["image_url"] is not null)
+                            {
+                                imageCount++;
+                                var url = part["image_url"]?["url"]?.ToString()
+                                    ?? part["image_url"]?.ToString()
+                                    ?? "";
+                                if (url.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    base64Count++;
+                                    totalImageChars += url.Length;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Log("[payload-diag] engine=" + (Str(state, "local_preferred_model") ?? "?")
+                + " n_chars=" + promptChars
+                + " images=" + imageCount
+                + " base64=" + base64Count
+                + " imageChars=" + totalImageChars);
+        }
+
         Log("route decide: kind=" + decision.Kind
             + " filling=" + FluxMuxGatewayRouting.PromptFillsLocalContext(state, payload).ToString()
             + " large=" + FluxMuxGatewayRouting.PromptLooksTooLargeForLocal(state, payload, promptChars).ToString()
