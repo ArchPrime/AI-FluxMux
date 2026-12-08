@@ -4868,10 +4868,6 @@ public sealed class FluxMuxRuntimeService
 				_managedLocalContext = 0;
 			}
 		}
-		// Diagnostic: log the OverrideContext value so we can see if it's set too low (which would
-		// cause the gateway to report a smaller context window to Cline, triggering false
-		// "prompt already fills the window" blocks).
-		System.Diagnostics.Debug.WriteLine($"[ContextDiag] OverrideContext={_managedLocalContext} (profile={GetString(profile, "ProfileId") ?? "unknown"})");
 		_managedLocalExtendContextIntoRam = ParseBool(GetString(profile, "LocalExtendContextIntoRam"), fallback: false);
 		_managedLocalVramContext = 0;
 		if (_managedLocalExtendContextIntoRam && _managedLocalContext > 0)
@@ -10407,8 +10403,6 @@ public sealed class FluxMuxRuntimeService
 				jsonObject["last_local_variant"] = FirstNonEmpty(_managedLocalVariant, "(defaults)");
 				jsonObject["local_vision"] = _managedLocalVisionEnabled ? "Enabled" : "Disabled";
 				jsonObject["local_context"] = _managedLocalContext;
-				// Diagnostic: log the local_context value being reported to Cline.
-				System.Diagnostics.Debug.WriteLine($"[ContextDiag] local_context={_managedLocalContext} (reported to Cline)");
 				jsonObject["local_max_tokens"] = _managedLocalMaxTokens;
 				// YaRN spill-compact support: stamp whether this profile opted into context
 				// extension and the VRAM-resident context, so the gateway host can offer a
