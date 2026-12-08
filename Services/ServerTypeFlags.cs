@@ -64,6 +64,7 @@ public static class ServerTypeFlags
 /// <summary>
 /// Converter to bind ServerType to IsEnabled in XAML.
 /// Converts ServerType to bool based on the current server type.
+/// The current server type is passed as a parameter (e.g., "Basalt" or "LlamaServer").
 /// </summary>
 public class ServerTypeConverter : IValueConverter
 {
@@ -76,10 +77,16 @@ public class ServerTypeConverter : IValueConverter
             return true; // Default to enabled if not a ServerType
         }
 
-        // Get the current server type from the ViewModel
-        // This is a placeholder — in reality, we need access to the current server type
-        // For now, assume Both (always enabled)
-        var currentServerType = ServerType.Both;
+        // Get the current server type from the parameter
+        // The parameter should be a string like "Basalt" or "LlamaServer"
+        var currentServerType = ServerType.Both; // Default to Both if parameter is null
+        if (parameter is string paramStr)
+        {
+            if (Enum.TryParse<ServerType>(paramStr, out var parsed))
+            {
+                currentServerType = parsed;
+            }
+        }
 
         return ServerTypeFlags.AppliesTo(appliesTo, currentServerType);
     }

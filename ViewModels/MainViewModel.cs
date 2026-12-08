@@ -2860,6 +2860,12 @@ public partial class MainViewModel : ViewModelBase
     /// </summary>
     public bool IsFitVramEnabled => !IsLocalVariantBasalt;
 
+    /// <summary>
+    /// Returns the current server type as a string for use in XAML converter parameters.
+    /// Returns "Basalt" for .basalt models, "LlamaServer" for .gguf models, or "Both" for unknown.
+    /// </summary>
+    public string CurrentServerType => IsLocalVariantBasalt ? "Basalt" : (IsLocalVariantLlamaServer ? "LlamaServer" : "Both");
+
     /// <summary>Flash Attention is only applicable to llama-server models. Greyed out for Basalt.</summary>
     public bool IsFlashAttentionEnabled => !IsLocalVariantBasalt;
 
