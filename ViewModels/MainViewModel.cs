@@ -10153,6 +10153,28 @@ public partial class MainViewModel : ViewModelBase
     /// </summary>
     private string ResolveBasaltInstallTarget()
     {
+        // Delegate to the authoritative resolver that the runtime uses to LAUNCH Basalt
+        // (BasaltEngineService.ResolveBasaltPath). This guarantees the updater writes to the
+        // exact same directory the runtime launches from — one source of truth, no divergence.
+        // Previously this method had its own (slightly different) path logic, which could pick a
+        // different directory than the launcher (e.g. the llama-server folder), causing the
+        // updater to update the wrong Basalt and the version to appear unchanged.
+        try
+        {
+            var root = _config.Root;
+            string configPath = _configService.ConfigPath ?? string.Empty;
+            string resolved = BasaltEngineService.ResolveBasaltPath(root, configPath);
+            if (!string.IsNullOrWhiteSpace(resolved))
+            {
+                return Path.GetFullPath(resolved);
+            }
+        }
+        catch
+        {
+            // Fall through to the legacy resolution below if the shared resolver fails.
+        }
+
+        // Legacy fallback (kept for safety): configured path, then the standard default.
         if (!string.IsNullOrWhiteSpace(BasaltExecutablePath))
         {
             string? dir = Path.GetDirectoryName(BasaltExecutablePath);
