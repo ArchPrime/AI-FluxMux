@@ -2,6 +2,42 @@
 
 **New chat? Read `BRIEFING.md` first** — it has the specific open items, key file map, and testing instructions.
 
+## 🔴 OPEN: UI unresponsiveness + crash on Environment tab double-click (12/8)
+
+**Symptom (user report):** "AI-FluxMux has begun to have periods of unresponsiveness. When, for example, clicking a second time on the Environment tab after the first click failed to change tabs to that one, it will just crash to desktop."
+
+**Evidence:**
+- First click on the Environment tab **fails to switch** (the tab stays on the current one).
+- Second click (while the UI is unresponsive) **crashes the app** (crash to desktop).
+- The unresponsiveness is **periodic** (not constant), suggesting the UI thread is being blocked intermittently.
+
+**Investigation so far:**
+- The Environment tab's `SelectionChanged` handler (`OnMainTabsSelectionChanged`, `MainWindow.axaml.cs:1697`) is lightweight — it just updates the min-width and reloads help (if the Help tab is selected).
+- The Environment tab's content is triggered by `OnSelectedMainTabIndexChanged` (`MainViewModel.cs:10961`), which calls `CheckDependenciesAsync()` (fire-and-forget) when the tab index is 4.
+- `CheckDependenciesAsync` (`MainViewModel.cs:10914`) is properly `async` and uses `await` for the heavy operation (`_dependencyAuditService.BuildReportAsync`).
+- `BuildReportAsync` (`DependencyAuditService.cs:28`) runs `GetLlamaVersionAsync` and `BuildHardwareSummaryAsync` in parallel via `Task.WhenAll`. Both use `RunCommandAsync` (properly async, uses `WaitForExitAsync` + `ReadToEndAsync`).
+- No `.Wait()` or `.Result` found in `FluxMuxGatewayHost.cs` (the gateway host).
+
+**Hypotheses (not yet confirmed):**
+1. **The UI thread is being blocked by something else** (not the environment check). The "periodic" unresponsiveness suggests an intermittent block — possibly a heavy operation on the UI thread (e.g., a large data binding, a file read, or a GPU query).
+2. **The tab switch is being interfered with** — the `SelectedMainTabIndex` binding is being reset by something else, causing the tab to "bounce back." The second click, while the tab is mid-switch, causes a crash.
+3. **The crash is a re-entrancy issue** — the second click triggers a `SelectionChanged` while the first click's handler is still running, causing a null-reference or state inconsistency.
+
+**Next steps for a subsequent chat:**
+1. **Reproduce the crash** and capture the crash dump (Windows Event Viewer → Application → .NET Runtime error, or use `dotnet-dump` if the app is still running).
+2. **Check the Windows Event Viewer** for the crash stack trace (Application → .NET Runtime → error event).
+3. **Add a try-catch** around the `OnMainTabsSelectionChanged` handler to log any exceptions (currently it has no try-catch, so an exception would crash the app).
+4. **Check if the `SelectedMainTabIndex` binding is being reset** — add a log in `OnSelectedMainTabIndexChanged` to see if the index is being set multiple times in quick succession.
+5. **Profile the UI thread** — use a profiler (e.g., Visual Studio profiler, or `dotnet-trace`) to see what's blocking the UI thread during the "unresponsive" periods.
+
+**Quick mitigation:** Restart the app to clear the unresponsive state. The crash is not data-loss (the app is restarted), but it is disruptive.
+
+**Key files:**
+- `Views/MainWindow.axaml.cs` — `OnMainTabsSelectionChanged` (`:1697`), `UpdateMinWidthForSelectedTab` (`:1731`).
+- `ViewModels/MainViewModel.cs` — `SelectedMainTabIndex` (`:8560`), `OnSelectedMainTabIndexChanged` (`:10961`), `CheckDependenciesAsync` (`:10914`).
+- `Services/DependencyAuditService.cs` — `BuildReportAsync` (`:28`), `BuildHardwareSummaryAsync` (`:462`), `RunCommandAsync` (`:558`).
+- `Views/MainWindow.axaml` — the main `TabControl` with `SelectedIndex="{Binding SelectedMainTabIndex}"` and `SelectionChanged="OnMainTabsSelectionChanged"`.
+
 ## ✅ DONE: MoE/Basalt context overflow — conservative compaction ratio + image-strip removal (12/8)
 
 **Symptom (user report):** "ai-fluxmux cannot seem to load qwen4." Switching a long chat to a **Basalt** model (Qwen4-35B-A3B or Qwen3.8-27B-QUASAR, both `.basalt` MoE files) fails with `exceed_context_size_error` ("prompt (N tokens) leaves no room to answer in the context"). The **same chat** works fine on the **gguf/llama-server** model.

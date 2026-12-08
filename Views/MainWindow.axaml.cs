@@ -1703,22 +1703,33 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (IsHelpTabSelected(sender as TabControl))
+        // Defensive: a tab-switch exception must not crash the app (crash-to-desktop).
+        // The user reported that clicking the Environment tab twice crashes the app; the
+        // first click fails to switch, the second click (while the UI is unresponsive)
+        // crashes. This try-catch prevents the crash and logs the error instead.
+        try
         {
-            ReloadHelpFromFile(force: false);
-        }
-
-        if (IsSettingsTabSelected(sender as TabControl))
-        {
-            if (DataContext is MainViewModel vm)
+            if (IsHelpTabSelected(sender as TabControl))
             {
-                _ = vm.LoadGpuVramFlyoutCommand.ExecuteAsync(null);
+                ReloadHelpFromFile(force: false);
             }
-        }
 
-        // Update the window's minimum width based on the selected tab. Different tabs
-        // have different minimum width requirements to prevent compression or word wrap.
-        UpdateMinWidthForSelectedTab(sender as TabControl);
+            if (IsSettingsTabSelected(sender as TabControl))
+            {
+                if (DataContext is MainViewModel vm)
+                {
+                    _ = vm.LoadGpuVramFlyoutCommand.ExecuteAsync(null);
+                }
+            }
+
+            // Update the window's minimum width based on the selected tab. Different tabs
+            // have different minimum width requirements to prevent compression or word wrap.
+            UpdateMinWidthForSelectedTab(sender as TabControl);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine("[TabSwitch] Exception: " + ex);
+        }
     }
 
     private bool IsSettingsTabSelected(TabControl? tabs = null)
