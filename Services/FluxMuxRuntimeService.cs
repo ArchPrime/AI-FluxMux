@@ -4628,6 +4628,8 @@ public sealed class FluxMuxRuntimeService
 		bool useBasalt = BasaltEngineService.ResolveEngine(modelPath);
 		string engineName = useBasalt ? "Basalt" : "llama-server";
 		string serverPath = useBasalt ? BasaltEngineService.ResolveBasaltPath(root, _configPath) : ResolveLlamaServerPath();
+		// Diagnostic: log the engine selection so we can verify .basalt files are routed to basalt.exe.
+		LogLaunchMonitor($"engine selection: modelPath={modelPath} useBasalt={useBasalt} engineName={engineName} serverPath={serverPath}");
 		if (!File.Exists(serverPath))
 		{
 			return new RuntimeActionResult
