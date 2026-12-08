@@ -830,6 +830,23 @@ internal static class Program
             return 2;
         }
 
+        // GUARD: prevent Basalt files from being written to the llama-server folder. The two
+        // are separate engines with separate install locations. Writing basalt.exe into the
+        // llama-server folder causes a version mismatch (the updater updates the wrong Basalt,
+        // and AI-FluxMux still launches the one in C:\AI_Workbench\basalt\). This guard refuses
+        // to proceed if the server-dir is the llama-server folder (detected by the presence of
+        // llama-server.exe in the same folder).
+        var llamaServerExe = Path.Combine(serverDir, "llama-server.exe");
+        if (File.Exists(llamaServerExe))
+        {
+            Log("ERROR: refusing to install Basalt into the llama-server folder (" + serverDir + ").");
+            Log("Basalt and llama-server are separate engines with separate install locations.");
+            Log("The Basalt install should be in its own folder (e.g. C:\\AI_Workbench\\basalt\\).");
+            Log("Check the BasaltExecutablePath in the config — it should point to the correct Basalt install.");
+            Console.Error.WriteLine("basalt: refusing to install into the llama-server folder (" + serverDir + "). Basalt and llama-server are separate engines.");
+            return 3;
+        }
+
         serverDir = Path.GetFullPath(serverDir);
         var exePath = Path.Combine(serverDir, "basalt.exe");
         bool isFreshInstall = !File.Exists(exePath);
