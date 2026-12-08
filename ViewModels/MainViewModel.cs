@@ -2892,6 +2892,11 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     public partial bool IsLocalVariantBasalt { get; set; }
 
+    // True when the selected local model is a .gguf file (llama-server). Basalt-specific settings
+    // (MaxRunning/Slots, ExtendContextIntoRam/YaRN) should be greyed out for these models.
+    [ObservableProperty]
+    public partial bool IsLocalVariantLlamaServer { get; set; }
+
     [ObservableProperty]
     public partial string LocalVariantImagesHeadroomNote { get; set; } =
         "Images are off. AutoTune uses leftover graphics memory for Context. The wizard does not change Images.";
@@ -26910,6 +26915,7 @@ public partial class MainViewModel : ViewModelBase
         // XAML can grey out the projector controls and show a "not needed" hint.
         var selectedModelPath = ResolveSelectedLocalModelPath() ?? string.Empty;
         IsLocalVariantBasalt = selectedModelPath.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase);
+        IsLocalVariantLlamaServer = selectedModelPath.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase);
 
         RefreshLocalVisionProjectorChoices();
         RefreshImagesHeadroomNote();
