@@ -74,6 +74,7 @@ public class ServerTypeConverter : IValueConverter
     {
         if (value is not ServerType appliesTo)
         {
+            System.Diagnostics.Debug.WriteLine("[ServerTypeConverter] value is not ServerType: " + (value?.GetType().Name ?? "null"));
             return true; // Default to enabled if not a ServerType
         }
 
@@ -88,7 +89,9 @@ public class ServerTypeConverter : IValueConverter
             }
         }
 
-        return ServerTypeFlags.AppliesTo(appliesTo, currentServerType);
+        var result = ServerTypeFlags.AppliesTo(appliesTo, currentServerType);
+        System.Diagnostics.Debug.WriteLine($"[ServerTypeConverter] appliesTo={appliesTo}, currentServerType={currentServerType}, result={result}");
+        return result;
     }
 
     public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
