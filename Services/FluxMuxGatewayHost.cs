@@ -3659,6 +3659,14 @@ public sealed class FluxMuxGatewayHost : IDisposable
     private bool TryApplyForwardCompact(JsonObject payload, JsonObject state, bool compactOn, int? measuredPromptTokens = null, bool forceCompact = false, bool measuredFromAccurateEndpoint = true)
     {
         var rules = CurrentRules();
+        // DIAG: confirm TryApplyForwardCompact is being called for each engine, and capture the
+        // gate inputs so we can see why Basalt does not reach the auto-compact block.
+        Log("[compact-entry] engine=" + (Str(state, "local_preferred_model") ?? "?")
+            + " compactOn=" + compactOn
+            + " forceCompact=" + forceCompact
+            + " measuredPromptTokens=" + (measuredPromptTokens?.ToString() ?? "null")
+            + " measuredFromAccurate=" + measuredFromAccurateEndpoint
+            + " local_context=" + (Str(state, "local_context") ?? "null"));
 
         // Check if the user has chosen "full fidelity" for a document. In this case, we skip
         // auto-compaction to let the document run in RAM at full precision.
@@ -3748,6 +3756,17 @@ public sealed class FluxMuxGatewayHost : IDisposable
         var contextForGate = ParseInt(Str(state, "local_context"), 0);
         var promptForGate = measuredPromptTokens ?? LocalRequestOverlayRouting.EstimatePromptTokens(payload);
         var promptExceedsContext = contextForGate > 0 && promptForGate > contextForGate;
+
+        // DIAG: capture the gate decision so we can see why Basalt does not reach the auto-compact block.
+        Log("[compact-gate] engine=" + (Str(state, "local_preferred_model") ?? "?")
+            + " perProfile.HasValue=" + perProfile.HasValue
+            + " perProfileMode=" + (perProfileMode ?? "null")
+            + " clientReinflates=" + (GetUserClientReinflatesContext?.Invoke() ?? false)
+            + " promptExceedsContext=" + promptExceedsContext
+            + " contextForGate=" + contextForGate
+            + " promptForGate=" + promptForGate
+            + " willReturnToLastResort=" + ((!perProfile.HasValue || string.Equals(perProfileMode, "none", StringComparison.OrdinalIgnoreCase)
+                 || GetUserClientReinflatesContext?.Invoke() == true) && !promptExceedsContext));
 
         if ((!perProfile.HasValue || string.Equals(perProfileMode, "none", StringComparison.OrdinalIgnoreCase)
              || GetUserClientReinflatesContext?.Invoke() == true)
