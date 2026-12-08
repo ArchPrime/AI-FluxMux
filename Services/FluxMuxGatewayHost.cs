@@ -3796,6 +3796,15 @@ public sealed class FluxMuxGatewayHost : IDisposable
                     // trigger, so dense-tokenizer prompts are not compacted on an over-count.
                     var autoPromptTokens = measuredPromptTokens ?? LocalRequestOverlayRouting.EstimatePromptTokens(payload);
                     var triggerThreshold = (int)(autoContext * triggerPercent);
+                    // DIAG: capture the exact auto-compact decision so we can see why Basalt
+                    // (3,500+ msg history) does not compact while gguf (same history) does.
+                    Log("[auto-compact-diag] engine=" + (Str(state, "local_preferred_model") ?? "?")
+                        + " autoContext=" + autoContext
+                        + " autoPromptTokens=" + autoPromptTokens
+                        + " triggerThreshold=" + triggerThreshold
+                        + " willCompact=" + (autoPromptTokens >= triggerThreshold)
+                        + " measuredFromAccurate=" + measuredFromAccurateEndpoint
+                        + " learnedRatio=" + PromptTokenRatio(payload, measuredPromptTokens).ToString("0.00", CultureInfo.InvariantCulture));
                     if (autoPromptTokens >= triggerThreshold)
                     {
                         var autoRules = rules with
@@ -3838,7 +3847,9 @@ public sealed class FluxMuxGatewayHost : IDisposable
 
                         Log("auto-compact: prompt " + autoPromptTokens.ToString(CultureInfo.InvariantCulture)
                             + " tokens exceeded trigger " + triggerThreshold.ToString(CultureInfo.InvariantCulture)
-                            + " but older turns could not be shortened (too few turns, or one over-full turn)");
+                            + " but older turns could not be shortened (too few turns, or one over-full turn)"
+                            + " [diag: autoRatio=" + autoRatio.ToString("0.00", CultureInfo.InvariantCulture)
+                            + " msgCount=" + (payload["messages"] is JsonArray m ? m.Count : -1) + "]");
                     }
                 }
             }
