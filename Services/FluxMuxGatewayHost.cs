@@ -3778,6 +3778,13 @@ public sealed class FluxMuxGatewayHost : IDisposable
         // Wizard-controlled auto-compaction: independent of Port rules.
         // Fires when the prompt exceeds the trigger threshold (default 80% of native context).
         // Per-profile settings override Port rules defaults.
+        // DIAG: capture fullFidelityActive and autoContext so we can see why the auto-compact
+        // block is not reached for Basalt (the [auto-compact-diag] line does not appear).
+        Log("[compact-pre-block] engine=" + (Str(state, "local_preferred_model") ?? "?")
+            + " fullFidelityActive=" + fullFidelityActive
+            + " docMode=" + (docMode ?? "null")
+            + " autoContext=" + ParseInt(Str(state, "local_context"), 0));
+
         if (!fullFidelityActive)
         {
             var autoContext = ParseInt(Str(state, "local_context"), 0);
