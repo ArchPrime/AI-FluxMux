@@ -1010,46 +1010,69 @@ public sealed class FluxMuxGatewayHost : IDisposable
         {
         }
 
-        // DIAG: dump the payload image structure so we can see why n_chars diverges between
-        // Basalt (2.88M) and llama-server (489K). Count the images and whether they are
-        // base64 data URIs (large) or references (small). This reveals where the divergence
-        // happens (before line 1007, so it's not the normalizer).
+        // DIAG: find ANY large string in the payload (regardless of structure) and report where it
+        // lives. The previous image-part counter showed images=0 for both engines, yet Basalt's
+        // payload is 2.76M chars vs llama-server's 479K. This reveals whether the 2.28M-char delta
+        // is a base64 blob inlined in a text field, or extra history/tool content.
         if (decision.Kind.Equals("local", StringComparison.OrdinalIgnoreCase))
         {
-            var imageCount = 0;
-            var base64Count = 0;
-            var totalImageChars = 0;
+            var bigStrings = new List<(int index, string role, int len, string head)>();
             if (payload["messages"] is JsonArray diagMessages)
             {
-                foreach (var msg in diagMessages.OfType<JsonObject>())
+                for (var mi = 0; mi < diagMessages.Count; mi++)
                 {
-                    var content = msg["content"];
-                    if (content is JsonArray parts)
+                    if (diagMessages[mi] is not JsonObject msg)
                     {
-                        foreach (var part in parts.OfType<JsonObject>())
+                        continue;
+                    }
+
+                    var role = (msg["role"]?.ToString() ?? "?");
+                    var content = msg["content"];
+
+                    // Content as a plain string (the likely hiding place for an inlined base64 blob).
+                    if (content is JsonValue contentValue)
+                    {
+                        var s = contentValue.ToString() ?? "";
+                        if (s.Length > 20000)
                         {
-                            var type = (part["type"]?.ToString() ?? "").Trim().ToLowerInvariant();
-                            if (type.Contains("image", StringComparison.Ordinal) || part["image_url"] is not null)
+                            bigStrings.Add((mi, role, s.Length, s.Substring(0, Math.Min(40, s.Length)).Replace("\n", " ")));
+                        }
+                    }
+                    else if (content is JsonArray parts)
+                    {
+                        for (var pi = 0; pi < parts.Count; pi++)
+                        {
+                            if (parts[pi] is not JsonObject part)
                             {
-                                imageCount++;
-                                var url = part["image_url"]?["url"]?.ToString()
-                                    ?? part["image_url"]?.ToString()
-                                    ?? "";
-                                if (url.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            }
+
+                            // Any long string value anywhere in the part (text, url, data, etc.).
+                            foreach (var prop in part)
+                            {
+                                if (prop.Value is JsonValue v)
                                 {
-                                    base64Count++;
-                                    totalImageChars += url.Length;
+                                    var s = v.ToString() ?? "";
+                                    if (s.Length > 20000)
+                                    {
+                                        bigStrings.Add((mi, role + "/part" + pi + "/" + prop.Key, s.Length, s.Substring(0, Math.Min(40, s.Length)).Replace("\n", " ")));
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            Log("[payload-diag] engine=" + (Str(state, "local_preferred_model") ?? "?")
+
+            var totalBig = bigStrings.Sum(x => x.len);
+            Log("[payload-diag2] engine=" + (Str(state, "local_preferred_model") ?? "?")
                 + " n_chars=" + promptChars
-                + " images=" + imageCount
-                + " base64=" + base64Count
-                + " imageChars=" + totalImageChars);
+                + " msgCount=" + (payload["messages"] is JsonArray m2 ? m2.Count : -1)
+                + " bigStrings=" + bigStrings.Count
+                + " bigChars=" + totalBig
+                + (bigStrings.Count > 0
+                    ? " largest=[" + string.Join(" | ", bigStrings.OrderByDescending(x => x.len).Take(3).Select(x => x.role + ":" + x.len + ":" + x.head)) + "]"
+                    : ""));
         }
 
         Log("route decide: kind=" + decision.Kind
