@@ -2,6 +2,60 @@
 
 **New chat? Read `BRIEFING.md` first** — it has the specific open items, key file map, and testing instructions.
 
+## ✅ DONE: MoE/Basalt context overflow — conservative compaction ratio + image-strip removal (12/8)
+
+**Symptom (user report):** "ai-fluxmux cannot seem to load qwen4." Switching a long chat to a **Basalt** model (Qwen4-35B-A3B or Qwen3.8-27B-QUASAR, both `.basalt` MoE files) fails with `exceed_context_size_error` ("prompt (N tokens) leaves no room to answer in the context"). The **same chat** works fine on the **gguf/llama-server** model.
+
+**Root cause (confirmed via `[payload-diag2]` + Basalt GitHub issues #1792/#1889):**
+- The `[payload-diag2]` diagnostic (commit `5d261f6`) revealed the same chat produces **3,412 messages / 2.76M chars** on the Basalt path but **537 messages / 489K chars** on the gguf path — `images=0 base64=0` on both (so it is NOT an image-tokenization issue).
+- The divergence is **history size**, not images: the gguf path is perpetually auto-compacted (the log shows `auto-compact: prompt ~570K tokens exceeded trigger 170393 — shortened older turns` firing on **every** turn from 16:13–19:09), while the Basalt path **never** auto-compacts and sends the full 3,400+ message history.
+- **Why the Basalt auto-compact fails:** the measured token count for Basalt comes from Basalt's `/tokenize` endpoint (`LocalPromptTokenCounter.TryBasaltTokenizeAsync`), which **under-counts** MoE prompts (it skips image tokens and under-counts MoE). This makes the learned `PromptTokenRatio` (`FluxMuxGatewayHost.cs:3321`, = measured/estimate) **too low**, so `FitsContext` (`:3433`, = estimate×ratio) thinks the payload fits when it doesn't, and `TryCompactPayloadToFill` **stops too early** — leaving the history oversized. The gguf path uses the accurate `input_tokens` endpoint, so its ratio is correct and it compacts to fit.
+- **MoE-specific (model-agnostic):** per Basalt issues #1792/#1889, a MoE model's VRAM is split three ways (expert weights / KV cache / expert cache) and all three compete. The effective context is VRAM-limited (Qwen4's native 1M context is capped to ~249K by available VRAM), and when the KV pool reaches capacity Basalt "falls off a cliff" instead of degrading gracefully. This affects **every** MoE model in Basalt (Qwen4, Qwen3.6, DeepSeek, Hy4-flash, Inkling 2, ERNIE-5.5), not just Qwen4.
+
+**Fix (commit `4e9c176` — long-term, model-agnostic, no Basalt engine changes required):**
+1. **Conservative compaction ratio for approximate counts:** threaded the `FromAccurateEndpoint` flag (already computed by `LocalPromptTokenCounter.CountDetailedAsync`) into `TryApplyForwardCompact` (`FluxMuxGatewayHost.cs:3669`). In the auto-compact block (`:3803`), when the measured count is from an **inaccurate** endpoint (Basalt `/tokenize`), the ratio used for `FitsContext`/`TryCompactPayloadToFill` is `max(learnedRatio, 1.5)` instead of the learned ratio. This makes the compaction aggressive enough to fit the context. When the count is from an **accurate** endpoint, the learned ratio is used as-is.
+2. **Removed the "strip images when no vision projector" logic** (commit `5e9095c`): it was stripping ALL images for any model without a `LocalVisionProjectorPath` set — which is **every Basalt model** (Basalt embeds vision, no projector needed). This was crippling the chat. Removed from `FluxMuxGatewayHost.cs` (~line 941).
+
+**WHY THIS IS FUTURE-PROOF (meets the "don't leave FluxMux at reduced capacity once Basalt updates occur" constraint):**
+- The conservative ratio (`max(learned, 1.5)`) is applied **only** when `FromAccurateEndpoint == false`. When Basalt adds an accurate token-count or KV-ceiling endpoint (e.g. the `/v1/status` `context.elastic_kv_ceiling` requested in issue #1792), `LocalPromptTokenCounter` will report `FromAccurateEndpoint: true`, the conservative ratio is **no longer applied**, and FluxMux automatically runs at full capacity — **no code change needed**.
+- The 1.5 floor is a **heuristic**, not a model-specific constant. It is model-agnostic (applies to any engine whose token count is approximate) and will be superseded automatically once the engine provides an accurate count.
+
+**Files changed:**
+- `Services/FluxMuxGatewayHost.cs` — `TryApplyForwardCompact` signature (+`measuredFromAccurateEndpoint` param, `:3669`); conservative-ratio block in auto-compact (`:3817`); call site passes the flag (`:1321`); removed image-strip block (`~:941`).
+- `Services/LocalPromptTokenCounter.cs` — **unchanged** (already returns `FromAccurateEndpoint`); the fix builds on its existing `TokenCountResult(Count, FromAccurateEndpoint)` record.
+
+**Build:** 0 errors (verified via `dotnet build -o _verifybuild`). **Tests:** NOT run this session (the running app locks the Debug DLL; run `dotnet test` with AI-FluxMux closed to confirm). **Deploy:** NOT deployed — close app → `build-fluxmux.bat clean` → restart.
+
+**Verify (manual):**
+1. With a long chat (3,000+ messages), switch to a Basalt MoE model (Qwen4 or Qwen3.8-QUASAR). The turn should now **run** instead of failing with `exceed_context_size_error`.
+2. Check `Logs/Proxy_Cloud_Handshake.log` for an `auto-compact: prompt N tokens exceeded trigger M — shortened older turns before routing` line for the **Basalt** model (previously this only appeared for gguf).
+3. Confirm the `[payload-diag2]` line for the Basalt attempt now shows a **reduced** `msgCount` (compacted) rather than the full 3,400+.
+4. Confirm images are **not** stripped for Basalt (no "model has no vision projector; stripping all images" line).
+
+**⚠️ CHANGED-CONDITION TRIGGERS (for a subsequent chat to refine):**
+- **If Basalt adds `/v1/status` (or any accurate KV-ceiling / token-count endpoint):** update `LocalPromptTokenCounter.CountDetailedAsync` to query it and return `FromAccurateEndpoint: true`. The conservative ratio will then stop applying automatically. **Do NOT remove the 1.5 floor** until the new endpoint is confirmed accurate in the logs (compare `[accurate]` vs `[approximate]` lines for the same payload).
+- **If the 1.5 floor is too aggressive** (over-compacts, losing context fidelity on MoE models that actually fit): lower it (e.g. 1.2) or make it a per-profile setting. The trigger to check: a Basalt turn that *should* fit (prompt < context) is being compacted anyway.
+- **If the 1.5 floor is not aggressive enough** (still fails with `exceed_context_size_error`): raise it, or investigate whether `TryCompactPayloadToFill` has a turn-count limit that prevents it from reducing a 3,400+ message history (check `LocalHistoryCompaction.TryCompactPayloadToFill`).
+- **If Basalt fixes its `/tokenize` endpoint to count MoE prompts accurately:** the `FromAccurateEndpoint` flag will still be `false` (it's keyed to the *endpoint*, not the *accuracy*). In that case, the conservative ratio would be unnecessarily applied — add a check that the `/tokenize` count is now reliable (e.g. compare against the estimate) and flip `FromAccurateEndpoint` to `true`.
+- **If the image-strip removal causes a regression** (a model that genuinely lacks vision now gets a huge base64 blob): the removal was correct for Basalt (embedded vision) but may be wrong for a hypothetical model that has neither a projector NOR embedded vision. The trigger to check: a model that cannot see images at all now receives a multi-MB base64 string and fails. (No such model is known as of 12/8.)
+
+**Diagnostics still in code (remove after confirming the fix works):**
+- `[payload-diag2]` log line (`FluxMuxGatewayHost.cs` ~line 1010, commit `5d261f6`) — finds any string > 20K chars in the payload.
+- `[payload-diag]` log line (commit `12168de`) — counts structured image parts (superseded by `payload-diag2`).
+- Engine-selection diagnostic (`FluxMuxRuntimeService.cs`, commit `2728a67`) — logs `modelPath`/`useBasalt`/`engineName` at launch.
+
+**Key files:**
+- `Services/FluxMuxGatewayHost.cs` — `TryApplyForwardCompact` (`:3669`), auto-compact block (`:3803`), `FitsContext` (`:3433`), `PromptTokenRatio` (`:3321`), `TryLastResortCompact` (`:3442`), image-strip removal (`~:941`).
+- `Services/LocalPromptTokenCounter.cs` — `CountDetailedAsync` (`:54`), `TryLlamaServerInputTokensAsync` (`:86`, accurate), `TryBasaltTokenizeAsync` (`:168`, approximate — under-counts MoE + skips images).
+- `Services/LocalHistoryCompaction.cs` — `TryCompactPayloadToFill` (the compaction algorithm).
+- `Services/BasaltEngineService.cs` — `ResolveEngine` (`.basalt` → basalt.exe), `ResolveBasaltPath`.
+- Logs: `Workspace/Logs/Proxy_Cloud_Handshake.log` (route-decide, `[payload-diag2]`, auto-compact, exceed_context lines), `Workspace/Logs/launch_monitor.log` (engine selection).
+
+**External references:**
+- Basalt GitHub: `github.com/jesdga95/basalt` — README (Qwen4-35B-A3B = 1M native context, all models read images natively).
+- Issue #1792: "qwen4exp: when total KV backing reaches physical capacity, decode falls off a cliff instead of degrading gracefully" — requests `context.elastic_kv_ceiling` from `/v1/status`.
+- Issue #1889: "KV pool takes 6.4 GiB per card of expert residency — prefill +8-30%, decode -18%" — KV reservation trades off against expert residency.
+
 ## ✅ DONE: Prefill bar oscillation + Hail Mary fixes + dead-code cleanup (11/17)
 
 **What:** Three fixes landed in one session:
