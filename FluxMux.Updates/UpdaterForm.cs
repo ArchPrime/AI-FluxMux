@@ -36,10 +36,12 @@ public sealed class UpdaterForm : Form
     {
         // DPI-aware: scale all controls with the system font/DPI.
         AutoScaleMode = AutoScaleMode.Font;
-        FormBorderStyle = FormBorderStyle.FixedDialog;
+        // Sizable (not FixedDialog) so the user can resize the dialog to see update errors
+        // that would otherwise scroll out of sight. The detail box grows with the form.
+        FormBorderStyle = FormBorderStyle.Sizable;
         StartPosition = FormStartPosition.CenterScreen;
-        MaximizeBox = false;
-        MinimizeBox = false;
+        MaximizeBox = true;
+        MinimizeBox = true;
         ShowInTaskbar = true;
         Text = "AI-FluxMux Updater";
         // Double-buffer the form to reduce flicker during frequent progress updates.
@@ -100,6 +102,9 @@ public sealed class UpdaterForm : Form
             Height = 120,
             Margin = new Padding(0, 0, 0, 0)
         };
+        // Anchor the detail box to all four sides so it grows with the form when the user
+        // resizes the dialog (to see update errors that would otherwise scroll out of sight).
+        _detailBox.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
 
         _actionButton = new Button
         {
@@ -148,7 +153,8 @@ public sealed class UpdaterForm : Form
         _statusLabel.MaximumSize = new Size(contentWidth, 0);
         _statusLabel.Anchor = AnchorStyles.None;
         _detailBox.Width = contentWidth;
-        _detailBox.Anchor = AnchorStyles.None;
+        // Note: _detailBox.Anchor is set to Top|Bottom|Left|Right above (so it grows with the
+        // form when resized). Do NOT override it here with AnchorStyles.None.
 
         // Stack content top-to-bottom in a TableLayoutPanel with a single column.
         // Each control is Dock=Fill with HorizontalAlignment=Center, so the layout

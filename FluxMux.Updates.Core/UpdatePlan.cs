@@ -155,7 +155,11 @@ public static class UpdatePlan
         if (includeBasalt && !string.IsNullOrWhiteSpace(basaltServerDir))
         {
             args.Add("--basalt");
-            args.Add("--basalt-dir");
+            // BasaltCommand looks for the "server-dir" option (not "basalt-dir"). The batch
+            // update previously added "--basalt-dir", which ParseOptions stored under the key
+            // "basalt-dir" — so BasaltCommand never found "server-dir" and failed with
+            // "server-dir is required". Use "--server-dir" so the option name matches.
+            args.Add("--server-dir");
             args.Add(basaltServerDir!);
         }
 
