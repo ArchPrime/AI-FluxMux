@@ -234,7 +234,25 @@ public static class LocalRequestOverlayRouting
 
     private static bool LooksLikeImagePayload(string text)
         => text.StartsWith("data:image", StringComparison.OrdinalIgnoreCase)
-           || text.StartsWith("data:application/octet-stream;base64,", StringComparison.OrdinalIgnoreCase);
+           || text.StartsWith("data:application/octet-stream;base64,", StringComparison.OrdinalIgnoreCase)
+           // Catch bare base64 blobs (> 1000 chars) that are likely image data without the data: prefix.
+           || (text.Length > 1000 && IsLikelyBase64(text));
+
+    private static bool IsLikelyBase64(string text)
+    {
+        // Check if the string is mostly base64 characters (A-Z, a-z, 0-9, +, /, =).
+        // A string with > 95% base64 chars and length > 1000 is very likely base64 image data.
+        var base64Chars = 0;
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=')
+            {
+                base64Chars++;
+            }
+        }
+        return base64Chars / (double)text.Length > 0.95;
+    }
 
     public static bool PromptExceedsContext(JsonObject payload, int hotContext, int headroom = LocalHistoryCompaction.Headroom, int? measuredPromptTokens = null)
     {
