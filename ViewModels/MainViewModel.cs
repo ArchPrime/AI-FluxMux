@@ -304,7 +304,18 @@ public partial class MainViewModel : ViewModelBase
     private readonly List<string> _diagnosticEntries = [];
     private readonly object _diagnosticGate = new();
     private bool _diagnosticRefreshQueued;
+    private DispatcherPriority _diagnosticRefreshPriority = DiagnosticRefreshPriorityBackground;
     private string _lastDiagnosticPayload = string.Empty;
+    // Highest priority the diagnostics rebuild is ever posted at. AutoTune progress is the one
+    // category that must not be starved (see PostDiagnosticRefresh), so it asks for this.
+    private static readonly DispatcherPriority DiagnosticRefreshPriorityUrgent = DispatcherPriority.Input;
+    // Lowest priority a rebuild is posted at. Everything else (gateway [turn] lines, STATUS,
+    // HEALTH) keeps coalescing at Background so a busy chat does not redraw the terminal per line.
+    private static readonly DispatcherPriority DiagnosticRefreshPriorityBackground = DispatcherPriority.Background;
+    // A rebuild is also queued on a timer, so a line that arrived while the UI thread was busy
+    // still lands instead of waiting for the next append to wake it up.
+    private static readonly TimeSpan DiagnosticRefreshInterval = TimeSpan.FromMilliseconds(250);
+    private DispatcherTimer? _diagnosticRefreshTimer;
     private bool _isHydratingCloudVariantForm;
     private bool _isApplyingCloudPriorityWizard;
     private bool _isHydratingLocalVariantForm;
@@ -2801,6 +2812,13 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     public partial string LocalVariantYarnMaxContext { get; set; } = "Auto";
 
+    /// <summary>
+    /// Basalt max-running: the number of simultaneously running chats (slots). Each slot
+    /// reserves a full-context KV cache, so more slots = more VRAM. Default is 4.
+    /// </summary>
+    [ObservableProperty]
+    public partial int LocalVariantMaxRunning { get; set; } = 4;
+
     [ObservableProperty]
     public partial string LocalVariantFit { get; set; } = "Enabled";
 
@@ -4597,10 +4615,12 @@ public partial class MainViewModel : ViewModelBase
         RefreshActiveQuickSelectTelemetry();
         RefreshGenerationSpeedTelemetry();
         RefreshLastRouteExplanation();
-        if (!inFlight && _activeQuickSelectSlot is not null)
-        {
-            RefreshQuickSelectSlotFacts(_activeQuickSelectSlot);
-        }
+        // The card's profile-derived facts (Context, YaRN, offload, Images) are refreshed when the
+        // profile is SAVED (SaveLocalVariantSettings -> RefreshQuickSelectVariantLists ->
+        // RefreshQuickSelectSlotMetadata). This runs on the 1-second host telemetry loop, so it
+        // must not re-read them: doing so re-rendered the card from in-memory _config.Root between
+        // saves, which is how a saved Context change appeared not to reach the card. Only the
+        // on-the-fly parts of the card change here.
     }
 
     private void ResetActiveQuickSelectRuntimePresentation()
@@ -7530,6 +7550,9 @@ public partial class MainViewModel : ViewModelBase
     }
 
     private void AppendDiagnosticEntry(string category, string message, string? entity = null)
+        => AppendDiagnosticEntry(category, message, entity, DiagnosticRefreshPriorityBackground);
+
+    private void AppendDiagnosticEntry(string category, string message, string? entity, DispatcherPriority refreshPriority)
     {
         var normalized = ControlLabelMarkup.Strip(message).Trim();
         if (string.IsNullOrWhiteSpace(normalized))
@@ -7565,14 +7588,69 @@ public partial class MainViewModel : ViewModelBase
             // everything that arrives before it runs is picked up by that single rebuild.
             if (_diagnosticRefreshQueued)
             {
+                // Already queued, but a later line may outrank what was queued (AutoTune progress
+                // behind a burst of gateway lines). Raise the pending rebuild rather than dropping
+                // the line, otherwise the urgent one waits for the next Background append.
+                _diagnosticRefreshPriority = MaxDiagnosticPriority(_diagnosticRefreshPriority, refreshPriority);
                 return;
             }
 
             _diagnosticRefreshQueued = true;
+            _diagnosticRefreshPriority = refreshPriority;
         }
 
-        Dispatcher.UIThread.Post(FlushDiagnosticTerminalText, DispatcherPriority.Background);
+        PostDiagnosticRefresh(refreshPriority);
     }
+
+    /// <summary>
+    /// Queues the single coalesced diagnostics rebuild. Posted at the caller's priority, and a
+    /// 250 ms timer is started as a backstop: the post alone can be starved for a long time when
+    /// the UI thread is busy (a chat turn, the 750 ms telemetry monitor, the launch countdown all
+    /// post at Input/Render/Loaded), which is how AutoTune progress used to appear minutes after
+    /// the profile had already been saved. The timer guarantees the line lands regardless.
+    /// </summary>
+    private void PostDiagnosticRefresh(DispatcherPriority priority)
+    {
+        Dispatcher.UIThread.Post(FlushDiagnosticTerminalText, priority);
+
+        // The timer must be created and started on the UI thread (DispatcherTimer is bound to it).
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            StartDiagnosticRefreshTimer();
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(StartDiagnosticRefreshTimer, priority);
+        }
+    }
+
+    private void StartDiagnosticRefreshTimer()
+    {
+        _diagnosticRefreshTimer ??= new DispatcherTimer { Interval = DiagnosticRefreshInterval };
+        _diagnosticRefreshTimer.Tick -= OnDiagnosticRefreshTimerTick;
+        _diagnosticRefreshTimer.Tick += OnDiagnosticRefreshTimerTick;
+        _diagnosticRefreshTimer.Start();
+    }
+
+    private void OnDiagnosticRefreshTimerTick(object? sender, EventArgs e)
+    {
+        // Stop first: the rebuild re-posts nothing, and a still-pending post will flush it.
+        _diagnosticRefreshTimer?.Stop();
+
+        bool pending;
+        lock (_diagnosticGate)
+        {
+            pending = _diagnosticRefreshQueued;
+        }
+
+        if (pending)
+        {
+            FlushDiagnosticTerminalText();
+        }
+    }
+
+    private static DispatcherPriority MaxDiagnosticPriority(DispatcherPriority left, DispatcherPriority right)
+        => left >= right ? left : right;
 
     private void FlushDiagnosticTerminalText()
     {
@@ -7580,6 +7658,7 @@ public partial class MainViewModel : ViewModelBase
         lock (_diagnosticGate)
         {
             _diagnosticRefreshQueued = false;
+            _diagnosticRefreshPriority = DiagnosticRefreshPriorityBackground;
             text = string.Join(Environment.NewLine, _diagnosticEntries);
         }
 
@@ -7759,7 +7838,9 @@ public partial class MainViewModel : ViewModelBase
 
         if (!Dispatcher.UIThread.CheckAccess())
         {
-            Dispatcher.UIThread.Post(() => ReportTuneProgress(normalized));
+            // Keep the priority on the hop: AutoTune reports from the tune task, and re-posting
+            // at the default would put the line back at the back of a busy UI queue.
+            Dispatcher.UIThread.Post(() => ReportTuneProgress(normalized), DiagnosticRefreshPriorityUrgent);
             return;
         }
 
@@ -7773,7 +7854,9 @@ public partial class MainViewModel : ViewModelBase
             _suppressStatusDiagnostic = false;
         }
 
-        AppendDiagnosticEntry("TUNE", normalized);
+        // Urgent, not Background: this is the progress the operator watches while AutoTune runs,
+        // and Background is starved by gateway turns and the telemetry monitor.
+        AppendDiagnosticEntry("TUNE", normalized, entity: null, refreshPriority: DiagnosticRefreshPriorityUrgent);
     }
 
     private static Task FlushUiAsync() => Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background).GetTask();
@@ -13349,8 +13432,12 @@ public partial class MainViewModel : ViewModelBase
         {
             _diagnosticEntries.Clear();
             _lastDiagnosticPayload = string.Empty;
+            // A queued rebuild would re-join the (now empty) list over the "cleared" notice.
+            _diagnosticRefreshQueued = false;
+            _diagnosticRefreshPriority = DiagnosticRefreshPriorityBackground;
         }
 
+        _diagnosticRefreshTimer?.Stop();
         DiagnosticTerminalText = "Diagnostic log cleared.";
     }
 
@@ -18679,14 +18766,10 @@ public partial class MainViewModel : ViewModelBase
 
         SyncQuickSelectLoadingPulseTimer();
 
-        if (highlightActiveSlot && _activeQuickSelectSlot is not null)
-        {
-            _activeQuickSelectInFlightKnown = _runtimeService.InFlightChatCount > 0;
-            if (_runtimeService.InFlightChatCount == 0)
-            {
-                RefreshQuickSelectSlotFacts(_activeQuickSelectSlot);
-            }
-        }
+        // Profile-derived card facts are refreshed on Save (see NoteActiveQuickSelectInFlightTransition).
+        // This runs from RefreshRouteSlotIndicators, which has ~28 call sites including the route
+        // indicator property changes, so re-reading the profile here would re-render the card from
+        // in-memory _config.Root far more often than the profile actually changes.
     }
 
     private void SyncQuickSelectLoadingPulseTimer()
@@ -24405,6 +24488,7 @@ public partial class MainViewModel : ViewModelBase
         LocalYarnUntickedByWizardNote = string.Empty;
         LocalVariantUseYarn = ParseBool(settings["LocalUseYarn"]?.ToString() ?? string.Empty, true);
         LocalVariantYarnMaxContext = CoerceLocalOption(settings["LocalYarnMaxContext"]?.ToString(), LocalYarnMaxContextOptions, "Auto");
+        LocalVariantMaxRunning = ParseInt(settings["BasaltMaxRunning"]?.ToString(), 4);
         LocalVariantSwaFull = CoerceOnOff(settings["LocalSwaFull"]?.ToString(), advice.EnableSwaFull ? "Enabled" : "Disabled");
         LocalVariantReasoning = CoerceLocalOption(settings["LocalReasoning"]?.ToString(), LocalReasoningOptions, "Off");
         LocalVariantChatParser = CoerceLocalOption(settings["LocalChatParser"]?.ToString(), LocalChatParserOptions, "Jinja");
@@ -24956,6 +25040,7 @@ public partial class MainViewModel : ViewModelBase
             ["LocalExtendContextIntoRam"] = LocalVariantExtendContextIntoRam.ToString(),
             ["LocalUseYarn"] = LocalVariantUseYarn.ToString(),
             ["LocalYarnMaxContext"] = LocalVariantYarnMaxContext,
+            ["BasaltMaxRunning"] = LocalVariantMaxRunning.ToString(CultureInfo.InvariantCulture),
             ["LocalFit"] = LocalVariantFit,
             ["LocalSwaFull"] = LocalVariantSwaFull,
             ["LocalReasoning"] = LocalVariantReasoning,
