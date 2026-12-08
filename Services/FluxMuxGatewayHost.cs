@@ -3800,7 +3800,13 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 if (perProfile.HasValue)
                 {
                     var (mode, trigger, keepT, keepTool, pinUser) = perProfile.Value;
-                    autoCompactEnabled = mode == "per-profile";
+                    // Enable auto-compact for any mode except "none". Previously this was
+                    // mode == "per-profile", which disabled it for "port-rules" mode (the default
+                    // when a profile exists but has no explicit LocalAutoCompactMode set). This
+                    // caused Basalt MoE models (which use "port-rules" mode) to skip the auto-compact
+                    // entirely, sending the full 3,500+ message history and failing with
+                    // exceed_context_size_error.
+                    autoCompactEnabled = mode != "none";
                     triggerPercent = trigger;
                     keepTurns = keepT;
                     keepToolResults = keepTool;
