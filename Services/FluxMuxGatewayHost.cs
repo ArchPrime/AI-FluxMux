@@ -937,18 +937,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
         var variant = Str(state, "local_variant");
         var perProfileMaxImages = GetLocalMaxForwardedImages?.Invoke(preferredModel, variant);
         var maxImages = perProfileMaxImages ?? portRules.MaxForwardedImages;
-        
-        // If the model has no vision projector, strip ALL images from the payload.
-        // Without a projector, the image is sent as a huge base64 string that llama-server
-        // counts as text tokens (~390K tokens for a 2M-char base64 string), causing the
-        // prompt to exceed the context limit.
-        var hasVisionProjector = GetLocalHasVisionProjector?.Invoke(preferredModel, variant) ?? true;
-        if (!hasVisionProjector && maxImages > 0)
-        {
-            Log("local chat: model has no vision projector; stripping all images from payload.");
-            maxImages = 0;
-        }
-        
+
         var droppedPictures = portRules.MaxPicturesEnabled
             ? LocalChatPayloadSignals.KeepMostRecentImages(payload, maxImages)
             : 0;
@@ -1318,7 +1307,8 @@ public sealed class FluxMuxGatewayHost : IDisposable
 
             if (!compactApplied && !isProbeRequest)
             {
-                compactApplied = TryApplyForwardCompact(payload, state, compactOn, measuredPromptTokens);
+                compactApplied = TryApplyForwardCompact(payload, state, compactOn, measuredPromptTokens,
+                    measuredFromAccurateEndpoint: measuredFromAccurateEndpoint);
                 // The count measured above is the chat before shortening. Without measuring again,
                 // the block check below refused a turn the last resort had just shortened
                 // ("blocked llama-server on a filling turn n_prompt=196864", 26 Nov).
@@ -3666,7 +3656,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
         }
     }
 
-    private bool TryApplyForwardCompact(JsonObject payload, JsonObject state, bool compactOn, int? measuredPromptTokens = null, bool forceCompact = false)
+    private bool TryApplyForwardCompact(JsonObject payload, JsonObject state, bool compactOn, int? measuredPromptTokens = null, bool forceCompact = false, bool measuredFromAccurateEndpoint = true)
     {
         var rules = CurrentRules();
 
@@ -3814,7 +3804,19 @@ public sealed class FluxMuxGatewayHost : IDisposable
                             CompactToolKeepTurns = keepToolResults,
                             CompactPreservedUserChars = pinUserChars
                         };
-                        var autoRatio = PromptTokenRatio(payload, measuredPromptTokens);
+                        var learnedRatio = PromptTokenRatio(payload, measuredPromptTokens);
+                        // When the measured count comes from an inaccurate endpoint (e.g. Basalt's
+                        // /tokenize, which under-counts MoE prompts and skips image tokens), the
+                        // learned ratio is too low, so FitsContext thinks the payload fits when it
+                        // doesn't, and the compaction stops too early. Use a conservative (higher)
+                        // ratio so the compaction is aggressive enough to fit the context. When the
+                        // count comes from an accurate endpoint (llama-server's input_tokens, or a
+                        // future Basalt /v1/status KV-ceiling), measuredFromAccurateEndpoint is true
+                        // and the learned ratio is used as-is — so FluxMux runs at full capacity
+                        // once the engine provides an accurate count.
+                        var autoRatio = measuredFromAccurateEndpoint
+                            ? learnedRatio
+                            : Math.Max(learnedRatio, 1.5);
                         if (LocalHistoryCompaction.TryCompactPayloadToFill(
                                 payload,
                                 autoRules,
