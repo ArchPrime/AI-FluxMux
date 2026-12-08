@@ -3749,9 +3749,19 @@ public sealed class FluxMuxGatewayHost : IDisposable
         // Harness's own shortening, ...). AI-FluxMux still keeps a last-resort shorten near the
         // Context limit, so a turn the Client app did not shorten in time runs instead of
         // being refused as too large.
-        if (!perProfile.HasValue
-            || string.Equals(perProfileMode, "none", StringComparison.OrdinalIgnoreCase)
-            || GetUserClientReinflatesContext?.Invoke() == true)
+        //
+        // EXCEPTION: when the prompt already exceeds the context (e.g. a fresh local session that
+        // inherits a long uncompacted history from another engine), the last-resort shorten to 95%
+        // of context is not enough. In that case, fall through to the wizard auto-compact below,
+        // which compacts to fit the context. This prevents a new Basalt session from sending the
+        // full 3,400-message history (2.8M chars) and failing with exceed_context_size_error.
+        var contextForGate = ParseInt(Str(state, "local_context"), 0);
+        var promptForGate = measuredPromptTokens ?? LocalRequestOverlayRouting.EstimatePromptTokens(payload);
+        var promptExceedsContext = contextForGate > 0 && promptForGate > contextForGate;
+
+        if ((!perProfile.HasValue || string.Equals(perProfileMode, "none", StringComparison.OrdinalIgnoreCase)
+             || GetUserClientReinflatesContext?.Invoke() == true)
+            && !promptExceedsContext)
         {
             return TryLastResortCompact(payload, state, rules, measuredPromptTokens);
         }
