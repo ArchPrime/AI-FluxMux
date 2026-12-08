@@ -232,6 +232,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
 
     public Func<string, string, (string Mode, double TriggerPercent, int KeepTurns, int KeepToolResults, int PinUserChars)? >? GetLocalAutoCompactSettings { get; set; }
     public Func<string, string, int?>? GetLocalMaxForwardedImages { get; set; }
+    public Func<string, string, bool>? GetLocalHasVisionProjector { get; set; }
     public Func<string, string, (int Context, string Offload)>? GetLocalProfileContextAndOffload { get; set; }
 
     /// <summary>
@@ -936,6 +937,18 @@ public sealed class FluxMuxGatewayHost : IDisposable
         var variant = Str(state, "local_variant");
         var perProfileMaxImages = GetLocalMaxForwardedImages?.Invoke(preferredModel, variant);
         var maxImages = perProfileMaxImages ?? portRules.MaxForwardedImages;
+        
+        // If the model has no vision projector, strip ALL images from the payload.
+        // Without a projector, the image is sent as a huge base64 string that llama-server
+        // counts as text tokens (~390K tokens for a 2M-char base64 string), causing the
+        // prompt to exceed the context limit.
+        var hasVisionProjector = GetLocalHasVisionProjector?.Invoke(preferredModel, variant) ?? true;
+        if (!hasVisionProjector && maxImages > 0)
+        {
+            Log("local chat: model has no vision projector; stripping all images from payload.");
+            maxImages = 0;
+        }
+        
         var droppedPictures = portRules.MaxPicturesEnabled
             ? LocalChatPayloadSignals.KeepMostRecentImages(payload, maxImages)
             : 0;

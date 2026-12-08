@@ -991,6 +991,7 @@ public sealed class FluxMuxRuntimeService
 		host.GenerationSpeed = _generationSpeedTracker;
 		host.EnrichState = EnrichProxyRuntimeState;
 		host.GetLocalAutoCompactSettings = GetLocalAutoCompactSettings;
+		host.GetLocalHasVisionProjector = GetLocalHasVisionProjector;
 		host.GetUserClientReinflatesContext = () => UserClientReinflatesContext;
 		// VIBE_STATE + paged-context engine. The engine is self-contained: it reads its config
 		// flags via injected delegates (backed by the per-profile GetProfileBool one-liners) and
@@ -1119,6 +1120,45 @@ public sealed class FluxMuxRuntimeService
 		catch
 		{
 			return null;
+		}
+	}
+
+	/// <summary>
+	/// Returns true when the model profile has a vision projector configured. When false, the
+	/// gateway strips all images from the payload before sending to llama-server, because without
+	/// a projector the image is sent as a huge base64 string that llama-server counts as text
+	/// tokens (~390K tokens for a 2M-char base64 string), causing the prompt to exceed the
+	/// context limit.
+	/// </summary>
+	private bool GetLocalHasVisionProjector(string model, string variant)
+	{
+		try
+		{
+			var config = LoadJsonCached(_configPath);
+			if (config is null)
+			{
+				return false;
+			}
+
+			var localProfiles = config["LocalProfiles"] as JsonObject;
+			if (localProfiles is null)
+			{
+				return false;
+			}
+
+			var key = model + "::" + variant;
+			var profile = localProfiles[key] as JsonObject;
+			if (profile is null)
+			{
+				return false;
+			}
+
+			var projectorPath = profile["LocalVisionProjectorPath"]?.ToString() ?? "";
+			return !string.IsNullOrWhiteSpace(projectorPath);
+		}
+		catch
+		{
+			return false;
 		}
 	}
 
