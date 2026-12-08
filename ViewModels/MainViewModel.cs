@@ -2820,17 +2820,19 @@ public partial class MainViewModel : ViewModelBase
     public partial bool LocalVariantExtendContextIntoRam { get; set; }
 
     /// <summary>
-    /// YaRN context extension (llama-server only). Basalt has its own context extension mechanism.
+    /// YaRN context extension (applies to both llama-server and Basalt models).
+    /// For llama-server: passed as --rope-scaling/--rope-scale CLI args.
+    /// For Basalt: goes into the model configuration.
     /// </summary>
-    public ServerType LocalVariantExtendContextIntoRamAppliesTo => ServerType.LlamaServer;
+    public ServerType LocalVariantExtendContextIntoRamAppliesTo => ServerType.Both;
 
     [ObservableProperty]
     public partial string LocalVariantYarnMaxContext { get; set; } = "Auto";
 
     /// <summary>
-    /// YaRN max context (llama-server only). Basalt has its own context extension mechanism.
+    /// YaRN max context (applies to both llama-server and Basalt models).
     /// </summary>
-    public ServerType LocalVariantYarnMaxContextAppliesTo => ServerType.LlamaServer;
+    public ServerType LocalVariantYarnMaxContextAppliesTo => ServerType.Both;
 
     /// <summary>
     /// Basalt max-running: the number of simultaneously running chats (slots). Each slot
