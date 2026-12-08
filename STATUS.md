@@ -2,6 +2,98 @@
 
 **New chat? Read `BRIEFING.md` first** — it has the specific open items, key file map, and testing instructions.
 
+## 🔴 BRIEF: Solving AI-FluxMux Mishandling of Basalt Model Contexts (12/8)
+
+**The core issue:** AI-FluxMux fails to properly handle context windows for Basalt MoE models (Qwen4, Qwen3.8-QUASAR, etc.), causing `exceed_context_size_error` on long chats that work fine on gguf/llama-server models.
+
+### What's Already Fixed (this session)
+
+**1. Auto-compact disabled for 'port-rules' mode** (commit `7135585`):
+- **Root cause:** Line 3803 set `autoCompactEnabled = mode == "per-profile"`. For Basalt MoE models, the profile's `LocalAutoCompactMode` is `"port-rules"` (the default when a profile exists but has no explicit setting), so `autoCompactEnabled` was **False**, and the auto-compact block was **skipped entirely**. The full 3,500+ message history was sent to Basalt, causing `exceed_context_size_error`.
+- **Fix:** Changed line 3803 to `autoCompactEnabled = mode != "none"`. Now both `"port-rules"` and `"per-profile"` modes enable the auto-compact, and only `"none"` disables it.
+- **Status:** ✅ **FIXED** — the auto-compact now runs for Basalt models.
+
+**2. Conservative compaction ratio for approximate counts** (commit `4e9c176`):
+- **Root cause:** The measured token count for Basalt comes from Basalt's `/tokenize` endpoint, which **under-counts** MoE prompts (skips image tokens, under-counts MoE). This makes the learned `PromptTokenRatio` too low, so `FitsContext` thinks the payload fits when it doesn't, and the auto-compact stops too early.
+- **Fix:** When the measured count is from an **inaccurate** endpoint (Basalt `/tokenize`), use a conservative ratio (`max(learnedRatio, 1.5)`) instead of the learned ratio. This makes the compaction aggressive enough to fit the context.
+- **Status:** ✅ **FIXED** — but **NOT YET VERIFIED** (the auto-compact was disabled by bug #1, so this fix couldn't be tested until bug #1 was fixed).
+
+**3. Removed "strip images when no vision projector" logic** (commit `5e9095c`):
+- **Root cause:** The logic was stripping ALL images for any model without a `LocalVisionProjectorPath` set — which is **every Basalt model** (Basalt embeds vision, no projector needed). This was crippling the chat.
+- **Fix:** Removed the logic from `FluxMuxGatewayHost.cs` (~line 941).
+- **Status:** ✅ **FIXED**.
+
+### What Still Needs Verification
+
+**The fixes are in the code but NOT YET VERIFIED in production.** The user needs to:
+1. **Run `build-fluxmux.bat`** to pick up the fixes.
+2. **Restart AI-FluxMux.**
+3. **Test with a long chat (3,000+ messages)** on a Basalt MoE model (Qwen4 or Qwen3.8-QUASAR).
+4. **Verify the turn runs** instead of failing with `exceed_context_size_error`.
+5. **Check the logs** for:
+   - An `auto-compact: prompt N tokens exceeded trigger M — shortened older turns before routing` line for the **Basalt** model (previously this only appeared for gguf).
+   - The `[payload-diag2]` line for the Basalt attempt now shows a **reduced** `msgCount` (compacted) rather than the full 3,400+.
+   - No "model has no vision projector; stripping all images" line (images should NOT be stripped for Basalt).
+
+### Diagnostics Still in Code (remove after confirming the fix works)
+
+The following diagnostic log lines were added during the investigation and should be removed once the fix is confirmed:
+- `[payload-diag2]` log line (`FluxMuxGatewayHost.cs` ~line 1010, commit `5d261f6`) — finds any string > 20K chars in the payload.
+- `[payload-diag]` log line (commit `12168de`) — counts structured image parts (superseded by `payload-diag2`).
+- `[compact-entry]` log line (commit `8117257`) — confirms `TryApplyForwardCompact` is being called for each engine.
+- `[compact-gate]` log line (commit `8117257`) — captures the gate decision inputs.
+- `[compact-pre-block]` log line (commit `1b35d70`) — captures `fullFidelityActive` and `autoContext`.
+- `[auto-compact-diag]` log line (commit `e4fc3c6`) — captures the exact auto-compact decision.
+- Engine-selection diagnostic (`FluxMuxRuntimeService.cs`, commit `2728a67`) — logs `modelPath`/`useBasalt`/`engineName` at launch.
+
+### Changed-Condition Triggers (for a subsequent chat to refine)
+
+**If Basalt adds `/v1/status` (or any accurate KV-ceiling / token-count endpoint):**
+- Update `LocalPromptTokenCounter.CountDetailedAsync` to query it and return `FromAccurateEndpoint: true`.
+- The conservative ratio will then stop applying automatically.
+- **Do NOT remove the 1.5 floor** until the new endpoint is confirmed accurate in the logs.
+
+**If the 1.5 floor is too aggressive** (over-compacts, losing context fidelity on MoE models that actually fit):
+- Lower it (e.g. 1.2) or make it a per-profile setting.
+- The trigger to check: a Basalt turn that *should* fit (prompt < context) is being compacted anyway.
+
+**If the 1.5 floor is not aggressive enough** (still fails with `exceed_context_size_error`):
+- Raise it, or investigate whether `TryCompactPayloadToFill` has a turn-count limit that prevents it from reducing a 3,400+ message history.
+
+**If Basalt fixes its `/tokenize` endpoint to count MoE prompts accurately:**
+- The `FromAccurateEndpoint` flag will still be `false` (it's keyed to the *endpoint*, not the *accuracy*).
+- Add a check that the `/tokenize` count is now reliable and flip `FromAccurateEndpoint` to `true`.
+
+**If the image-strip removal causes a regression** (a model that genuinely lacks vision now gets a huge base64 blob):
+- The removal was correct for Basalt (embedded vision) but may be wrong for a hypothetical model that has neither a projector NOR embedded vision.
+- The trigger to check: a model that cannot see images at all now receives a multi-MB base64 string and fails.
+
+### Key Files
+
+- `Services/FluxMuxGatewayHost.cs` — `TryApplyForwardCompact` (`:3669`), auto-compact block (`:3803`), `FitsContext` (`:3433`), `PromptTokenRatio` (`:3321`), `TryLastResortCompact` (`:3442`), image-strip removal (`~:941`).
+- `Services/LocalPromptTokenCounter.cs` — `CountDetailedAsync` (`:54`), `TryLlamaServerInputTokensAsync` (`:86`, accurate), `TryBasaltTokenizeAsync` (`:168`, approximate — under-counts MoE + skips images).
+- `Services/LocalHistoryCompaction.cs` — `TryCompactPayloadToFill` (the compaction algorithm).
+- `Services/BasaltEngineService.cs` — `ResolveEngine` (`.basalt` → basalt.exe), `ResolveBasaltPath`.
+- Logs: `Workspace/Logs/Proxy_Cloud_Handshake.log` (route-decide, `[payload-diag2]`, auto-compact, exceed_context lines), `Workspace/Logs/launch_monitor.log` (engine selection).
+
+### External References
+
+- Basalt GitHub: `github.com/jesdga95/basalt` — README (Qwen4-35B-A3B = 1M native context, all models read images natively).
+- Issue #1792: "qwen4exp: when total KV backing reaches physical capacity, decode falls off a cliff instead of degrading gracefully" — requests `context.elastic_kv_ceiling` from `/v1/status`.
+- Issue #1889: "KV pool takes 6.4 GiB per card of expert residency — prefill +8-30%, decode -18%" — KV reservation trades off against expert residency.
+
+### The "Older pictures were not forwarded to llama-server" Message
+
+**What it is:** A user-facing notice injected by `LocalChatPayloadSignals.KeepMostRecentImages` when older pictures are dropped from the payload to save space.
+
+**Why it's problematic:**
+- It's **wrong** for Basalt (which has vision built in — it's not "llama-server" and it doesn't need pictures "attached in the Client app").
+- It's **redundant** (the VIBE STATE already strips it from the chat context).
+
+**Current status:** The message is still injected (the code was not changed), but the VIBE STATE cleanup (`FluxMuxGatewayHost.cs:5787-5798`) strips it from the chat context. The message appears in the raw payload but is removed before the model sees it.
+
+**Should it be removed?** The message is harmless (it's stripped from the VIBE STATE), but it's confusing. If the user wants to remove it, the fix is to stop injecting it in `LocalChatPayloadSignals.KeepMostRecentImages` (line 176).
+
 ## 🔴 OPEN: UI unresponsiveness + crash on Environment tab double-click (12/8)
 
 **Symptom (user report):** "AI-FluxMux has begun to have periods of unresponsiveness. When, for example, clicking a second time on the Environment tab after the first click failed to change tabs to that one, it will just crash to desktop."
