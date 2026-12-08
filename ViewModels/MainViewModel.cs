@@ -2807,9 +2807,6 @@ public partial class MainViewModel : ViewModelBase
     public partial bool LocalVariantExtendContextIntoRam { get; set; }
 
     [ObservableProperty]
-    public partial bool LocalVariantUseYarn { get; set; } = true;
-
-    [ObservableProperty]
     public partial string LocalVariantYarnMaxContext { get; set; } = "Auto";
 
     /// <summary>
@@ -16839,8 +16836,7 @@ public partial class MainViewModel : ViewModelBase
                 extendContextIntoRam: false,
                 LocalVariantYarnMaxContext,
                 ComputeEffectiveKvBytesPerToken(),
-                kvCacheChoice: null,
-                LocalVariantUseYarn);
+                kvCacheChoice: null);
             var vramKv = LocalPrioritySettingsCalculator.ClampKvCacheTypeAtOrAboveMinimum(
                 vramSettings.GetValueOrDefault("LocalKvCacheTypeK"));
             if (!string.IsNullOrWhiteSpace(vramKv)
@@ -16850,11 +16846,6 @@ public partial class MainViewModel : ViewModelBase
                 LocalVariantKvCacheTypeV = vramKv;
             }
         }
-        UpdateLocalKvCacheWizardInfo();
-    }
-    partial void OnLocalVariantUseYarnChanged(bool value)
-    {
-        HandleLocalDetailedSettingsChanged();
         UpdateLocalKvCacheWizardInfo();
     }
     partial void OnLocalVariantYarnMaxContextChanged(string value)
@@ -23853,7 +23844,6 @@ public partial class MainViewModel : ViewModelBase
         settings["LocalRopeScaling"] = LocalVariantRopeScaling;
         settings["LocalRopeScale"] = LocalVariantRopeScale;
         settings["LocalExtendContextIntoRam"] = LocalVariantExtendContextIntoRam;
-        settings["LocalUseYarn"] = LocalVariantUseYarn;
         settings["LocalYarnMaxContext"] = LocalVariantYarnMaxContext;
         settings["LocalFit"] = LocalVariantFit;
         settings["LocalSwaFull"] = LocalVariantSwaFull;
@@ -24486,7 +24476,6 @@ public partial class MainViewModel : ViewModelBase
         LocalVariantExtendContextIntoRam = ParseBool(settings["LocalExtendContextIntoRam"]?.ToString() ?? string.Empty, false);
         // The note belongs to the profile it was written for.
         LocalYarnUntickedByWizardNote = string.Empty;
-        LocalVariantUseYarn = ParseBool(settings["LocalUseYarn"]?.ToString() ?? string.Empty, true);
         LocalVariantYarnMaxContext = CoerceLocalOption(settings["LocalYarnMaxContext"]?.ToString(), LocalYarnMaxContextOptions, "Auto");
         LocalVariantMaxRunning = ParseInt(settings["BasaltMaxRunning"]?.ToString(), 4);
         LocalVariantSwaFull = CoerceOnOff(settings["LocalSwaFull"]?.ToString(), advice.EnableSwaFull ? "Enabled" : "Disabled");
@@ -25038,7 +25027,6 @@ public partial class MainViewModel : ViewModelBase
             ["LocalRopeScaling"] = LocalVariantRopeScaling,
             ["LocalRopeScale"] = LocalVariantRopeScale,
             ["LocalExtendContextIntoRam"] = LocalVariantExtendContextIntoRam.ToString(),
-            ["LocalUseYarn"] = LocalVariantUseYarn.ToString(),
             ["LocalYarnMaxContext"] = LocalVariantYarnMaxContext,
             ["BasaltMaxRunning"] = LocalVariantMaxRunning.ToString(CultureInfo.InvariantCulture),
             ["LocalFit"] = LocalVariantFit,
@@ -25426,7 +25414,6 @@ public partial class MainViewModel : ViewModelBase
             ModelMaxCtx = advice.ModelMaxCtx,
             GpuOffloadMode = LocalVariantGpuOffloadMode,
             ExtendContextIntoRam = LocalVariantExtendContextIntoRam,
-            UseYarn = LocalVariantUseYarn,
             YarnMaxContext = LocalVariantYarnMaxContext,
             SpecType = LocalVariantSpecType,
             ContextPagingEnabled = false,
@@ -25881,8 +25868,7 @@ public partial class MainViewModel : ViewModelBase
             LocalVariantExtendContextIntoRam,
             LocalVariantYarnMaxContext,
             ComputeEffectiveKvBytesPerToken(),
-            LocalKvCacheWizardChoice.Equals("Auto", StringComparison.OrdinalIgnoreCase) ? null : LocalKvCacheWizardChoice,
-            LocalVariantUseYarn);
+            LocalKvCacheWizardChoice.Equals("Auto", StringComparison.OrdinalIgnoreCase) ? null : LocalKvCacheWizardChoice);
     }
 
     /// <summary>
@@ -26161,7 +26147,6 @@ public partial class MainViewModel : ViewModelBase
             ["LocalRopeScaling"] = LocalVariantRopeScaling,
             ["LocalRopeScale"] = LocalVariantRopeScale,
             ["LocalExtendContextIntoRam"] = LocalVariantExtendContextIntoRam.ToString(),
-            ["LocalUseYarn"] = LocalVariantUseYarn.ToString(),
             ["LocalYarnMaxContext"] = LocalVariantYarnMaxContext,
             ["LocalFit"] = LocalVariantFit,
             ["LocalSwaFull"] = LocalVariantSwaFull,
@@ -26279,7 +26264,6 @@ public partial class MainViewModel : ViewModelBase
         LocalVariantRopeScaling = settings.GetValueOrDefault("LocalRopeScaling", LocalVariantRopeScaling);
         LocalVariantRopeScale = settings.GetValueOrDefault("LocalRopeScale", LocalVariantRopeScale);
         LocalVariantExtendContextIntoRam = ParseBool(settings.GetValueOrDefault("LocalExtendContextIntoRam", LocalVariantExtendContextIntoRam.ToString()), LocalVariantExtendContextIntoRam);
-        LocalVariantUseYarn = ParseBool(settings.GetValueOrDefault("LocalUseYarn", LocalVariantUseYarn.ToString()), LocalVariantUseYarn);
         LocalVariantYarnMaxContext = settings.GetValueOrDefault("LocalYarnMaxContext", LocalVariantYarnMaxContext);
         LocalVariantFit = settings.GetValueOrDefault("LocalFit", LocalVariantFit);
         LocalVariantSwaFull = settings.GetValueOrDefault("LocalSwaFull", LocalVariantSwaFull);
@@ -26328,7 +26312,7 @@ public partial class MainViewModel : ViewModelBase
             return string.Empty;
         }
 
-        var yarnState = LocalVariantUseYarn ? "with YaRN rope scaling" : "without YaRN (native rope only)";
+        var yarnState = LocalVariantRopeScaling.Equals("yarn", StringComparison.OrdinalIgnoreCase) ? "with YaRN rope scaling" : "without YaRN (native rope only)";
         return $" Context was extended from the native {advice.ModelMaxCtx:N0} to {effectiveContext:N0} tokens {yarnState}.";
     }
 
