@@ -1082,11 +1082,25 @@ internal static class Program
             log("InstallBasaltServeModule: downloading Basalt source...");
             string serveDirUrl = "https://github.com/jesdga95/basalt/archive/refs/heads/main.zip";
             string tempSourceZip = Path.Combine(Path.GetTempPath(), "basalt_source_" + Guid.NewGuid().ToString("N") + ".zip");
-            using var srcResponse = http.GetAsync(serveDirUrl, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None).GetAwaiter().GetResult();
-            srcResponse.EnsureSuccessStatusCode();
-            using var srcStream = srcResponse.Content.ReadAsStreamAsync(CancellationToken.None).GetAwaiter().GetResult();
-            using var srcFile = File.Create(tempSourceZip);
-            srcStream.CopyTo(srcFile);
+
+            // Download the source zip to a temp file. The FileStream (srcFile) must be DISPOSED
+            // before the zip is extracted, because File.Create opens the file with an exclusive
+            // lock on Windows — if it's still open when ZipFile.ExtractToDirectory runs, the
+            // extract fails with "The process cannot access the file ... because it is being
+            // used by another process." (This was the bug: the 'using' declarations disposed the
+            // streams only at the end of the method, after the extract had already failed.)
+            byte[] sourceZipBytes;
+            using (var srcResponse = http.GetAsync(serveDirUrl, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None).GetAwaiter().GetResult())
+            {
+                srcResponse.EnsureSuccessStatusCode();
+                using var srcStream = srcResponse.Content.ReadAsStreamAsync(CancellationToken.None).GetAwaiter().GetResult();
+                using var ms = new MemoryStream();
+                srcStream.CopyTo(ms);
+                sourceZipBytes = ms.ToArray();
+            }
+            // srcResponse and srcStream are now disposed; the download is fully complete.
+            File.WriteAllBytes(tempSourceZip, sourceZipBytes);
+            // tempSourceZip is now fully written and NOT locked by any open handle.
 
             string extractDir = Path.Combine(Path.GetTempPath(), "basalt_source_extract_" + Guid.NewGuid().ToString("N"));
             System.IO.Compression.ZipFile.ExtractToDirectory(tempSourceZip, extractDir);
