@@ -725,10 +725,41 @@ public partial class MainViewModel : ViewModelBase
                 }
             });
         };
+        _runtimeService.ChatCompletedNotice += () =>
+        {
+            SafeUiInvoke(() =>
+            {
+                // A real request has finished. Clear the bottom bar even when it produced no
+                // visible content (reasoning-only, empty, failed, or cancelled). This is the
+                // authoritative completion signal; the generation timer's telemetry check is
+                // only a secondary safeguard and must not be the sole way out of the phase.
+                StopGenerationTimer();
+                StopPrefillTimer();
+                ResetPrefillIndicatorToIdle();
+            });
+        };
         _runtimeService.PrefillFirstByteNotice += elapsedMs =>
         {
             SafeUiInvoke(() =>
             {
+                // Persistent diagnostic: Debug.WriteLine is not reliably captured when the
+                // desktop app is launched outside a debugger. Write through the runtime's
+                // gateway log so phase transitions can be correlated with gateway requests.
+                var hasVisibleContent = _runtimeService.HasVisibleContentForCurrentRequest?.Invoke() ?? false;
+                _runtimeService.WriteGatewayDiagnostic(
+                    $"[ui-generation] PrefillFirstByteNotice: elapsedMs={elapsedMs} " +
+                    $"PrefillInProgress={PrefillInProgress} BottomBarPhase={BottomBarPhase} " +
+                    $"cycle={_prefillCycleId} activeCycle={_activePrefillCycleId} " +
+                    $"visibleContent={hasVisibleContent}");
+
+                // An early SSE/header first-byte notice is not evidence that the model has
+                // started producing a user-visible reply. Only a genuine visible-content
+                // event may end prefill and switch the bottom bar to "Generating…".
+                if (!hasVisibleContent)
+                {
+                    return;
+                }
+
                 // Stale-notice guard (Cline agentic-loop): if a NEW prefill has started since this
                 // one (i.e. _prefillCycleId has advanced past _activePrefillCycleId), this
                 // first-byte notice belongs to the PREVIOUS request, which is no longer the active

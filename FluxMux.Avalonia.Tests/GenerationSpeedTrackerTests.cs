@@ -51,6 +51,55 @@ public sealed class GenerationSpeedTrackerTests
     }
 
     [Fact]
+    public void JsonBody_visible_content_is_detected()
+    {
+        var message = """
+            {"choices":[{"message":{"content":"hello"},"finish_reason":"stop"}]}
+            """;
+        var toolCall = """
+            {"choices":[{"message":{"tool_calls":[{"function":{"name":"read","arguments":"{}"}}]}}]}
+            """;
+
+        Assert.True(OpenAiStreamTelemetryProxy.JsonBodyHasVisibleContent(
+            System.Text.Encoding.UTF8.GetBytes(message)));
+        Assert.True(OpenAiStreamTelemetryProxy.JsonBodyHasVisibleContent(
+            System.Text.Encoding.UTF8.GetBytes(toolCall)));
+    }
+
+    [Fact]
+    public void JsonBody_reasoning_empty_and_malformed_have_no_visible_content()
+    {
+        var reasoning = """
+            {"choices":[{"message":{"reasoning_content":"thinking"},"finish_reason":"stop"}]}
+            """;
+        var empty = """
+            {"choices":[{"message":{"content":""},"finish_reason":"stop"}]}
+            """;
+
+        Assert.False(OpenAiStreamTelemetryProxy.JsonBodyHasVisibleContent(
+            System.Text.Encoding.UTF8.GetBytes(reasoning)));
+        Assert.False(OpenAiStreamTelemetryProxy.JsonBodyHasVisibleContent(
+            System.Text.Encoding.UTF8.GetBytes(empty)));
+        Assert.False(OpenAiStreamTelemetryProxy.JsonBodyHasVisibleContent(
+            System.Text.Encoding.UTF8.GetBytes("not json")));
+        Assert.False(OpenAiStreamTelemetryProxy.JsonBodyHasVisibleContent(ReadOnlySpan<byte>.Empty));
+    }
+
+    [Fact]
+    public void SseHeaderAndEmptyDataLinesAreNotVisibleContent()
+    {
+        Assert.False(OpenAiStreamTelemetryProxy.SseLineHasVisibleContent("data: [DONE]"));
+        Assert.False(OpenAiStreamTelemetryProxy.SseLineHasVisibleContent("data: {}"));
+        Assert.False(OpenAiStreamTelemetryProxy.SseLineHasVisibleContent(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}"));
+        Assert.False(OpenAiStreamTelemetryProxy.SseLineHasVisibleContent(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}"));
+
+        Assert.True(OpenAiStreamTelemetryProxy.SseLineHasVisibleContent(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}"));
+    }
+
+    [Fact]
     public void EstimateTokenCount_uses_character_heuristic()
     {
         Assert.Equal(0, GenerationSpeedTracker.EstimateTokenCount(string.Empty));

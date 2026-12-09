@@ -419,6 +419,20 @@ public sealed class FluxMuxGatewayHost : IDisposable
     public Action<long>? ReportThinkingStarted { get; set; }
 
     /// <summary>
+    /// Raised when a real (non-probe) chat request finishes, whether it produced visible
+    /// content, reasoning only, an error, or was cancelled. The UI uses this to clear the
+    /// bottom-bar generation phase even when no visible reply reached the Client app.
+    /// </summary>
+    public Action? ReportChatCompleted { get; set; }
+
+    /// <summary>
+    /// Set by the gateway when the current request has produced its first VISIBLE content
+    /// token. The UI uses this to distinguish a genuine generation transition from an
+    /// early SSE/header first-byte notice, which must not switch the bar to "Generating…".
+    /// </summary>
+    public Func<bool>? HasVisibleContentForCurrentRequest { get; set; }
+
+    /// <summary>
     /// The estimated prefill duration in seconds for the current turn, set by the UI
     /// when prefill starts. The hang detection uses this estimate to decide when to
     /// show the "wait longer" dialog: the dialog only appears if the elapsed time
@@ -772,6 +786,14 @@ public sealed class FluxMuxGatewayHost : IDisposable
         // prefill into a hard Long-load first-byte timeout.
         var isProbeRequest =
             context.Request.Headers[CloudEndpointValidationProbe.ProbeRequestHeader]?.Any() ?? false;
+
+        // Diagnostic: log every non-probe request that arrives at the gateway, so we can
+        // identify what's triggering the phantom "Generating…" display during launch.
+        if (!isProbeRequest)
+        {
+            Log($"[gateway-request] non-probe request: user-agent={context.Request.UserAgent ?? "null"} " +
+                $"x-title={context.Request.Headers["X-Title"] ?? "null"}");
+        }
 
         // Limit concurrent REAL requests to the local model to 1. When the client sends multiple
         // real requests concurrently (e.g., retries, or two overlapping turns), the model
@@ -2053,6 +2075,11 @@ public sealed class FluxMuxGatewayHost : IDisposable
         }
         var sseStarted = false;
         LocalStreamHangClock? hangClock = null;
+        // Request-scoped visible-content flag. The UI must not enter "Generating…" from an
+        // early SSE/header first-byte notice; it may do so only after this request has
+        // actually produced a visible content token.
+        _hasVisibleContentForCurrentRequest = false;
+        var visibleContentStarted = false;
         try
         {
             // Detect long-load profile (YaRN / extended-context / GPU+CPU) BEFORE computing
@@ -2531,6 +2558,8 @@ public sealed class FluxMuxGatewayHost : IDisposable
                             // capped prefill-estimate deadline in effect. After this, the normal
                             // post-first-byte stall deadline governs.
                             hangClock?.NoteContentToken();
+                            visibleContentStarted = true;
+                            _hasVisibleContentForCurrentRequest = true;
                             ReportPrefillFirstByte?.Invoke(prefillMs);
                         },
                         onFirstReasoningToken: () =>
@@ -2631,7 +2660,15 @@ public sealed class FluxMuxGatewayHost : IDisposable
             }
             var nonStreamStopwatch = Stopwatch.StartNew();
             var bytes = await response.Content.ReadAsByteArrayAsync(timeoutCts.Token).ConfigureAwait(false);
-            ReportPrefillFirstByte?.Invoke(nonStreamStopwatch.ElapsedMilliseconds);
+            // Non-streaming responses have no SSE token callbacks. Inspect the completed JSON
+            // body so the generation phase starts only when the reply contains visible content.
+            // A reasoning-only, empty, or malformed body must not leave "Generating…" on screen.
+            if (OpenAiStreamTelemetryProxy.JsonBodyHasVisibleContent(bytes))
+            {
+                visibleContentStarted = true;
+                _hasVisibleContentForCurrentRequest = true;
+                ReportPrefillFirstByte?.Invoke(nonStreamStopwatch.ElapsedMilliseconds);
+            }
             _generationSpeed?.ProcessJsonBody(bytes);
             if (ReplyUsage.TryRead(Encoding.UTF8.GetString(bytes), out var servedPrompt, out var servedCompletion))
             {
@@ -2798,9 +2835,15 @@ public sealed class FluxMuxGatewayHost : IDisposable
             if (!isProbeRequest)
             {
                 _generationSpeed?.Complete();
+                // The request is over regardless of whether it produced visible content.
+                // Clear any prefill/generation phase so a reasoning-only, empty, failed, or
+                // cancelled background request cannot leave "Generating…" on the bottom bar.
+                ReportChatCompleted?.Invoke();
             }
         }
     }
+
+    private volatile bool _hasVisibleContentForCurrentRequest;
 
     private static void ApplyUpstreamHeaders(HttpRequestMessage request, JsonObject state, string provider)
     {
@@ -6470,6 +6513,27 @@ public sealed class FluxMuxGatewayHost : IDisposable
     {
         var existing = LoadRecommend();
         return Str(existing, "status").Equals("pending", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Writes a diagnostic line to the gateway's persistent rolling log without treating it
+    /// as a user-facing gateway event. Used by the runtime service to correlate UI phase
+    /// transitions with gateway requests.
+    /// </summary>
+    public void WriteDiagnosticLog(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return;
+        }
+
+        try
+        {
+            RollingLogFile.For(_logPath).WriteLine(message);
+        }
+        catch
+        {
+        }
     }
 
     private void Log(string message)

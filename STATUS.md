@@ -2,6 +2,34 @@
 
 **New chat? Read `BRIEFING.md` first** — it has the specific open items, key file map, and testing instructions.
 
+## 🟡 FIXED IN SOURCE — Phantom "Generating..." Display (12/10)
+
+**Symptom (user report):** "After the model becomes ready but before I type any message, the progress bar switches on and says 'Generating... (this may take a while) 42s · waiting for tok...' This causes confusion — I wait for a message that never comes."
+
+**Root cause:**
+The bottom-bar phase was driven by two incomplete signals:
+1. The launch probe was excluded from `ReportPrefillStarted`, but the non-streaming path still called `ReportPrefillFirstByte` unconditionally. A background/non-streaming request could therefore enter the generation phase without a user-visible reply.
+2. The generation timer stopped only when its telemetry snapshot became inactive. A reasoning-only, empty, failed, or cancelled request could leave the phase stranded after the request had already finished.
+
+**Fix:**
+- Probe requests remain excluded from prefill, generation-speed tracking, and the new completion signal.
+- Non-streaming responses now inspect the completed JSON body and enter the generation phase only when it contains visible content (`content`, `text`, or tool calls). Reasoning-only, empty, and malformed bodies do not.
+- Streaming responses continue to enter generation on the first visible content token, preserving the existing prefill/thinking behaviour.
+- Every real request now raises an explicit completion signal in the gateway's `finally` path. The UI stops both timers and resets the bottom bar even when no visible message was produced.
+- The previous readiness/grace-period approach was not reinstated: it suppressed legitimate prefill cycles and was reverted in commit `722e4c6`.
+
+**Verification:**
+- Application build succeeded in an isolated output while AI-FluxMux was running.
+- `GenerationSpeedTrackerTests`: 10 passed, 0 failed (including new visible/reasoning-only/empty/malformed JSON-body regression tests).
+- Live confirmation still requires rebuilding/restarting the running app and observing a launch plus a background request.
+
+**Key files:**
+- `Services/FluxMuxGatewayHost.cs` — probe exclusion, non-streaming visible-content check, `ReportChatCompleted`.
+- `Services/OpenAiStreamTelemetryProxy.cs` — `JsonBodyHasVisibleContent`.
+- `Services/FluxMuxRuntimeService.cs` — `ChatCompletedNotice` forwarding.
+- `ViewModels/MainViewModel.cs` — authoritative bottom-bar completion reset.
+- `FluxMux.Avalonia.Tests/GenerationSpeedTrackerTests.cs` — regression coverage.
+
 ## 🔴 BRIEF: Solving AI-FluxMux Mishandling of Basalt Model Contexts (12/8)
 
 **The core issue:** AI-FluxMux fails to properly handle context windows for Basalt MoE models (Qwen4, Qwen3.8-QUASAR, etc.), causing `exceed_context_size_error` on long chats that work fine on gguf/llama-server models.

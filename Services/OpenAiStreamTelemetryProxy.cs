@@ -250,6 +250,68 @@ public static class OpenAiStreamTelemetryProxy
         }
     }
 
+    /// <summary>
+    /// Inspects a completed, non-streaming OpenAI-compatible JSON response for visible
+    /// content. Unlike reasoning-only, empty, or malformed bodies, visible content means
+    /// the Client app has something to display, so the UI may enter the generation phase.
+    /// </summary>
+    internal static bool JsonBodyHasVisibleContent(ReadOnlySpan<byte> body)
+    {
+        if (body.IsEmpty)
+        {
+            return false;
+        }
+
+        try
+        {
+            var json = Encoding.UTF8.GetString(body);
+            if (JsonNode.Parse(json) is not JsonObject root)
+            {
+                return false;
+            }
+
+            if (root["choices"] is not JsonArray choices)
+            {
+                return false;
+            }
+
+            foreach (var choiceNode in choices)
+            {
+                if (choiceNode is not JsonObject choice)
+                {
+                    continue;
+                }
+
+                if (choice["message"] is JsonObject message
+                    && (HasNonEmptyString(message["content"])
+                        || HasNonEmptyString(message["text"])
+                        || message["tool_calls"] is JsonArray { Count: > 0 }))
+                {
+                    return true;
+                }
+
+                if (choice["delta"] is JsonObject delta
+                    && (HasNonEmptyString(delta["content"])
+                        || HasNonEmptyString(delta["text"])
+                        || delta["tool_calls"] is JsonArray { Count: > 0 }))
+                {
+                    return true;
+                }
+
+                if (choice["text"] is not null)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static bool IsDoneDataLine(string line)
     {
         if (!line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
@@ -383,6 +445,8 @@ public static class OpenAiStreamTelemetryProxy
     /// to switch from "Thinking…" (or "Prefilling…") to "Generating…", and for the hang clock to
     /// mark the prefill/thinking window as over. Reasoning tokens do NOT count as visible content.
     /// </summary>
+    internal static bool SseLineHasVisibleContent(string line) => HasVisibleContentToken(line);
+
     private static bool HasVisibleContentToken(string line)
     {
         if (string.IsNullOrWhiteSpace(line) || !line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))

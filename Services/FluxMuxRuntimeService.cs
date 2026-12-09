@@ -624,6 +624,20 @@ public sealed class FluxMuxRuntimeService
 	public event Action<long>? ThinkingStartedNotice;
 
 	/// <summary>
+	/// Raised when a real (non-probe) chat request finishes, regardless of whether it
+	/// produced visible content. The UI clears the bottom-bar phase so a background or
+	/// reasoning-only request cannot leave "Generating…" on screen.
+	/// </summary>
+	public event Action? ChatCompletedNotice;
+
+	/// <summary>
+	/// True when the current real request has produced its first visible content token.
+	/// The UI uses this to avoid treating an early SSE/header first-byte notice as the
+	/// start of generation.
+	/// </summary>
+	public Func<bool>? HasVisibleContentForCurrentRequest { get; set; }
+
+	/// <summary>
 	/// Sets the estimated prefill duration on the gateway host so the hang detection
 	/// can use it to decide when to show the "wait longer" dialog. The dialog only
 	/// appears if the elapsed time exceeds BOTH the FirstByteDeadline AND this estimate.
@@ -1072,6 +1086,8 @@ public sealed class FluxMuxRuntimeService
 			PrefillFirstByteNotice?.Invoke(elapsedMs);
 		};
 		host.ReportThinkingStarted = elapsedMs => ThinkingStartedNotice?.Invoke(elapsedMs);
+		host.ReportChatCompleted = () => ChatCompletedNotice?.Invoke();
+		host.HasVisibleContentForCurrentRequest = () => _gatewayHost?.HasVisibleContentForCurrentRequest?.Invoke() ?? false;
 		host.PortRules = _portForwardingRules;
 		TryCaptureAndRedactExistingRuntimeState();
 		return host;
@@ -13162,6 +13178,21 @@ private List<GpuProcessUse> CollectGpuProcessUses()
 	/// Returns an empty string when no local model is currently managed.
 	/// </summary>
 	public string ManagedLocalGpuOffloadMode => _managedLocalGpuOffloadMode;
+
+	/// <summary>
+	/// Writes a diagnostic line to the gateway's persistent rolling log. Used by UI-side
+	/// phase handlers so gateway requests and bottom-bar transitions can be correlated
+	/// after the fact, without relying on debugger-only output.
+	/// </summary>
+	public void WriteGatewayDiagnostic(string message)
+	{
+		if (_gatewayHost is null || string.IsNullOrWhiteSpace(message))
+		{
+			return;
+		}
+
+		_gatewayHost.WriteDiagnosticLog(message);
+	}
 
 	/// <summary>
 	/// The log directory where runtime logs are written.
