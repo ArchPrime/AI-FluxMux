@@ -784,11 +784,18 @@ public partial class MainViewModel : ViewModelBase
                     || StatusMessage.Equals("Ready", StringComparison.OrdinalIgnoreCase)
                     || StatusMessage.Contains("ready", StringComparison.OrdinalIgnoreCase);
                 
-                if (!modelIsReady)
+                // Also don't start the generation timer for the first few seconds after the model
+                // becomes ready. This suppresses the phantom "Generating..." that appears when a
+                // Client app (Cline/Harness) sends a request automatically right after launch.
+                // Real user messages will still show "Generating..." after this grace period.
+                bool recentlyReady = _lastModelReadyUtc.HasValue 
+                    && (DateTime.UtcNow - _lastModelReadyUtc.Value).TotalSeconds < 5;
+                
+                if (!modelIsReady || recentlyReady)
                 {
-                    // Model isn't ready yet. Don't show "Generating..." - just clear the prefill
-                    // state and wait. The generation phase will start when the model is ready
-                    // and a real user message is processed.
+                    // Model isn't ready yet, or just became ready. Don't show "Generating..." -
+                    // just clear the prefill state and wait. The generation phase will start when
+                    // a real user message is processed after the grace period.
                     PrefillStatusText = string.Empty;
                     PrefillEtaText = string.Empty;
                     PrefillInProgress = false;
@@ -6932,6 +6939,7 @@ public partial class MainViewModel : ViewModelBase
     public IReadOnlyList<string> DesktopGpuChoices { get; } = WindowsGpuPreference.Choices;
 
     private DateTime _lastGpuVramScanUtc = DateTime.MinValue;
+    private DateTime? _lastModelReadyUtc = null;
     private static readonly TimeSpan GpuVramScanCooldown = TimeSpan.FromSeconds(30);
 
     private bool CanScanGpuVram() => !GpuVramScanning;
@@ -12423,6 +12431,11 @@ public partial class MainViewModel : ViewModelBase
         // on the UI thread is suppressed (its guard sees the flag set) instead of
         // overwriting the ready notice with a stale "estimated time left" line.
         StopLocalLaunchCountdownMonitor();
+
+        // Record when the model became ready. This is used to suppress the phantom
+        // "Generating..." display for the first few seconds after launch (when a Client
+        // app might send a request automatically).
+        _lastModelReadyUtc = DateTime.UtcNow;
 
         _lastHealthDetail = details;
         ConnectionHealthText = details;
