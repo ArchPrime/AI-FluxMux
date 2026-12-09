@@ -15110,6 +15110,8 @@ public partial class MainViewModel : ViewModelBase
         {
             StatusMessage = "AutoTune settings saved. Launch the model to use the new settings, or click Validate to endpoint to test them and offer this profile in Quick Select.";
             _autoTuneCompletedUnsaved = false;
+            // Clear the AutoTune info text so it doesn't remain stale after save.
+            LocalQuickAutoTuneInfoText = "AutoTune settings saved. Launch the model to use the new settings.";
         }
         else
         {
