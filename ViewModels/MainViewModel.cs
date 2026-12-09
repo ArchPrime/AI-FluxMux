@@ -4090,6 +4090,13 @@ public partial class MainViewModel : ViewModelBase
             TrySyncEndpointSettingsForMountedRoute();
             RefreshCloudRecommendBanner();
             RefreshLocalReloadRecommendBanner();
+            
+            // Clear stale status message after recovery follow-through completes
+            if (StatusMessage.StartsWith("Next turns on Port use the loaded local", StringComparison.OrdinalIgnoreCase))
+            {
+                var routeReady = IsHarnessModelRouteReady(out _);
+                StatusMessage = routeReady ? LocalLaunchStatus.RouteReady : "Ready";
+            }
         });
     }
 
