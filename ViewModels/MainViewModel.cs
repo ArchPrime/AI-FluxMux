@@ -4098,6 +4098,14 @@ public partial class MainViewModel : ViewModelBase
         HideCloudRecommendSurfaces();
         LocalReloadRecommendVisible = false;
         RecoveryReplacementVisible = false;
+        
+        // Clear stale steering status message if it's still showing
+        if (StatusMessage.Contains("Released this turn so you can steer", StringComparison.OrdinalIgnoreCase))
+        {
+            // Reset to appropriate status based on current route state
+            var routeReady = IsHarnessModelRouteReady(out _);
+            StatusMessage = routeReady ? LocalLaunchStatus.RouteReady : "Ready";
+        }
     }
 
     /// <summary>
