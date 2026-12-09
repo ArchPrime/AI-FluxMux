@@ -1103,9 +1103,16 @@ public static class HandoverBrief
     /// Looks for patterns like "I'll...", "I've...", "The...", "Decision:",
     /// "Plan:", "Summary:", "In summary", "To summarize", "The key...".
     /// Falls back to the first 200 chars if no pattern matches.
+    /// Filters out trivial debugging steps and micro-level implementation details.
     /// </summary>
     private static string ExtractDecision(string text)
     {
+        // Skip trivial/micro-level debugging steps
+        if (IsTrivialDebuggingStep(text))
+        {
+            return string.Empty;
+        }
+
         var markers = new[]
         {
             "Decision:", "Plan:", "Summary:", "In summary", "To summarize",
@@ -1127,7 +1134,7 @@ public static class HandoverBrief
                 var start = SentenceStart(text, idx);
                 var end = SentenceEnd(text, start);
                 var sentence = text[start..end].Trim();
-                if (sentence.Length is >= 15 and <= 300)
+                if (sentence.Length is >= 15 and <= 300 && !IsTrivialDebuggingStep(sentence))
                 {
                     return sentence;
                 }
@@ -1139,7 +1146,62 @@ public static class HandoverBrief
         // No marker matched: the first sentence is the best available summary.
         var firstEnd = SentenceEnd(text, 0);
         var first = text[..firstEnd].Trim();
-        return first.Length > 200 ? first[..200].TrimEnd() + "…" : first;
+        if (first.Length > 200)
+        {
+            first = first[..200].TrimEnd() + "…";
+        }
+        
+        // Skip if it's a trivial step
+        if (IsTrivialDebuggingStep(first))
+        {
+            return string.Empty;
+        }
+        
+        return first;
+    }
+
+    /// <summary>
+    /// Checks if text represents a trivial debugging step or micro-level implementation detail
+    /// that shouldn't be included in the "Recent work" summary.
+    /// </summary>
+    private static bool IsTrivialDebuggingStep(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return true;
+        }
+
+        var trivialMarkers = new[]
+        {
+            "there's a duplicate", "there are two identical", "let me check",
+            "let me remove", "let me commit", "let me build", "let me verify",
+            "the file ends at line", "the braces look correct", "the structure is correct",
+            "i can see the issue", "i understand the problem", "let me look at",
+            "checking the", "looking at the", "examining the", "inspecting the",
+            "the build failure is just", "this is just a file lock",
+            "not a code issue", "syntactically correct"
+        };
+
+        // Check for trivial markers
+        if (trivialMarkers.Any(marker => text.Contains(marker, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        // Skip very short sentences that are likely just acknowledgments
+        if (text.Length < 30)
+        {
+            return true;
+        }
+
+        // Skip sentences that are just describing what a tool call did
+        if (text.StartsWith("The command") || text.StartsWith("The tool") || 
+            text.StartsWith("The result") || text.StartsWith("The output"))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private static int SentenceStart(string text, int index)
