@@ -2460,6 +2460,17 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 // auto-send features) rather than real user messages. Showing "Generating..."
                 // for these would be misleading because the user hasn't sent a message yet.
                 var promptTokens = measuredPromptTokens ?? 0;
+                
+                // Diagnostic: log all requests to see what's triggering the generation phase.
+                try
+                {
+                    string diagPath = Path.Combine(_runtimeService.LogDirectory, "GenerationPhaseDiag.log");
+                    string diagLine = $"[{DateTime.UtcNow:O}] promptTokens={promptTokens} isProbe={isProbeRequest} " +
+                        $"willShow={(promptTokens >= 100 && !isProbeRequest)}";
+                    File.AppendAllText(diagPath, diagLine + Environment.NewLine);
+                }
+                catch { /* best-effort */ }
+                
                 if (!isProbeRequest && promptTokens >= 100)
                 {
                     ReportPrefillStarted?.Invoke(promptTokens);
