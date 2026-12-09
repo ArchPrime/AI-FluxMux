@@ -5958,6 +5958,39 @@ public partial class MainViewModel : ViewModelBase
         }
         catch { /* best-effort */ }
 
+        // If we have no measured data at all (fresh launch, no usage file, or data for a different model),
+        // skip the warning. The raw estimate is too unreliable without any measured data to calibrate against.
+        // The warning should only fire when we have actual evidence the chat won't fit.
+        if (!isMeasured)
+        {
+            // Check if we have usage data for THIS model/context. If not, skip the warning.
+            string usagePath = Path.Combine(_runtimeService.LogDirectory, "Local_Context_Usage.json");
+            if (!File.Exists(usagePath))
+            {
+                return false; // No usage file = no data = don't warn.
+            }
+            
+            // Check if the usage file is for the current model/context.
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(usagePath));
+                var root = doc.RootElement;
+                string recordedModel = root.TryGetProperty("model", out var m) && m.ValueKind == System.Text.Json.JsonValueKind.String
+                    ? m.GetString() ?? string.Empty : string.Empty;
+                int recordedContext = root.TryGetProperty("context_limit", out var cl) && cl.ValueKind == System.Text.Json.JsonValueKind.Number
+                    ? cl.GetInt32() : 0;
+                
+                if (!string.Equals(recordedModel, model, StringComparison.OrdinalIgnoreCase) || recordedContext != newContext)
+                {
+                    return false; // Usage data is for a different model/context = don't warn.
+                }
+            }
+            catch
+            {
+                return false; // Can't read usage file = don't warn.
+            }
+        }
+
         if (!isMeasured)
         {
             var activeChat = global::FluxMux.Avalonia.Services.SavedChats.Preferred();
