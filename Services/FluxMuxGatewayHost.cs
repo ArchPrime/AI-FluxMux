@@ -2454,27 +2454,9 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 // firing PrefillStartedNotice for it would show a misleading "Reading a large
                 // conversation (~59 tokens)" line at launch time, before the model is even ready
                 // to prefill the user's actual (much larger) conversation.
-                //
-                // Also skip for very small requests (< 100 tokens). These are likely automatic
-                // requests from the Client app (e.g., chat-title requests, health checks, or
-                // auto-send features) rather than real user messages. Showing "Generating..."
-                // for these would be misleading because the user hasn't sent a message yet.
-                var currentPromptTokens = measuredPromptTokens ?? 0;
-                
-                // Diagnostic: log all requests to see what's triggering the generation phase.
-                try
+                if (!isProbeRequest)
                 {
-                    string logDir = Path.GetDirectoryName(_logPath) ?? ".";
-                    string diagPath = Path.Combine(logDir, "GenerationPhaseDiag.log");
-                    string diagLine = $"[{DateTime.UtcNow:O}] promptTokens={currentPromptTokens} isProbe={isProbeRequest} " +
-                        $"willShow={(currentPromptTokens >= 100 && !isProbeRequest)}";
-                    File.AppendAllText(diagPath, diagLine + Environment.NewLine);
-                }
-                catch { /* best-effort */ }
-                
-                if (!isProbeRequest && currentPromptTokens >= 100)
-                {
-                    ReportPrefillStarted?.Invoke(currentPromptTokens);
+                    ReportPrefillStarted?.Invoke(measuredPromptTokens ?? 0);
                 }
                 try
                 {
@@ -2643,11 +2625,9 @@ public sealed class FluxMuxGatewayHost : IDisposable
             // prefill/first-byte notices here too so the bottom-bar indicator shows activity
             // instead of sitting idle. (The streaming path fires these earlier.)
             // Do NOT fire for probe requests (same reason as the streaming path above).
-            // Also skip for very small requests (< 100 tokens) - same reason as streaming path.
-            var nonStreamPromptTokens = measuredPromptTokens ?? 0;
-            if (!isProbeRequest && nonStreamPromptTokens >= 100)
+            if (!isProbeRequest)
             {
-                ReportPrefillStarted?.Invoke(nonStreamPromptTokens);
+                ReportPrefillStarted?.Invoke(measuredPromptTokens ?? 0);
             }
             var nonStreamStopwatch = Stopwatch.StartNew();
             var bytes = await response.Content.ReadAsByteArrayAsync(timeoutCts.Token).ConfigureAwait(false);
