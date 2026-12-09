@@ -2464,7 +2464,8 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 // Diagnostic: log all requests to see what's triggering the generation phase.
                 try
                 {
-                    string diagPath = Path.Combine(LogDirectory, "GenerationPhaseDiag.log");
+                    string logDir = Path.GetDirectoryName(_logPath) ?? ".";
+                    string diagPath = Path.Combine(logDir, "GenerationPhaseDiag.log");
                     string diagLine = $"[{DateTime.UtcNow:O}] promptTokens={currentPromptTokens} isProbe={isProbeRequest} " +
                         $"willShow={(currentPromptTokens >= 100 && !isProbeRequest)}";
                     File.AppendAllText(diagPath, diagLine + Environment.NewLine);
