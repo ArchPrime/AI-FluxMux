@@ -775,6 +775,26 @@ public partial class MainViewModel : ViewModelBase
                 // window (e.g. a 60s stale estimate vs. a 600s long-load deadline). Clearing it
                 // here means the next turn's watchdog falls back to the FirstByteDeadline.
                 _runtimeService.ClearPrefillEstimate();
+                
+                // Don't start the generation timer if the model isn't fully ready yet.
+                // This prevents the misleading "Generating..." display when a request arrives
+                // during launch (e.g., from a Client app auto-send or probe).
+                // Check if the status message indicates the model is ready.
+                bool modelIsReady = StatusMessage.Equals(LocalLaunchStatus.RouteReady, StringComparison.OrdinalIgnoreCase)
+                    || StatusMessage.Equals("Ready", StringComparison.OrdinalIgnoreCase)
+                    || StatusMessage.Contains("ready", StringComparison.OrdinalIgnoreCase);
+                
+                if (!modelIsReady)
+                {
+                    // Model isn't ready yet. Don't show "Generating..." - just clear the prefill
+                    // state and wait. The generation phase will start when the model is ready
+                    // and a real user message is processed.
+                    PrefillStatusText = string.Empty;
+                    PrefillEtaText = string.Empty;
+                    PrefillInProgress = false;
+                    return;
+                }
+                
                 // Clear the prefill text BEFORE switching to the generation phase so the
                 // two labels never overlap in the same Grid column. The phase switch makes
                 // the prefill TextBlock invisible and the generation StackPanel visible in
