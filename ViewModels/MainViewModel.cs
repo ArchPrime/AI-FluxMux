@@ -6004,26 +6004,44 @@ public partial class MainViewModel : ViewModelBase
 
         // Confidence-aware warning language.
         string confidenceLabel;
-        if (confidence >= 0.6)
+        string estimateDescription;
+        if (isMeasured && servedTokens > 0)
+        {
+            // served_tokens: what the model actually held after its last reply. Most accurate.
+            confidenceLabel = "high confidence";
+            estimateDescription = "measured from the last reply";
+        }
+        else if (isMeasured)
+        {
+            // prompt_tokens: the chat size as the Client app sent it. Accurate but may be stale.
+            confidenceLabel = "high confidence";
+            estimateDescription = "measured from the chat";
+        }
+        else if (confidence >= 0.6)
         {
             confidenceLabel = "high confidence";
+            estimateDescription = "raw estimate (chars/4 × learned ratio, no compaction allowance)";
         }
         else if (confidence >= 0.3)
         {
             confidenceLabel = "moderate confidence";
+            estimateDescription = "raw estimate (chars/4 × learned ratio, no compaction allowance)";
         }
         else
         {
             confidenceLabel = "low confidence (untested model)";
+            estimateDescription = "raw estimate (chars/4 × learned ratio, no compaction allowance)";
         }
 
         PreSwitchContextWarningText =
-            $"Your active chat is ~{estimatedPayloadTokens:N0} tokens ({confidenceLabel}), " +
+            $"Your active chat is ~{estimatedPayloadTokens:N0} tokens ({estimateDescription}), " +
             $"but '{model}' ({variant}) has a context of {newContext:N0}. " +
-            $"The chat likely won't fit. If the transfer fails, reload the original model " +
+            $"The chat may not fit after compaction. If the transfer fails, reload the original model " +
             $"or choose another — the endpoint chat history is preserved.";
         PreSwitchContextWarningTooltip =
             "The new model's context window is smaller than your active chat's estimated size. " +
+            "This estimate is the raw payload size (chars/4 × learned ratio) and does not account for " +
+            "compaction, thinking stripping, or metadata removal that the model server applies. " +
             "If the transfer fails, you can reload the original model or choose another. " +
             "The endpoint chat history is preserved, so you won't lose the conversation.";
         PreSwitchContextWarningBriefVisible = true;
