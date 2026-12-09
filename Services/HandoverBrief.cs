@@ -998,8 +998,21 @@ public static class HandoverBrief
                 continue;
             }
 
+            // Skip meta-commentary about the brief generation process itself
+            if (IsMetaCommentary(text))
+            {
+                continue;
+            }
+
             text = CodeBlock.Replace(text, "(code)").Replace("**", string.Empty, StringComparison.Ordinal);
             var extracted = ExtractDecision(text);
+            if (string.IsNullOrWhiteSpace(extracted))
+            {
+                continue;
+            }
+
+            // Ensure we don't truncate mid-sentence
+            extracted = EnsureCompleteSentence(extracted);
             if (string.IsNullOrWhiteSpace(extracted))
             {
                 continue;
@@ -1024,6 +1037,63 @@ public static class HandoverBrief
 
         var summary = string.Join("\n", lines);
         return summary.Length > maxChars ? summary[..maxChars] : summary;
+    }
+
+    /// <summary>
+    /// Checks if text is meta-commentary about the brief generation process rather than substantive work.
+    /// </summary>
+    private static bool IsMetaCommentary(string text)
+    {
+        var metaMarkers = new[]
+        {
+            "handover brief", "brief generation", "evolution", "heuristic",
+            "test harness", "evaluation tool", "session state", "vibe state",
+            "let me rewrite", "let me build", "i have not completed",
+            "the key question is", "does the extracted"
+        };
+
+        return metaMarkers.Any(marker => text.Contains(marker, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// Ensures a sentence is complete and doesn't end mid-word or mid-thought.
+    /// If truncated, extends to the next sentence boundary or adds ellipsis.
+    /// </summary>
+    private static string EnsureCompleteSentence(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return text;
+        }
+
+        text = text.Trim();
+
+        // If it ends with proper punctuation, it's complete
+        if (text.EndsWith(".") || text.EndsWith("!") || text.EndsWith("?") || text.EndsWith("…"))
+        {
+            return text;
+        }
+
+        // If it's too short to be meaningful, skip it
+        if (text.Length < 15)
+        {
+            return string.Empty;
+        }
+
+        // Try to find the next sentence boundary
+        var lastPeriod = text.LastIndexOf('.');
+        var lastQuestion = text.LastIndexOf('?');
+        var lastExclamation = text.LastIndexOf('!');
+        var lastBoundary = Math.Max(lastPeriod, Math.Max(lastQuestion, lastExclamation));
+
+        // If we found a boundary in the last 50 chars, use up to that point
+        if (lastBoundary > 0 && lastBoundary >= text.Length - 50)
+        {
+            return text[..(lastBoundary + 1)];
+        }
+
+        // Otherwise, add ellipsis to indicate truncation
+        return text + "…";
     }
 
     private static readonly Regex CodeBlock = new("```[\\s\\S]*?```", RegexOptions.Compiled);
