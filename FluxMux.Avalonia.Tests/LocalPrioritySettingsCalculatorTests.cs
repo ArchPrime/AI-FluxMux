@@ -96,7 +96,7 @@ public sealed class LocalPrioritySettingsCalculatorTests
             reply == 0 ? "16384" : reply == 1 ? "8192" : reply == 2 ? "4096" : "2048",
             settings["OverrideMaxTokens"]);
         Assert.Equal("Disabled", settings["LocalVisionEnabled"]);
-        Assert.Equal("Disabled", settings["LocalMultiUserMode"]);
+        Assert.Equal("1", settings["LocalMultiUserMode"]);
         Assert.Equal("Enabled", settings["LocalFlashAttention"]);
 
         var expectedBatch = context == 0

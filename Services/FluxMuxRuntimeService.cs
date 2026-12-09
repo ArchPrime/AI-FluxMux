@@ -4725,6 +4725,7 @@ public sealed class FluxMuxRuntimeService
 			// Stop any currently-running local model before launching. If the tracked process
 			// is alive and is a DIFFERENT model than the one being launched, it must be stopped
 			// first so its RAM/VRAM is freed. If it is the SAME model, it is kept (reused).
+			var launchPhaseStartUtc = DateTime.UtcNow;
 			int stoppedLeftover = StopStaleManagedLocalFromRuntimeState(clearStateIfStopped: true, targetModel: selectedLocalModel);
 			stoppedPrevious = stoppedLeftover > 0;
 			// Also kill any process on the target port that is NOT in the runtime state.
@@ -4737,7 +4738,30 @@ public sealed class FluxMuxRuntimeService
 			{
 				stoppedPrevious = true;
 				LogLaunchMonitor($"pre-launch: killed stale process {killedName} (PID {killedPid}) on port {localBackendPort}");
+				// Wait for the port to actually close before proceeding. Without this,
+				// the IsLlamaEndpointReadyAsync check below may still see the port as open
+				// (the kill is asynchronous) and try to reuse the dying process.
+				// 5s is plenty for a process-tree kill to release a port; the poll interval
+				// is 200ms so the fast case returns almost immediately.
+				var portCloseWaitStartUtc = DateTime.UtcNow;
+				await WaitForPortToCloseAsync(localBackendPort, launchToken, 5000);
+				var portCloseWaitMs = (int)(DateTime.UtcNow - portCloseWaitStartUtc).TotalMilliseconds;
+				LogLaunchMonitor($"pre-launch: port close wait took {portCloseWaitMs}ms");
+				if (IsTcpPortOpen("127.0.0.1", localBackendPort))
+				{
+					LogLaunchMonitor($"pre-launch: WARNING port {localBackendPort} still open after killing {killedName} (PID {killedPid}); proceeding anyway");
+				}
 			}
+			else if (IsTcpPortOpen("127.0.0.1", localBackendPort))
+			{
+				// Port is open but no stale process was found to kill. This is likely a
+				// TIME_WAIT connection from a recently-closed process. Don't wait — just
+				// log and proceed. The new process will bind to the port once TIME_WAIT
+				// expires, or the OS will allow rebinding with SO_REUSEADDR.
+				LogLaunchMonitor($"pre-launch: port {localBackendPort} is open but no stale process found (likely TIME_WAIT); proceeding");
+			}
+			var preLaunchPrepMs = (int)(DateTime.UtcNow - launchPhaseStartUtc).TotalMilliseconds;
+			LogLaunchMonitor($"pre-launch: prep phase took {preLaunchPrepMs}ms");
 			Process localServerProcess = null;
 			bool alreadyRunningThisProfile = false;
 			if (await IsLlamaEndpointReadyAsync(localBackendPort, launchToken))
@@ -5136,6 +5160,12 @@ public sealed class FluxMuxRuntimeService
 		// superseding launch aborts immediately regardless of the current interval.
 		int pollIntervalMs = 500;
 		int consecutivePollFails = 0;
+		// Stuck detection: track how long the model has been in "nearly ready" state (port up
+		// but model not ready). If the model is stuck for too long, trigger the auto-retry
+		// earlier instead of waiting for the full launch budget. This is the "nearly ready"
+		// state the user used to have to break out of by manually re-clicking Launch.
+		DateTime nearlyReadySinceUtc = DateTime.MinValue;
+		const int NearlyReadyStuckMs = 20000; // 20 seconds
 		LogLaunchMonitor($"launch loop started; deadline={deadline:HH:mm:ss} localBackendPort={localBackendPort}");
 		while (DateTime.UtcNow < deadline)
 		{
@@ -5182,8 +5212,11 @@ public sealed class FluxMuxRuntimeService
 						engineName + " exited during startup." + (string.IsNullOrWhiteSpace(_lastLocalStderrTail) ? string.Empty : (Environment.NewLine + "Last " + engineName + " output: " + _lastLocalStderrTail))
 				};
 			}
+			var daemonPortCheckStartUtc = DateTime.UtcNow;
 			if (await IsLlamaEndpointReadyAsync(localBackendPort, launchToken))
 			{
+				var daemonPortCheckMs = (int)(DateTime.UtcNow - daemonPortCheckStartUtc).TotalMilliseconds;
+				LogLaunchMonitor($"daemon port check: IsLlamaEndpointReadyAsync took {daemonPortCheckMs}ms");
 				// The daemon port is up, but the model may still be loading (llama-server
 				// returns 503 "Loading model" until the model is fully loaded). Mark the
 				// proxy state as "warming" so the gateway's WaitForRoutableStateAsync waits
@@ -5202,14 +5235,47 @@ public sealed class FluxMuxRuntimeService
 				// This prevents the launch monitor from probing the public endpoint while the
 				// model is still loading, which would trigger the gateway's 503 retry loop and
 				// interfere with the model load.
+				var modelReadyCheckStartUtc = DateTime.UtcNow;
 				bool modelReady = await IsModelActuallyReadyAsync(localBackendPort, launchToken);
-				LogLaunchMonitor($"IsModelActuallyReadyAsync({localBackendPort}) = {modelReady}");
+				var modelReadyCheckMs = (int)(DateTime.UtcNow - modelReadyCheckStartUtc).TotalMilliseconds;
+				LogLaunchMonitor($"model ready check: IsModelActuallyReadyAsync({localBackendPort}) = {modelReady} ({modelReadyCheckMs}ms)");
 				if (!modelReady)
 				{
 					// Model is still loading. Wait and retry with the adaptive interval.
 					consecutivePollFails++;
 					pollIntervalMs = consecutivePollFails >= 10 ? 2000 : 500;
 					LogLaunchMonitor($"model not ready yet; waiting {pollIntervalMs}ms and retrying (fail {consecutivePollFails})");
+					
+					// Stuck detection: if the model has been in "nearly ready" state (port up but
+					// model not ready) for too long, trigger the auto-retry earlier instead of
+					// waiting for the full launch budget. This is the "nearly ready" state the user
+					// used to have to break out of by manually re-clicking Launch.
+					if (nearlyReadySinceUtc == DateTime.MinValue)
+					{
+						nearlyReadySinceUtc = DateTime.UtcNow;
+					}
+					else if ((DateTime.UtcNow - nearlyReadySinceUtc).TotalMilliseconds >= NearlyReadyStuckMs
+						&& startupAttempt < LocalLaunchStartupRetry.MaxAttempts
+						&& !LocalLaunchStartupRetry.LooksPermanent(_lastLocalStderrTail))
+					{
+						LogLaunchMonitor($"model stuck in 'nearly ready' state for {NearlyReadyStuckMs}ms; triggering early auto-retry (attempt {startupAttempt}/{LocalLaunchStartupRetry.MaxAttempts})");
+						WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "transitioning", $"{engineName} is stuck in 'nearly ready' state; AI-FluxMux is restarting it automatically.", GetGatewayPid());
+						progressReporter?.Invoke($"AI-FluxMux is restarting {engineName} (stuck in 'nearly ready' state)");
+						try
+						{
+							KillProcessTree(process);
+							await process.WaitForExitAsync(launchToken);
+						}
+						catch
+						{
+							// Best-effort; the settle step below will wait for the port to close.
+						}
+						_lastLocalStderrTail = string.Empty;
+						await SettleAfterFailedLocalStartupAsync(localBackendPort, launchToken);
+						retryStartup = true;
+						break; // Break out of the while loop to trigger the for loop's retry.
+					}
+					
 					await Task.Delay(pollIntervalMs, launchToken);
 					continue;
 				}
@@ -5219,6 +5285,7 @@ public sealed class FluxMuxRuntimeService
 				// LocalTargetReady check (which requires local_phase == "ready") will reject
 				// the public endpoint probe with "No model is launched", creating a deadlock.
 				LogLaunchMonitor("model ready on daemon port; setting local_phase=ready before public endpoint probe");
+				nearlyReadySinceUtc = DateTime.MinValue; // Reset stuck detection.
 				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "ready", "Model is loaded on the daemon port; verifying the public endpoint.", GetGatewayPid());
 
 				// Now probe the public endpoint to verify the gateway is working.
@@ -5418,9 +5485,10 @@ public sealed class FluxMuxRuntimeService
 				// we keep the old success+warming behavior so they don't block on a dialog.
 				if (startupAttempt < LocalLaunchStartupRetry.MaxAttempts && !LocalLaunchStartupRetry.LooksPermanent(_lastLocalStderrTail))
 				{
-					LogLaunchMonitor($"launch budget expired but llama-server (PID {process.Id}) is still alive and not ready; auto-retrying launch (attempt {startupAttempt}/{LocalLaunchStartupRetry.MaxAttempts}) — replicating a manual re-launch");
-					WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "transitioning", "llama-server did not become ready in time; AI-FluxMux is restarting it automatically.", GetGatewayPid());
-					progressReporter?.Invoke("AI-FluxMux is restarting llama-server (first attempt did not finish in time)");
+					string retryEngineName = useBasalt ? "Basalt" : "llama-server";
+					LogLaunchMonitor($"launch budget expired but {retryEngineName} (PID {process.Id}) is still alive and not ready; auto-retrying launch (attempt {startupAttempt}/{LocalLaunchStartupRetry.MaxAttempts}) — replicating a manual re-launch");
+					WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "transitioning", $"{retryEngineName} did not become ready in time; AI-FluxMux is restarting it automatically.", GetGatewayPid());
+					progressReporter?.Invoke($"AI-FluxMux is restarting {retryEngineName} (first attempt did not finish in time)");
 					try
 					{
 						KillProcessTree(process);
@@ -5496,6 +5564,13 @@ public sealed class FluxMuxRuntimeService
 		string engineName = useBasalt ? "Basalt" : "llama-server";
 		progressReporter?.Invoke("AI-FluxMux is stopping " + engineName);
 		await StopLocalAsync();
+		// Wait for BOTH the backend port (port+1) and the public port (port) to close.
+		// The old process might still be holding the public port in TIME_WAIT or still dying.
+		// If we launch the new model before the port is free, it will fail to bind.
+		if (port > 0 && port <= 65535)
+		{
+			await WaitForPortToCloseAsync(port, cancellationToken, 15000);
+		}
 		if (backendPort > 0 && backendPort <= 65535)
 		{
 			await WaitForPortToCloseAsync(backendPort, cancellationToken, 15000);
@@ -5939,7 +6014,13 @@ public sealed class FluxMuxRuntimeService
 		}
 		try
 		{
-			using HttpResponseMessage response = await HttpClient.GetAsync($"http://127.0.0.1:{port}/v1/models", cancellationToken);
+			// Use a short timeout (5s) so the readiness check doesn't hang indefinitely if the
+			// llama-server is stuck (loading the model, or wedged mid-prefill). The launch loop
+			// polls this every 500ms-2s, so a 5s timeout is generous enough for a normal response
+			// but short enough to detect a stuck server.
+			using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+			cts.CancelAfter(5000);
+			using HttpResponseMessage response = await HttpClient.GetAsync($"http://127.0.0.1:{port}/v1/models", cts.Token);
 			// 200 = model is ready. 503 = model is still loading.
 			return response.StatusCode == HttpStatusCode.OK;
 		}
@@ -6647,7 +6728,11 @@ public sealed class FluxMuxRuntimeService
 		Action<string>? progressReporter,
 		out Process process)
 	{
-		progressReporter?.Invoke("AI-FluxMux is starting llama-server");
+		// Derive the engine name from the server path so the progress message is
+		// accurate for both Basalt and llama-server. Previously this was hardcoded
+		// to "llama-server", which confused users when auto-tuning a Basalt model.
+		string engineName = serverPath.Contains("basalt", StringComparison.OrdinalIgnoreCase) ? "Basalt" : "llama-server";
+		progressReporter?.Invoke("AI-FluxMux is starting " + engineName);
 		string serverDir = Path.GetDirectoryName(serverPath) ?? AppContext.BaseDirectory;
 		process = new Process
 		{
@@ -6726,6 +6811,7 @@ public sealed class FluxMuxRuntimeService
 		};
 		try
 		{
+			var processStartUtc = DateTime.UtcNow;
 			if (!process.Start())
 			{
 				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "failed", "Failed to start llama-server process.", GetGatewayPid());
@@ -6736,6 +6822,8 @@ public sealed class FluxMuxRuntimeService
 					Details = "Failed to start llama-server process."
 				};
 			}
+			var processStartMs = (int)(DateTime.UtcNow - processStartUtc).TotalMilliseconds;
+			LogLaunchMonitor($"process start: Process.Start() took {processStartMs}ms");
 			process.BeginOutputReadLine();
 			process.BeginErrorReadLine();
 			_localServerProcess = process;
@@ -7330,7 +7418,14 @@ public sealed class FluxMuxRuntimeService
 			list.Add(chatTemplate);
 		}
 		string multiUserMode = GetString(profile, "LocalMultiUserMode");
-		string item = (multiUserMode.Equals("Enabled", StringComparison.OrdinalIgnoreCase) ? "4" : "1");
+		// LocalMultiUserMode is now the parallel-slot count as a string ("1".."64"). Legacy profiles
+		// stored "Enabled" (mapped to 4) or "Disabled" (1); migrate those here too so a profile that
+		// was never re-saved still launches with the intended slot count.
+		int parallelSlots = multiUserMode.Equals("Enabled", StringComparison.OrdinalIgnoreCase) ? 4
+			: multiUserMode.Equals("Disabled", StringComparison.OrdinalIgnoreCase) ? 1
+			: int.TryParse(multiUserMode, out var parsedSlots) && parsedSlots > 0 ? Math.Clamp(parsedSlots, 1, 64)
+			: 1;
+		string item = parallelSlots.ToString(CultureInfo.InvariantCulture);
 		if (SupportsArg(helpText, "--parallel"))
 		{
 			list.Add("--parallel");
@@ -11497,8 +11592,86 @@ public sealed class FluxMuxRuntimeService
 	private static bool IsLikelyManagedLlamaProcess(Process process)
 	{
 		string processName = process.ProcessName ?? string.Empty;
-		return processName.Contains("llama", StringComparison.OrdinalIgnoreCase)
-			|| processName.Contains("basalt", StringComparison.OrdinalIgnoreCase);
+		if (processName.Contains("llama", StringComparison.OrdinalIgnoreCase)
+			|| processName.Contains("basalt", StringComparison.OrdinalIgnoreCase))
+		{
+			return true;
+		}
+		// Basalt spawns a python subprocess tree that actually binds the serve port:
+		//   basalt.exe → python.exe (venv) → python.exe (system) → basalt.exe (engine)
+		// The port owner is often one of the python processes, not basalt.exe itself.
+		// Recognise python processes whose command line identifies them as part of the
+		// Basalt serve tree, so the stale-port killer does not skip them.
+		if (processName.Contains("python", StringComparison.OrdinalIgnoreCase))
+		{
+			try
+			{
+				// Use WMI to read the command line (MainModule.FileName is just the exe path).
+				using var searcher = new System.Management.ManagementObjectSearcher(
+					$"SELECT CommandLine FROM Win32_Process WHERE ProcessId={process.Id}");
+				foreach (System.Management.ManagementObject obj in searcher.Get())
+				{
+					string cl = obj["CommandLine"] as string ?? string.Empty;
+					if (cl.Contains("serve.server", StringComparison.OrdinalIgnoreCase)
+						|| cl.Contains("--engine-bin", StringComparison.OrdinalIgnoreCase))
+					{
+						return true;
+					}
+				}
+			}
+			catch
+			{
+				// WMI query failed; fall through to false.
+			}
+		}
+		return false;
+	}
+
+	/// <summary>
+	/// Walks up the process tree from <paramref name="process"/> to find the nearest
+	/// ancestor that is a managed llama/basalt process. Returns null if no such ancestor
+	/// exists or the walk fails. Used by the stale-port killer to find the root process
+	/// to kill when the port is held by a child (e.g. Basalt's python subprocess).
+	/// </summary>
+	private static Process? FindManagedAncestor(Process process)
+	{
+		if (process == null) return null;
+		if (IsLikelyManagedLlamaProcess(process)) return process;
+		try
+		{
+			int currentPid;
+			try { currentPid = process.Id; }
+			catch { return null; }
+			// Walk up at most 6 levels to avoid infinite loops.
+			for (int depth = 0; depth < 6; depth++)
+			{
+				int? parentPid = null;
+				try
+				{
+					using var searcher = new System.Management.ManagementObjectSearcher(
+						$"SELECT ParentProcessId FROM Win32_Process WHERE ProcessId={currentPid}");
+					foreach (System.Management.ManagementObject obj in searcher.Get())
+					{
+						if (obj["ParentProcessId"] is uint pid && pid > 0 && pid != currentPid)
+						{
+							parentPid = (int)pid;
+							break;
+						}
+					}
+				}
+				catch { return null; }
+				if (parentPid == null) return null;
+				try
+				{
+					var parent = Process.GetProcessById(parentPid.Value);
+					if (IsLikelyManagedLlamaProcess(parent)) return parent;
+					currentPid = parentPid.Value;
+				}
+				catch { return null; }
+			}
+		}
+		catch { return null; }
+		return null;
 	}
 
 	/// <summary>
@@ -11790,14 +11963,29 @@ public sealed class FluxMuxRuntimeService
 					bool ownerHasExited;
 					try { ownerHasExited = processById.HasExited; }
 					catch (Exception) { ownerHasExited = true; }
-					if (ownerHasExited || !IsLikelyManagedLlamaProcess(processById))
+					if (ownerHasExited)
 					{
 						continue;
 					}
-					KillProcessTree(processById);
-					ownerPid = result;
-					ownerName = processById.ProcessName;
-					return true;
+					if (IsLikelyManagedLlamaProcess(processById))
+					{
+						KillProcessTree(processById);
+						ownerPid = result;
+						ownerName = processById.ProcessName;
+						return true;
+					}
+					// The port is held by a process that is not directly recognised
+					// (e.g. Basalt's python subprocess). Walk up the process tree to
+					// find the managed ancestor (basalt.exe / llama-server.exe) and kill
+					// that root instead — KillProcessTree takes the whole tree with it.
+					Process? ancestor = FindManagedAncestor(processById);
+					if (ancestor != null)
+					{
+						KillProcessTree(ancestor);
+						ownerPid = ancestor.Id;
+						ownerName = ancestor.ProcessName;
+						return true;
+					}
 				}
 				catch
 				{
@@ -12910,6 +13098,55 @@ private List<GpuProcessUse> CollectGpuProcessUses()
 	/// Returns 0 when no local model is currently managed.
 	/// </summary>
 	public int ManagedLocalContext => _managedLocalContext;
+
+	/// <summary>
+	/// Resolves the parallel-slot count for the currently managed local model, so the context
+	/// gauge can explain its denominator. Returns 1 when no local model is managed or the slot
+	/// count cannot be determined.
+	///
+	/// Semantics (verified against the engine, not assumed):
+	///  - Basalt (.basalt): the engine prints "slots N × up to &lt;max-context&gt; ctx" at startup,
+	///    i.e. each parallel slot may use up to the WHOLE max-context. The slot count is the
+	///    profile's BasaltMaxRunning (LocalVariantMaxRunning). The gauge denominator is the full
+	///    window, NOT divided by this count. (basalt_config_ref.md:155.)
+	///  - GGUF / llama-server: Multi-user Enabled maps to -np 4, Disabled to -np 1. With -np 1 the
+	///    single slot gets the full -c window; with -np 4 llama-server splits the KV pool across
+	///    slots, so concurrent chats contend for the window while a single active chat can still
+	///    use it in full.
+	/// </summary>
+	public int ResolveManagedLocalSlotCount()
+	{
+		if (string.IsNullOrEmpty(_managedLocalModel))
+		{
+			return 1;
+		}
+
+		try
+		{
+			JsonObject root = LoadJsonCached(_configPath);
+			JsonObject profiles = (root["LocalProfiles"] as JsonObject) ?? new JsonObject();
+			JsonObject? profile = FindLocalProfile(profiles, _managedLocalModel, _managedLocalVariant);
+			if (profile is null)
+			{
+				return 1;
+			}
+
+			bool isBasalt = BasaltEngineService.ResolveEngine(_managedLocalModel);
+
+			if (isBasalt)
+			{
+				return Math.Max(1, GetProfileInt(profile, "BasaltMaxRunning", 1));
+			}
+
+			// GGUF: Multi-user Enabled => 4 slots, Disabled => 1 slot.
+			string multiUser = GetString(profile, "LocalMultiUserMode");
+			return multiUser.Equals("Enabled", StringComparison.OrdinalIgnoreCase) ? 4 : 1;
+		}
+		catch
+		{
+			return 1;
+		}
+	}
 
 	/// <summary>
 	/// The VRAM-resident context window (the portion that fits on the GPU without YaRN spill).

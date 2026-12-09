@@ -77,6 +77,7 @@ public partial class MainWindow : Window
             (_, e) => e.Handled = true,
             RoutingStrategies.Bubble | RoutingStrategies.Tunnel,
             handledEventsToo: true);
+
         var chooser = this.FindControl<ComboBox>("RecoveryReplacementChooser");
         if (chooser is not null)
         {

@@ -15,8 +15,9 @@ public sealed class DependencyAuditService
 {
     // llama.cpp uses release tags like b12000, not dotted 0.0.0. Model Profiles can emit
     // -fa, --jinja, --spec-type, --swa-full, and --reasoning* against this floor.
-    private const int LlamaMinimumBuild = 12000;
-    private const string LlamaMinimumLabel = "b12000";
+    private const int LlamaMinimumBuild = 13090;
+    private const string LlamaMinimumLabel = "b13090";
+    private const string BasaltMinimumLabel = "0.7.2";
 
     private readonly string _configPath;
 
@@ -30,6 +31,7 @@ public sealed class DependencyAuditService
         string modelDirectory,
         int orchestratorPort,
         string llamaServerPath = "",
+        string basaltServerPath = "",
         CancellationToken cancellationToken = default)
     {
         _ = activeProvider;
@@ -51,8 +53,13 @@ public sealed class DependencyAuditService
 
         var llamaRaw = llamaTask.Result;
 
-        // Read the Basalt version from the sidecar file (empty when Basalt is not installed).
-        var basaltExePath = Path.Combine(workbenchRoot, "basalt", "basalt.exe");
+        // The Servers tab path is the ground truth for Basalt. Use it when set; only fall back
+        // to the standard location when the user has not configured a path. This keeps the
+        // Environment tab reporting the exact binary the launch will use.
+        var defaultBasaltPath = Path.Combine(workbenchRoot, "basalt", "basalt.exe");
+        var basaltExePath = !string.IsNullOrWhiteSpace(basaltServerPath)
+            ? Path.GetFullPath(basaltServerPath)
+            : defaultBasaltPath;
         var basaltVersion = FluxMux.Updates.Core.BasaltUpdateCheck.ReadVersionText(basaltExePath);
         if (string.IsNullOrWhiteSpace(basaltVersion))
         {
@@ -200,6 +207,13 @@ public sealed class DependencyAuditService
 
     private static string ResolveLlamaServerPath(string configuredPath, string defaultServerPath, string scriptRoot)
     {
+        // The Servers tab path is the ground truth. When it is set and exists, use it exactly —
+        // no silent fallback to a different binary.
+        if (!string.IsNullOrWhiteSpace(configuredPath) && File.Exists(configuredPath))
+        {
+            return Path.GetFullPath(configuredPath);
+        }
+
         var candidates = new List<string>
         {
             configuredPath,
@@ -228,7 +242,9 @@ public sealed class DependencyAuditService
             }
         }
 
-        return defaultServerPath;
+        // Nothing found: report the configured path (ground truth) so the UI shows it as Missing
+        // rather than a silently-substituted location.
+        return !string.IsNullOrWhiteSpace(configuredPath) ? Path.GetFullPath(configuredPath) : defaultServerPath;
     }
 
     private static DependencyMatrixRow BuildLlamaServerRow(string installed, string serverPath)
@@ -282,7 +298,7 @@ public sealed class DependencyAuditService
         return new DependencyMatrixRow
         {
             Dependency = "Basalt",
-            Minimum = "Any",
+            Minimum = BasaltMinimumLabel,
             Installed = string.IsNullOrWhiteSpace(installed) ? "Unknown" : installed,
             Status = status,
             Guidance = guidance

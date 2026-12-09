@@ -51,6 +51,28 @@ public sealed record VibeState
     public string Files { get; init; } = string.Empty;
 
     /// <summary>
+    /// Key decisions made during the session and why. One line each, most recent last.
+    /// The model maintains this incrementally — it adds a line when a decision is made and
+    /// drops the oldest when the list grows too long.
+    /// </summary>
+    [JsonPropertyName("decisions")]
+    public string Decisions { get; init; } = string.Empty;
+
+    /// <summary>
+    /// What was tried and failed. One line each, most recent last. Helps a resumed session
+    /// avoid repeating the same failed approach.
+    /// </summary>
+    [JsonPropertyName("failures")]
+    public string Failures { get; init; } = string.Empty;
+
+    /// <summary>
+    /// What has been tested and confirmed working. One line each, most recent last.
+    /// Gives a resumed session confidence about what is solid.
+    /// </summary>
+    [JsonPropertyName("verified")]
+    public string Verified { get; init; } = string.Empty;
+
+    /// <summary>
     /// ISO-8601 UTC timestamp of the last time this state was written. Used for staleness
     /// detection and to avoid clobbering a newer state with an older one.
     /// </summary>
@@ -70,7 +92,10 @@ public sealed record VibeState
         string.IsNullOrWhiteSpace(Task)
         && string.IsNullOrWhiteSpace(State)
         && string.IsNullOrWhiteSpace(Next)
-        && string.IsNullOrWhiteSpace(Files);
+        && string.IsNullOrWhiteSpace(Files)
+        && string.IsNullOrWhiteSpace(Decisions)
+        && string.IsNullOrWhiteSpace(Failures)
+        && string.IsNullOrWhiteSpace(Verified);
 
     /// <summary>
     /// Serializes this state to a compact JSON object. The JSON is the on-disk format embedded

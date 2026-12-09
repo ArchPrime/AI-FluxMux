@@ -36,6 +36,18 @@ public static class VibeStateMarkdown
         sb.AppendLine($"- **State:** {OrDash(state.State)}");
         sb.AppendLine($"- **Next:** {OrDash(state.Next)}");
         sb.AppendLine($"- **Files:** {OrDash(state.Files)}");
+        if (!string.IsNullOrWhiteSpace(state.Decisions))
+        {
+            sb.AppendLine($"- **Decisions:** {state.Decisions}");
+        }
+        if (!string.IsNullOrWhiteSpace(state.Failures))
+        {
+            sb.AppendLine($"- **Failures:** {state.Failures}");
+        }
+        if (!string.IsNullOrWhiteSpace(state.Verified))
+        {
+            sb.AppendLine($"- **Verified:** {state.Verified}");
+        }
         if (state.UpdatedUtc is not null)
         {
             sb.AppendLine($"- **Updated (UTC):** {state.UpdatedUtc.Value:yyyy-MM-dd HH:mm:ss}");
@@ -72,6 +84,18 @@ public static class VibeStateMarkdown
         if (!string.IsNullOrWhiteSpace(state.Files))
         {
             sb.AppendLine($"Key files: {state.Files}");
+        }
+        if (!string.IsNullOrWhiteSpace(state.Decisions))
+        {
+            sb.AppendLine($"Decisions: {state.Decisions}");
+        }
+        if (!string.IsNullOrWhiteSpace(state.Failures))
+        {
+            sb.AppendLine($"Failures: {state.Failures}");
+        }
+        if (!string.IsNullOrWhiteSpace(state.Verified))
+        {
+            sb.AppendLine($"Verified: {state.Verified}");
         }
 
         return sb.ToString();

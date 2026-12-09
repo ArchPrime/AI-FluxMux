@@ -137,7 +137,7 @@ public static class FluxMuxUpstreamErrorClassifier
         if (blob.Contains("10053") || blob.Contains("10054") || blob.Contains("forcibly closed") || blob.Contains("connection aborted"))
         {
             return (
-                $"The connection to {providerName} closed before a reply finished. Retry in a fresh chat.",
+                $"The connection to {providerName} closed before a reply finished for some reason. May be worth clicking the 'Launch' button for this model or another model (if large enough context defined), with this chat open, if you want to pick up from the current chat history. If the Retry or Launch buttons just fail, start a fresh chat (a fresh chat loses this conversation's context), and try again.",
                 "connection_reset",
                 502,
                 string.Empty);

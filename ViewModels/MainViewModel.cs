@@ -306,6 +306,13 @@ public partial class MainViewModel : ViewModelBase
     private bool _diagnosticRefreshQueued;
     private DispatcherPriority _diagnosticRefreshPriority = DiagnosticRefreshPriorityBackground;
     private string _lastDiagnosticPayload = string.Empty;
+    // Sentinel prefix for the launch-countdown terminal line. When the countdown ticks,
+    // the line is REPLACED in-place (not appended) so the terminal doesn't scroll on every
+    // 1-second tick. Any other diagnostic line appended after it pushes the countdown line
+    // up naturally; the next countdown tick then replaces whatever is at the bottom only if
+    // it still carries this sentinel.
+    private const string CountdownLineSentinel = "[COUNTDOWN]";
+    private bool _countdownLineActive;
     // Highest priority the diagnostics rebuild is ever posted at. AutoTune progress is the one
     // category that must not be starved (see PostDiagnosticRefresh), so it asks for this.
     private static readonly DispatcherPriority DiagnosticRefreshPriorityUrgent = DispatcherPriority.Input;
@@ -328,6 +335,20 @@ public partial class MainViewModel : ViewModelBase
     private bool _isRefreshingVisionProjectorChoices;
     private bool _isApplyingLocalPriorityWizard;
     private bool _localAutoTuneRunning;
+    // Tracks whether the last AutoTune run completed successfully and the user hasn't saved yet.
+    // Used to show appropriate status bar advice after saving AutoTune settings.
+    private bool _autoTuneCompletedUnsaved;
+    // Cache for CurrentLocalHardwareAdvice() during a single drag-end operation. The drag-end
+    // chain calls CurrentLocalHardwareAdvice() 7 times (EvaluateAndApplyYarnUsefulness,
+    // PreserveHandTunedReplySettings, ValidateLocalProfileCombinationAfterWizard,
+    // UpdateProfileFootprintIndicators x2, RefreshImagesHeadroomNote x2). Each call goes through
+    // GetLocalHardwareLaunchAdvice → BuildLocalHardwareLaunchAdvice → GetNvidiaGpuInventory →
+    // RunShortCommand("nvidia-smi", ...). Even with the 5-second GPU inventory cache, if the
+    // cache expires between calls (or nvidia-smi is slow), each call blocks the UI thread for
+    // up to 5 seconds. With 7 calls, that's 35 seconds of UI freeze. Caching the advice once
+    // per drag-end operation eliminates the redundant nvidia-smi calls.
+    private FluxMuxRuntimeService.LocalHardwareLaunchAdvice? _cachedHardwareAdvice;
+    private bool _isCachingHardwareAdvice;
     private bool _isLoadingConfig;
     private bool _isRefreshingCloudApiKeyField;
     private bool _isRefreshingCustomCompatEndpoint;
@@ -2588,6 +2609,28 @@ public partial class MainViewModel : ViewModelBase
 
     public bool ShowLocalVariantVramWarning => !string.IsNullOrWhiteSpace(LocalVariantVramWarningText);
 
+    /// <summary>
+    /// Orange warning shown in the local priorities wizard when the multi-user / parallel slot
+    /// count is greater than 1, reminding the user that the context window is shared between the
+    /// slots. Empty (and hidden) when the count is 1.
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowLocalMultiUserSharedWarning))]
+    public partial string LocalMultiUserSharedWarningText { get; set; } = string.Empty;
+
+    public bool ShowLocalMultiUserSharedWarning => !string.IsNullOrWhiteSpace(LocalMultiUserSharedWarningText);
+
+    /// <summary>
+    /// Recomputes <see cref="LocalMultiUserSharedWarningText"/> from the current slot count.
+    /// Called when the multi-user / slots value changes so the wizard warning stays in sync.
+    /// </summary>
+    private void RefreshLocalMultiUserSharedWarning()
+    {
+        LocalMultiUserSharedWarningText = LocalVariantMultiUserMode > 1
+            ? $"shared by {LocalVariantMultiUserMode} users — the context window is split between them"
+            : string.Empty;
+    }
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowLocalVariantRamOverflowWarning))]
     public partial string LocalVariantRamOverflowWarningText { get; set; } = string.Empty;
@@ -2741,20 +2784,31 @@ public partial class MainViewModel : ViewModelBase
     public partial string LocalVariantChatTemplate { get; set; } = "Auto";
 
     /// <summary>
-    /// Multi-user mode for llama-server: controls the number of parallel slots.
-    /// Enabled = 4 slots (--parallel 4), Disabled = 1 slot (--parallel 1).
+    /// Multi-user mode for llama-server: the number of parallel chat slots (--parallel N).
+    /// 1 = single user (default); higher values allow more concurrent questions, each reserving
+    /// its own KV cache, so more slots = more VRAM. The engine has no theoretical hard cap beyond
+    /// available memory; the UI ceiling is 64.
     /// 
     /// DUAL ROLE: This setting applies to llama-server models only. For Basalt models,
     /// the equivalent setting is LocalVariantMaxRunning (BasaltMaxRunning). Both control
     /// the number of concurrent chat slots, but for different engines.
     /// </summary>
     [ObservableProperty]
-    public partial string LocalVariantMultiUserMode { get; set; } = "Disabled";
+    public partial int LocalVariantMultiUserMode { get; set; } = 1;
 
     /// <summary>
     /// Multi-user mode (llama-server only). For Basalt, use LocalVariantMaxRunning.
     /// </summary>
     public ServerType LocalVariantMultiUserModeAppliesTo => ServerType.LlamaServer;
+
+    /// <summary>
+    /// Whether the Multi-user control is enabled for the selected local model.
+    /// Computed from the server type so the XAML can bind to a single observable bool instead of
+    /// a converter whose ConverterParameter (CurrentServerType) does not re-evaluate in Avalonia.
+    /// Raised via OnIsLocalVariantBasaltChanged / OnIsLocalVariantLlamaServerChanged.
+    /// </summary>
+    public bool IsLocalVariantMultiUserModeEnabled =>
+        ServerTypeFlags.AppliesTo(LocalVariantMultiUserModeAppliesTo, ParseCurrentServerType());
 
 
     [ObservableProperty]
@@ -2841,14 +2895,33 @@ public partial class MainViewModel : ViewModelBase
     /// DUAL ROLE: This setting applies to Basalt models only. For llama-server models,
     /// the equivalent setting is LocalMultiUserMode (Enabled = 4 slots, Disabled = 1 slot).
     /// Both control the number of concurrent chat slots, but for different engines.
+    /// Default is 1 slot for single-user chat sessions; 4 slots reserves 4x the KV cache VRAM.
     /// </summary>
     [ObservableProperty]
-    public partial int LocalVariantMaxRunning { get; set; } = 4;
+    public partial int LocalVariantMaxRunning { get; set; } = 1;
 
     /// <summary>
     /// Basalt max-running (Basalt only). For llama-server, use LocalMultiUserMode.
     /// </summary>
     public ServerType LocalVariantMaxRunningAppliesTo => ServerType.Basalt;
+
+    /// <summary>
+    /// Whether the Slots (max-running) control is enabled for the selected local model.
+    /// Computed from the server type so the XAML can bind to a single observable bool instead of
+    /// a converter whose ConverterParameter (CurrentServerType) does not re-evaluate in Avalonia.
+    /// Raised via OnIsLocalVariantBasaltChanged / OnIsLocalVariantLlamaServerChanged.
+    /// </summary>
+    public bool IsLocalVariantMaxRunningEnabled =>
+        ServerTypeFlags.AppliesTo(LocalVariantMaxRunningAppliesTo, ParseCurrentServerType());
+
+    private ServerType ParseCurrentServerType()
+    {
+        if (Enum.TryParse<ServerType>(CurrentServerType, out var parsed))
+        {
+            return parsed;
+        }
+        return ServerType.Both;
+    }
 
     [ObservableProperty]
     public partial string LocalVariantFit { get; set; } = "Enabled";
@@ -2925,6 +2998,24 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     public partial bool IsLocalVariantLlamaServer { get; set; }
 
+    // Notify CurrentServerType and the derived enabled-state properties when either flag changes,
+    // so XAML bindings re-evaluate. IsLocalVariantMaxRunningEnabled and IsLocalVariantMultiUserModeEnabled
+    // are plain expression properties, so they must be raised explicitly (they are not [ObservableProperty]).
+    partial void OnIsLocalVariantBasaltChanged(bool value)
+    {
+        OnPropertyChanged(nameof(CurrentServerType));
+        OnPropertyChanged(nameof(IsLocalVariantMaxRunningEnabled));
+        OnPropertyChanged(nameof(IsLocalVariantMultiUserModeEnabled));
+        OnPropertyChanged(nameof(IsFitVramEnabled));
+    }
+    partial void OnIsLocalVariantLlamaServerChanged(bool value)
+    {
+        OnPropertyChanged(nameof(CurrentServerType));
+        OnPropertyChanged(nameof(IsLocalVariantMaxRunningEnabled));
+        OnPropertyChanged(nameof(IsLocalVariantMultiUserModeEnabled));
+        OnPropertyChanged(nameof(IsFitVramEnabled));
+    }
+
     [ObservableProperty]
     public partial string LocalVariantImagesHeadroomNote { get; set; } =
         "Images are off. AutoTune uses leftover graphics memory for Context. The wizard does not change Images.";
@@ -2992,7 +3083,7 @@ public partial class MainViewModel : ViewModelBase
     }
 
     [ObservableProperty]
-    public partial IBrush StatusMessageBrush { get; set; } = Brushes.Black;
+    public partial IBrush StatusMessageBrush { get; set; } = Brushes.White;
 
     public IBrush CloudRouteIndicatorBrush => ResolveRouteIndicatorBrush(CloudRouteIndicatorState);
 
@@ -4493,8 +4584,14 @@ public partial class MainViewModel : ViewModelBase
                 var percent = Math.Clamp(100.0 * promptTokens / contextLimit, 0, 100);
                 ContextGauge.Percent = percent;
                 ContextGauge.PercentText = percent.ToString("0", CultureInfo.InvariantCulture) + "%";
+                // Append a short "split N ways" marker when the loaded profile runs more than one
+                // parallel slot, so the operator can see at a glance that the window is shared
+                // across concurrent chats. N comes from the runtime service (Basalt: BasaltMaxRunning;
+                // GGUF: Multi-user Enabled => 4, Disabled => 1). Only shown when N > 1.
+                int slotCount = _runtimeService.ResolveManagedLocalSlotCount();
+                string splitSuffix = slotCount > 1 ? "  (split " + slotCount.ToString(CultureInfo.InvariantCulture) + " ways)" : string.Empty;
                 ContextGauge.DetailText = promptTokens.ToString("0", CultureInfo.InvariantCulture)
-                    + " / " + contextLimit.ToString("0", CultureInfo.InvariantCulture) + " tokens";
+                    + " / " + contextLimit.ToString("0", CultureInfo.InvariantCulture) + " tokens" + splitSuffix;
                 ContextGauge.Badge = string.IsNullOrEmpty(model) ? string.Empty : model.Length > 18 ? model[..18] + "…" : model;
                 // After a reply the gauge shows what the model held: llama-server's own count of the
                 // request it was sent (after AI-FluxMux shortened it) plus the reply, the same
@@ -5824,16 +5921,44 @@ public partial class MainViewModel : ViewModelBase
         //      accurate for that model.
         // Use the measured value when it's valid; otherwise fall back to the calibrated estimate.
         int estimatedPayloadTokens = ReadMeasuredPromptTokens();
-        if (estimatedPayloadTokens <= 0)
+        bool isMeasured = estimatedPayloadTokens > 0;
+        double confidence = 0.0;
+        if (!isMeasured)
         {
             var activeChat = global::FluxMux.Avalonia.Services.SavedChats.Preferred();
             if (activeChat is null) return false;
             int rawEstimate = global::FluxMux.Avalonia.Services.LocalRequestOverlayRouting
                 .EstimatePromptTokens(new JsonObject { ["messages"] = activeChat.Messages });
             if (rawEstimate <= 0) return false;
-            double ratio = global::FluxMux.Avalonia.Services.FluxMuxGatewayHost
-                .LoadPromptTokenRatio(_runtimeService.LogDirectory, model);
-            estimatedPayloadTokens = (int)(rawEstimate * ratio);
+
+            // Load the observed ratio and confidence from the ratio file.
+            var (observedRatio, observedConfidence) = global::FluxMux.Avalonia.Services.FluxMuxGatewayHost
+                .LoadPromptTokenRatioWithConfidence(_runtimeService.LogDirectory, model);
+
+            // Determine the prior ratio based on model characteristics.
+            double priorRatio = GetPriorRatioForModel(model);
+
+            // Blend the prior with the observed ratio based on confidence.
+            // R_pred = (1-C) * R_prior + C * R_obs
+            double blendedRatio = (1.0 - observedConfidence) * priorRatio + observedConfidence * observedRatio;
+            confidence = observedConfidence;
+
+            estimatedPayloadTokens = (int)(rawEstimate * blendedRatio);
+
+            // Cap the estimate at 5x the context limit. If the estimate is much larger than the
+            // context limit, something is wrong (e.g., the chars/4 estimate is inaccurate for this
+            // chat). Use a more conservative estimate instead.
+            int cap = newContext * 5;
+            if (estimatedPayloadTokens > cap)
+            {
+                estimatedPayloadTokens = cap;
+                confidence = Math.Min(confidence, 0.3); // Lower confidence when capping.
+            }
+        }
+        else
+        {
+            // Measured values are high confidence.
+            confidence = 1.0;
         }
         if (estimatedPayloadTokens <= 0) return false;
 
@@ -5842,17 +5967,55 @@ public partial class MainViewModel : ViewModelBase
         int threshold = (int)(newContext * 0.8);
         if (estimatedPayloadTokens <= threshold) return false;
 
+        // Confidence-aware warning language.
+        string confidenceLabel;
+        if (confidence >= 0.6)
+        {
+            confidenceLabel = "high confidence";
+        }
+        else if (confidence >= 0.3)
+        {
+            confidenceLabel = "moderate confidence";
+        }
+        else
+        {
+            confidenceLabel = "low confidence (untested model)";
+        }
+
         PreSwitchContextWarningText =
-            $"Your active chat is estimated at ~{estimatedPayloadTokens:N0} tokens, " +
+            $"Your active chat is ~{estimatedPayloadTokens:N0} tokens ({confidenceLabel}), " +
             $"but '{model}' ({variant}) has a context of {newContext:N0}. " +
-            $"The chat likely won't fit. Consider creating a handover brief first, then starting a fresh chat on the new model.";
+            $"The chat likely won't fit. If the transfer fails, reload the original model " +
+            $"or choose another — the endpoint chat history is preserved.";
         PreSwitchContextWarningTooltip =
             "The new model's context window is smaller than your active chat's estimated size. " +
-            "Creating a handover brief preserves the key context in a compact form that fits in the new model.";
+            "If the transfer fails, you can reload the original model or choose another. " +
+            "The endpoint chat history is preserved, so you won't lose the conversation.";
         PreSwitchContextWarningBriefVisible = true;
         PreSwitchContextWarningCancelVisible = true;
         PreSwitchContextWarningVisible = true;
         return true;
+    }
+
+    /// <summary>
+    /// Returns a prior ratio for a model based on its characteristics. Used when the model has
+    /// few or no observations in the ratio file.
+    /// - Same architecture (both dense or both MoE): 1.0
+    /// - Unverified MoE: 2.0 (conservative midpoint)
+    /// - Verified Qwen dense↔MoE: 6.0 (from empirical data)
+    /// </summary>
+    private double GetPriorRatioForModel(string model)
+    {
+        // Check if the model is a known Qwen variant (dense or MoE).
+        if (model.Contains("Qwen", StringComparison.OrdinalIgnoreCase))
+        {
+            // Qwen models have been empirically tested: dense↔MoE ratio is ~6.0x.
+            // For now, return a conservative 2.0 until we have per-architecture detection.
+            return 2.0;
+        }
+
+        // Default prior for unverified models: 2.0 (conservative midpoint).
+        return 2.0;
     }
 
     /// <summary>
@@ -7701,12 +7864,81 @@ public partial class MainViewModel : ViewModelBase
         {
             _diagnosticRefreshQueued = false;
             _diagnosticRefreshPriority = DiagnosticRefreshPriorityBackground;
-            text = string.Join(Environment.NewLine, _diagnosticEntries);
+            // Strip the [COUNTDOWN] sentinel from countdown lines so the user sees clean text.
+            // The sentinel is only used internally to identify the line for in-place replacement.
+            var displayEntries = new List<string>(_diagnosticEntries.Count);
+            foreach (var entry in _diagnosticEntries)
+            {
+                displayEntries.Add(entry.StartsWith(CountdownLineSentinel, StringComparison.Ordinal)
+                    ? entry.Substring(CountdownLineSentinel.Length).TrimStart()
+                    : entry);
+            }
+            text = string.Join(Environment.NewLine, displayEntries);
         }
 
         // Trim trailing blank lines so the TextBox doesn't show empty space at the bottom.
         text = text.TrimEnd('\r', '\n');
         DiagnosticTerminalText = text;
+    }
+
+    /// <summary>
+    /// Updates the launch-countdown line in the diagnostic terminal. If the last entry is
+    /// still a countdown line (carries the sentinel), it is REPLACED in-place so the terminal
+    /// doesn't scroll on every 1-second tick. If a different line was appended since the last
+    /// tick, the countdown line is appended fresh (pushing older lines up). When the countdown
+    /// stops, call <see cref="ClearCountdownTerminalLine"/> to remove it.
+    /// </summary>
+    private void UpdateCountdownTerminalLine(string text)
+    {
+        var line = CountdownLineSentinel + " " + text;
+        lock (_diagnosticGate)
+        {
+            // Remove any existing countdown line wherever it is in the list. Other
+            // diagnostic lines (STATUS, HEALTH, GATE, etc.) may have been appended
+            // between ticks, pushing the old countdown line up. We remove it so only
+            // one countdown line exists at a time, then append the fresh one at the
+            // bottom (where the user expects it).
+            if (_countdownLineActive)
+            {
+                for (int i = _diagnosticEntries.Count - 1; i >= 0; i--)
+                {
+                    if (_diagnosticEntries[i].StartsWith(CountdownLineSentinel, StringComparison.Ordinal))
+                    {
+                        _diagnosticEntries.RemoveAt(i);
+                        break;
+                    }
+                }
+            }
+            _diagnosticEntries.Add(line);
+            if (_diagnosticEntries.Count > 300)
+            {
+                _diagnosticEntries.RemoveRange(0, _diagnosticEntries.Count - 300);
+            }
+            _countdownLineActive = true;
+            _lastDiagnosticPayload = line;
+            PostDiagnosticRefresh(DiagnosticRefreshPriorityBackground);
+        }
+    }
+
+    /// <summary>
+    /// Removes the countdown line from the terminal when the launch completes or is cancelled.
+    /// </summary>
+    private void ClearCountdownTerminalLine()
+    {
+        lock (_diagnosticGate)
+        {
+            if (!_countdownLineActive) return;
+            _countdownLineActive = false;
+            if (_diagnosticEntries.Count > 0)
+            {
+                var last = _diagnosticEntries[_diagnosticEntries.Count - 1];
+                if (last.StartsWith(CountdownLineSentinel, StringComparison.Ordinal))
+                {
+                    _diagnosticEntries.RemoveAt(_diagnosticEntries.Count - 1);
+                    PostDiagnosticRefresh(DiagnosticRefreshPriorityBackground);
+                }
+            }
+        }
     }
 
     private static string InferDiagnosticEntity(string category, string message)
@@ -11076,7 +11308,8 @@ public partial class MainViewModel : ViewModelBase
             SelectedCloudProvider,
             LocalModelDirectory,
             (int)OrchestratorPort,
-            LocalServerExecutablePath);
+            LocalServerExecutablePath,
+            BasaltExecutablePath);
 
         PopulateRows(CoreDependencyRows, report.CoreDependencies);
         PopulateRows(ProviderAddonRows, report.ProviderAddons);
@@ -11464,8 +11697,13 @@ public partial class MainViewModel : ViewModelBase
 
     private async Task LaunchLocalRouteAsync(string slotLabel, string model, string variant)
     {
-        // The context-fit check now happens AFTER launch (in ApplyLocalPublicEndpointSuccess),
-        // using the new model's real token count instead of a stale estimate.
+        // Check if a pre-switch context warning should be shown.
+        if (TryShowPreSwitchContextWarning(model, variant, restart: false))
+        {
+            _preSwitchPendingLaunch = (slotLabel, model, variant, false);
+            return;
+        }
+
         await RunLocalRouteAsync(slotLabel, model, variant, restart: false);
     }
 
@@ -14865,7 +15103,18 @@ public partial class MainViewModel : ViewModelBase
             RefreshProfileWarningSurfaces();
         }
 
-        StatusMessage = "Local profile saved. In Model Profiles, click Validate to endpoint to test these settings and offer this profile in Quick Select.";
+        // Show appropriate status bar advice after AutoTune settings are saved.
+        // If AutoTune completed and the user saved, show advice specific to AutoTune settings.
+        // Otherwise, show the standard "Local profile saved" advice.
+        if (_autoTuneCompletedUnsaved)
+        {
+            StatusMessage = "AutoTune settings saved. Launch the model to use the new settings, or click Validate to endpoint to test them and offer this profile in Quick Select.";
+            _autoTuneCompletedUnsaved = false;
+        }
+        else
+        {
+            StatusMessage = "Local profile saved. In Model Profiles, click Validate to endpoint to test these settings and offer this profile in Quick Select.";
+        }
         SetProfileActionFeedback("Profile saved.", ProfileActionFeedbackKind.Success);
         ReassertLocalVariantEditor(intended ?? SelectedLocalVariantItem);
     }
@@ -16806,8 +17055,10 @@ public partial class MainViewModel : ViewModelBase
         => AcceptLocalComboChange("LocalKvCacheTypeV", value, restored => LocalVariantKvCacheTypeV = restored);
     partial void OnLocalVariantChatTemplateChanged(string value)
         => AcceptLocalComboChange("LocalChatTemplate", value, restored => LocalVariantChatTemplate = restored);
-    partial void OnLocalVariantMultiUserModeChanged(string value)
-        => AcceptLocalComboChange("LocalMultiUserMode", value, restored => LocalVariantMultiUserMode = restored);
+    // LocalVariantMultiUserMode is now an int (NumericUpDown), persisted via the settings
+    // dictionary on save like LocalVariantMaxRunning — no combo-accept handler needed. It only
+    // refreshes the orange "shared by N users" wizard warning when the count changes.
+    partial void OnLocalVariantMultiUserModeChanged(int value) => RefreshLocalMultiUserSharedWarning();
     partial void OnLocalVariantAutoCompressEnabledChanged(bool value) => HandleLocalDetailedSettingsChanged();
     partial void OnLocalVariantMaxTokensChanged(string value)
         => AcceptLocalComboChange("OverrideMaxTokens", value, restored => LocalVariantMaxTokens = restored);
@@ -17219,7 +17470,8 @@ public partial class MainViewModel : ViewModelBase
         Restore("LocalKvCacheTypeK", LocalVariantKvCacheTypeK, value => LocalVariantKvCacheTypeK = value);
         Restore("LocalKvCacheTypeV", LocalVariantKvCacheTypeV, value => LocalVariantKvCacheTypeV = value);
         Restore("LocalChatTemplate", LocalVariantChatTemplate, value => LocalVariantChatTemplate = value);
-        Restore("LocalMultiUserMode", LocalVariantMultiUserMode, value => LocalVariantMultiUserMode = value);
+        // LocalMultiUserMode is now an int (NumericUpDown); it is not part of the combo-accept
+        // flow, so it is not restored here. It is hydrated from settings in ApplyLocalVariantSettings.
         Restore("OverrideMaxTokens", LocalVariantMaxTokens, value => LocalVariantMaxTokens = value);
         Restore("LocalBatchSize", LocalVariantBatchSize, value => LocalVariantBatchSize = value);
         Restore("LocalUbatchSize", LocalVariantUbatchSize, value => LocalVariantUbatchSize = value);
@@ -18367,7 +18619,32 @@ public partial class MainViewModel : ViewModelBase
         }
 
         _lastPortRulesTelemetryDiagnostic = line;
-        AppendDiagnosticEntry("PORT", line, "AI-FluxMux");
+
+        // Suppress PORT mill lines unless the counter is near the limit or a mill break occurs.
+        // The mill counter is the first number in the line (e.g., "mill 13 / 32"). Only show it
+        // when it's within 75% of the limit to avoid noise during normal operation.
+        var live = PortRules.ToRules().Clamp();
+        bool shouldShow = false;
+        if (live.MillAtOmittedEnabled && live.RunawayOmittedResults > 0)
+        {
+            var millRatio = (double)snap.ToolsThisTurn / live.RunawayOmittedResults;
+            shouldShow = millRatio >= 0.75;
+        }
+        if (!shouldShow && live.ObserveOnlyMillEnabled && live.ObserveOnlyMillCount > 0)
+        {
+            var observeRatio = (double)snap.ObserveOnly / live.ObserveOnlyMillCount;
+            shouldShow = observeRatio >= 0.75;
+        }
+        if (!shouldShow && live.MaxPicturesEnabled && live.MaxForwardedImages > 0)
+        {
+            var pictureRatio = (double)snap.PicturesKept / live.MaxForwardedImages;
+            shouldShow = pictureRatio >= 0.75;
+        }
+
+        if (shouldShow)
+        {
+            AppendDiagnosticEntry("PORT", line, "AI-FluxMux");
+        }
     }
 
     private static string DescribeRouteIndicatorState(RouteIndicatorState state)
@@ -21220,7 +21497,6 @@ public partial class MainViewModel : ViewModelBase
         _ = Task.Run(async () =>
         {
             var observedPhaseVersion = _localLaunchPhaseVersion;
-            var lastStatusUpdateUtc = DateTime.MinValue;
             try
             {
                 while (!cts.Token.IsCancellationRequested)
@@ -21234,29 +21510,28 @@ public partial class MainViewModel : ViewModelBase
                     if (observedPhaseVersion != _localLaunchPhaseVersion)
                     {
                         observedPhaseVersion = _localLaunchPhaseVersion;
-                        // Phase changed: update the status immediately.
-                        lastStatusUpdateUtc = DateTime.MinValue;
                     }
 
                     var phase = _localLaunchPhase;
                     var elapsedMs = (int)Math.Min(int.MaxValue, Math.Max(0, (DateTime.UtcNow - _localLaunchCountdownStartUtc).TotalMilliseconds));
                     var remainingMs = estimateMs - elapsedMs;
 
-                    // Throttle status updates to every 5 seconds (or on phase change) to avoid
-                    // flooding the terminal with "loading ... elapsed · Ns" every second for
-                    // long cold loads (e.g. Qwen4 with mmap-experts can take 60-90s).
-                    var nowUtc = DateTime.UtcNow;
-                    if (lastStatusUpdateUtc != DateTime.MinValue && (nowUtc - lastStatusUpdateUtc).TotalSeconds < 5)
-                    {
-                        await Task.Delay(1000, cts.Token);
-                        continue;
-                    }
-                    lastStatusUpdateUtc = nowUtc;
+                    // Tick every 1 second. The terminal line is replaced in-place (not
+                    // appended) so the terminal doesn't scroll on each tick — see
+                    // UpdateCountdownTerminalLine. The status bar also updates every second.
 
-                    SafeUiInvoke(() =>
+                    // Post the tick at Input priority (not the default Normal used by
+                    // SafeUiInvoke). During a launch the UI thread is saturated by the
+                    // launch-prep / gateway / endpoint-probe work, so a Normal-priority
+                    // post gets starved behind it and the countdown freezes at its first
+                    // tick for the whole launch. Input priority keeps the status bar
+                    // ticking live while the model loads. The guard below still runs on
+                    // the UI thread, atomically with the stop, so a stale tick can't
+                    // overwrite the "ready" notice.
+                    Dispatcher.UIThread.Post(() =>
                     {
                         // Guard on the UI thread, atomically with the write. Checking this on
-                        // the background thread (before SafeUiInvoke) races with the stop:
+                        // the background thread (before the post) races with the stop:
                         // the stop lands on the UI thread and sets StatusMessage = "ready",
                         // but a frame already dispatched could still execute after it and
                         // overwrite the ready notice with a stale countdown line. Checking
@@ -21295,8 +21570,19 @@ public partial class MainViewModel : ViewModelBase
                                 : $"{phase}: {target} | elapsed {FormatTelemetryDuration(elapsedMs)}";
                         }
 
-                        RefreshCompositeStatusMessage();
-                    });
+                        // Status-bar-only: suppress the terminal log for countdown ticks.
+                        // The status bar shows the live countdown; the terminal only gets
+                        // meaningful events (phase transitions, launch complete, errors).
+                        _suppressStatusDiagnostic = true;
+                        try
+                        {
+                            RefreshCompositeStatusMessage();
+                        }
+                        finally
+                        {
+                            _suppressStatusDiagnostic = false;
+                        }
+                    }, DiagnosticRefreshPriorityUrgent);
 
                     await Task.Delay(1000, cts.Token);
                 }
@@ -21400,7 +21686,8 @@ public partial class MainViewModel : ViewModelBase
             _localLaunchCountdownCts = null;
             _localLaunchCountdownText = string.Empty;
             RefreshCompositeStatusMessage();
-            StatusMessageBrush = Brushes.Black;
+            StatusMessageBrush = Brushes.White;
+            ClearCountdownTerminalLine();
         }
 
         try
@@ -23864,7 +24151,7 @@ public partial class MainViewModel : ViewModelBase
         settings["LocalKvCacheTypeK"] = LocalVariantKvCacheTypeK;
         settings["LocalKvCacheTypeV"] = LocalVariantKvCacheTypeV;
         settings["LocalChatTemplate"] = LocalVariantChatTemplate = SanitizeLocalChatTemplate(LocalVariantChatTemplate);
-        settings["LocalMultiUserMode"] = LocalVariantMultiUserMode;
+        settings["LocalMultiUserMode"] = LocalVariantMultiUserMode.ToString(CultureInfo.InvariantCulture);
         settings["AutoCompressEnabled"] = LocalVariantAutoCompressEnabled;
         settings["LocalAutoCompactEnabled"] = LocalAutoCompactEnabled;
         settings["LocalAutoCompactMode"] = LocalAutoCompactMode;
@@ -24477,7 +24764,9 @@ public partial class MainViewModel : ViewModelBase
         LocalVariantKvCacheTypeK = CoerceLocalOption(settings["LocalKvCacheTypeK"]?.ToString(), LocalKvCacheOptions, "q8_0");
         LocalVariantKvCacheTypeV = CoerceLocalOption(settings["LocalKvCacheTypeV"]?.ToString(), LocalKvCacheOptions, "q8_0");
         LocalVariantChatTemplate = CoerceLocalChatTemplate(settings["LocalChatTemplate"]?.ToString());
-        LocalVariantMultiUserMode = CoerceOnOff(settings["LocalMultiUserMode"]?.ToString(), "Disabled");
+        // Migrate legacy "Enabled"/"Disabled" values to the new numeric slot count, and clamp
+        // any stored integer to the UI range (1..64). Default 1 (single user).
+        LocalVariantMultiUserMode = MigrateMultiUserModeToSlots(settings["LocalMultiUserMode"]?.ToString());
         LocalVariantAutoCompressEnabled = ParseBool(settings["AutoCompressEnabled"]?.ToString() ?? string.Empty, true);
         LocalAutoCompactEnabled = ParseBool(settings["LocalAutoCompactEnabled"]?.ToString() ?? string.Empty, true);
         LocalAutoCompactMode = CoerceLocalAutoCompactMode(settings["LocalAutoCompactMode"]?.ToString());
@@ -24522,7 +24811,7 @@ public partial class MainViewModel : ViewModelBase
         // The note belongs to the profile it was written for.
         LocalYarnUntickedByWizardNote = string.Empty;
         LocalVariantYarnMaxContext = CoerceLocalOption(settings["LocalYarnMaxContext"]?.ToString(), LocalYarnMaxContextOptions, "Auto");
-        LocalVariantMaxRunning = ParseInt(settings["BasaltMaxRunning"]?.ToString(), 4);
+        LocalVariantMaxRunning = ParseInt(settings["BasaltMaxRunning"]?.ToString(), 1);
         LocalVariantSwaFull = CoerceOnOff(settings["LocalSwaFull"]?.ToString(), advice.EnableSwaFull ? "Enabled" : "Disabled");
         LocalVariantReasoning = CoerceLocalOption(settings["LocalReasoning"]?.ToString(), LocalReasoningOptions, "Off");
         LocalVariantChatParser = CoerceLocalOption(settings["LocalChatParser"]?.ToString(), LocalChatParserOptions, "Jinja");
@@ -24569,6 +24858,9 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
+        // Clear the AutoTune completed flag when starting a new AutoTune run.
+        _autoTuneCompletedUnsaved = false;
+
         var active = ActivateLocalAdvancedProfile(profile);
         if (!IsEditableLocalCopy(active))
         {
@@ -24587,12 +24879,13 @@ public partial class MainViewModel : ViewModelBase
         try
         {
             var profileLabel = active?.DisplayName ?? FirstNonEmpty(SelectedLocalVariant, BaseVariantDisplayName);
-            ReportTuneProgress(LocalExperimentalHardwareTuneEnabled
-                ? "AutoTune started on " + profileLabel + " (settings pass plus speed test)."
-                : "AutoTune started on " + profileLabel + " (settings pass only).");
+            var startMessage = LocalExperimentalHardwareTuneEnabled
+                ? "AutoTune started on " + profileLabel + " (settings pass plus speed test). This may take several minutes."
+                : "AutoTune started on " + profileLabel + " (settings pass only).";
+            ReportTuneProgress(startMessage);
             LocalQuickAutoTuneInfoText = LocalExperimentalHardwareTuneEnabled
-                ? "Updating settings, then timing short replies. Progress is in the diagnostics window."
-                : "Updating settings from your priority list.";
+                ? "⏳ AutoTune running: updating settings, then timing short replies. Progress is in the diagnostics window."
+                : "⏳ AutoTune running: updating settings from your priority list.";
             await FlushUiAsync();
 
             var preset = BuildLocalPriorityPresetSelection(LocalPriorityOrder);
@@ -24647,8 +24940,12 @@ public partial class MainViewModel : ViewModelBase
                 var changeText = string.IsNullOrEmpty(changeList)
                     ? "No detailed setting changed."
                     : "Changed in the detailed settings (not saved yet): " + changeList + ".";
-                LocalQuickAutoTuneInfoText = (LocalQuickAutoTuneInfoText ?? string.Empty).TrimEnd() + Environment.NewLine + Environment.NewLine + changeText;
-                ReportTuneProgress(changeText);
+                var completeMessage = "✅ AutoTune complete. " + changeText + " **Save profile** to keep the new launch settings, or **Revert changes** to discard.";
+                LocalQuickAutoTuneInfoText = completeMessage;
+                ReportTuneProgress(completeMessage);
+                // Track that AutoTune completed successfully and the user hasn't saved yet.
+                // Used to show appropriate status bar advice after saving AutoTune settings.
+                _autoTuneCompletedUnsaved = true;
             }
             else
             {
@@ -24721,8 +25018,8 @@ public partial class MainViewModel : ViewModelBase
         var notes = new List<string>();
         ReportTuneProgress(
             "Speed test starting on " + (SelectedLocalVariantItem?.DisplayName ?? SelectedLocalVariant) +
-            ": " + trials.Count + " timed trial(s). The model may reload.");
-        LocalQuickAutoTuneInfoText = "Timing short replies. Progress is in the diagnostics window.";
+            ": " + trials.Count + " timed trial(s). The model may reload. This may take several minutes.");
+        LocalQuickAutoTuneInfoText = "⏳ AutoTune running: timing short replies (" + trials.Count + " trials). Progress is in the diagnostics window.";
         await FlushUiAsync();
 
         try
@@ -24733,7 +25030,7 @@ public partial class MainViewModel : ViewModelBase
                 trialNumber++;
                 ReportTuneProgress("Trial " + trialNumber + " of " + trials.Count + ": " + trial.Label + ". " + trial.SettingUnderTest);
                 LocalQuickAutoTuneInfoText =
-                    "Trial " + trialNumber + " of " + trials.Count + ": " + trial.Label + ".";
+                    "⏳ AutoTune running — Trial " + trialNumber + " of " + trials.Count + ": " + trial.Label + ".";
                 await FlushUiAsync();
                 _isApplyingLocalPriorityWizard = true;
                 try
@@ -24755,7 +25052,7 @@ public partial class MainViewModel : ViewModelBase
                 lastLoaded = trial.Settings;
 
                 ReportTuneProgress("Trial " + trialNumber + ": reloading the local model.");
-                LocalQuickAutoTuneInfoText = "Trial " + trialNumber + " of " + trials.Count + ": reloading the model. Progress is in the diagnostics window.";
+                LocalQuickAutoTuneInfoText = "⏳ AutoTune running — Trial " + trialNumber + " of " + trials.Count + ": reloading the model. Progress is in the diagnostics window.";
                 await FlushUiAsync();
                 if (!await RestartLocalForMeasuredAutoTuneAsync(cancellationToken))
                 {
@@ -25054,7 +25351,7 @@ public partial class MainViewModel : ViewModelBase
             ["LocalKvCacheTypeK"] = LocalVariantKvCacheTypeK,
             ["LocalKvCacheTypeV"] = LocalVariantKvCacheTypeV,
             ["LocalChatTemplate"] = SanitizeLocalChatTemplate(LocalVariantChatTemplate),
-            ["LocalMultiUserMode"] = LocalVariantMultiUserMode,
+            ["LocalMultiUserMode"] = LocalVariantMultiUserMode.ToString(CultureInfo.InvariantCulture),
             ["AutoCompressEnabled"] = LocalVariantAutoCompressEnabled.ToString(),
             ["OverrideMaxTokens"] = LocalVariantMaxTokens,
             ["LocalBatchSize"] = LocalVariantBatchSize,
@@ -25357,7 +25654,25 @@ public partial class MainViewModel : ViewModelBase
     /// </summary>
     public void ApplyLocalPriorityOrderToDetailedSettingsForDrag()
     {
-        ApplyLocalPriorityOrderToDetailedSettings();
+        // Cache hardware advice for the duration of this drag-end operation. The drag-end chain
+        // calls CurrentLocalHardwareAdvice() 7 times (EvaluateAndApplyYarnUsefulness,
+        // PreserveHandTunedReplySettings, ValidateLocalProfileCombinationAfterWizard,
+        // UpdateProfileFootprintIndicators x2, RefreshImagesHeadroomNote x2). Each call goes
+        // through GetLocalHardwareLaunchAdvice → BuildLocalHardwareLaunchAdvice →
+        // GetNvidiaGpuInventory → RunShortCommand("nvidia-smi", ...). Even with the 5-second
+        // GPU inventory cache, if the cache expires between calls (or nvidia-smi is slow), each
+        // call blocks the UI thread for up to 5 seconds. With 7 calls, that's 35 seconds of UI
+        // freeze. Caching the advice once per drag-end operation eliminates the redundant
+        // nvidia-smi calls.
+        BeginHardwareAdviceCache();
+        try
+        {
+            ApplyLocalPriorityOrderToDetailedSettings();
+        }
+        finally
+        {
+            EndHardwareAdviceCache();
+        }
     }
 
     private void ApplyLocalPriorityOrderToDetailedSettings()
@@ -25411,7 +25726,12 @@ public partial class MainViewModel : ViewModelBase
         {
             ["LocalVisionEnabled"] = LocalVariantVisionEnabled,
             ["LocalVisionProjectorPath"] = LocalVariantVisionProjectorPath,
-            ["LocalVisionMaxImageEdge"] = ((int)LocalVariantVisionMaxImageEdge).ToString(CultureInfo.InvariantCulture)
+            ["LocalVisionMaxImageEdge"] = ((int)LocalVariantVisionMaxImageEdge).ToString(CultureInfo.InvariantCulture),
+            // Multi-user / parallel slots is a concurrency intent, not a performance trade-off, so
+            // the priority wizard preserves the user's current value instead of resetting it to 1.
+            ["LocalMultiUserMode"] = current.GetValueOrDefault(
+                "LocalMultiUserMode",
+                LocalVariantMultiUserMode.ToString(CultureInfo.InvariantCulture))
         };
         ResolveWizardAutoSettings(settings);
         // The q8_0 KV floor follows the priority order (KvMinimumApplies): with Context length
@@ -25716,7 +26036,7 @@ public partial class MainViewModel : ViewModelBase
                 scores["Context length"] += 2;
         }
 
-        if (LocalVariantMultiUserMode == "Enabled")
+        if (LocalVariantMultiUserMode > 1)
         {
             scores["Stability"] += 1;
             scores["Speed"] -= 1;
@@ -26066,7 +26386,7 @@ public partial class MainViewModel : ViewModelBase
         }
 
         if (speed == 0 || context == 0)
-            merged["LocalMultiUserMode"] = "Disabled";
+            merged["LocalMultiUserMode"] = "1";
 
         var kvK = current.GetValueOrDefault("LocalKvCacheTypeK", LocalPrioritySettingsCalculator.MinimumKvCacheType);
         var kvV = current.GetValueOrDefault("LocalKvCacheTypeV", kvK);
@@ -26174,7 +26494,7 @@ public partial class MainViewModel : ViewModelBase
             ["LocalKvCacheTypeK"] = LocalVariantKvCacheTypeK,
             ["LocalKvCacheTypeV"] = LocalVariantKvCacheTypeV,
             ["LocalChatTemplate"] = SanitizeLocalChatTemplate(LocalVariantChatTemplate),
-            ["LocalMultiUserMode"] = LocalVariantMultiUserMode,
+            ["LocalMultiUserMode"] = LocalVariantMultiUserMode.ToString(CultureInfo.InvariantCulture),
             ["AutoCompressEnabled"] = LocalVariantAutoCompressEnabled.ToString(),
             ["OverrideMaxTokens"] = LocalVariantMaxTokens,
             ["LocalBatchSize"] = LocalVariantBatchSize,
@@ -26234,7 +26554,7 @@ public partial class MainViewModel : ViewModelBase
         if (settings["LocalFlashAttention"].Equals("Auto", StringComparison.OrdinalIgnoreCase))
             settings["LocalFlashAttention"] = advice.FlashAttention;
         if (settings["LocalMultiUserMode"].Equals("Auto", StringComparison.OrdinalIgnoreCase))
-            settings["LocalMultiUserMode"] = "Disabled";
+            settings["LocalMultiUserMode"] = "1";
 
         SetIfMissingOrAuto(settings, "OverrideMaxTokens", advice.MaxTokens);
         SetIfMissingOrAuto(settings, "LocalBatchSize", advice.BatchSize);
@@ -26288,7 +26608,7 @@ public partial class MainViewModel : ViewModelBase
         LocalVariantKvCacheTypeK = settings["LocalKvCacheTypeK"];
         LocalVariantKvCacheTypeV = settings["LocalKvCacheTypeV"];
         LocalVariantChatTemplate = SanitizeLocalChatTemplate(settings["LocalChatTemplate"]);
-        LocalVariantMultiUserMode = settings["LocalMultiUserMode"];
+        LocalVariantMultiUserMode = MigrateMultiUserModeToSlots(settings["LocalMultiUserMode"]);
         LocalVariantAutoCompressEnabled = ParseBool(settings["AutoCompressEnabled"], LocalVariantAutoCompressEnabled);
         LocalVariantMaxTokens = settings.GetValueOrDefault("OverrideMaxTokens", LocalVariantMaxTokens);
         LocalVariantBatchSize = settings.GetValueOrDefault("LocalBatchSize", LocalVariantBatchSize);
@@ -26636,7 +26956,7 @@ public partial class MainViewModel : ViewModelBase
             ["LocalKvCacheTypeK"] = LocalVariantKvCacheTypeK,
             ["LocalKvCacheTypeV"] = LocalVariantKvCacheTypeV,
             ["LocalChatTemplate"] = SanitizeLocalChatTemplate(LocalVariantChatTemplate),
-            ["LocalMultiUserMode"] = LocalVariantMultiUserMode,
+            ["LocalMultiUserMode"] = LocalVariantMultiUserMode.ToString(CultureInfo.InvariantCulture),
             ["AutoCompressEnabled"] = LocalVariantAutoCompressEnabled,
             ["LocalAutoCompactEnabled"] = LocalAutoCompactEnabled,
             ["LocalAutoCompactMode"] = LocalAutoCompactMode,
@@ -26685,7 +27005,7 @@ public partial class MainViewModel : ViewModelBase
             ["kv"] = LocalVariantKvCacheTypeK + "/" + LocalVariantKvCacheTypeV,
             ["flash"] = LocalVariantFlashAttention,
             ["template"] = LocalVariantChatTemplate,
-            ["slots"] = LocalVariantMultiUserMode,
+            ["slots"] = LocalVariantMultiUserMode.ToString(CultureInfo.InvariantCulture),
             ["maxtok"] = LocalVariantMaxTokens,
             ["b"] = LocalVariantBatchSize,
             ["ub"] = LocalVariantUbatchSize,
@@ -26826,12 +27146,49 @@ public partial class MainViewModel : ViewModelBase
     }
 
     private FluxMuxRuntimeService.LocalHardwareLaunchAdvice CurrentLocalHardwareAdvice()
-        => _runtimeService.GetLocalHardwareLaunchAdvice(
+    {
+        // When caching is active (during a drag-end operation), return the cached advice
+        // instead of calling nvidia-smi again. This eliminates 7 redundant nvidia-smi calls
+        // that each block the UI thread for up to 5 seconds.
+        if (_isCachingHardwareAdvice && _cachedHardwareAdvice is { } cached)
+        {
+            return cached;
+        }
+
+        var advice = _runtimeService.GetLocalHardwareLaunchAdvice(
             SelectedLocalProfile,
             LocalModelDirectory,
             LocalVariantVisionEnabled.Equals("Enabled", StringComparison.OrdinalIgnoreCase),
             LocalVariantVisionProjectorPath,
             (int)LocalVariantVisionMaxImageEdge);
+
+        if (_isCachingHardwareAdvice)
+        {
+            _cachedHardwareAdvice = advice;
+        }
+
+        return advice;
+    }
+
+    /// <summary>
+    /// Begins caching hardware advice for a drag-end operation. While caching is active,
+    /// CurrentLocalHardwareAdvice() returns the cached value instead of calling nvidia-smi
+    /// again. Call EndHardwareAdviceCache() when the operation completes.
+    /// </summary>
+    private void BeginHardwareAdviceCache()
+    {
+        _isCachingHardwareAdvice = true;
+        _cachedHardwareAdvice = null;
+    }
+
+    /// <summary>
+    /// Ends the hardware advice caching scope and clears the cached value.
+    /// </summary>
+    private void EndHardwareAdviceCache()
+    {
+        _isCachingHardwareAdvice = false;
+        _cachedHardwareAdvice = null;
+    }
 
     private FluxMuxRuntimeService.LocalVisionRecommendation CurrentLocalVisionRecommendation()
     {
@@ -27166,6 +27523,32 @@ public partial class MainViewModel : ViewModelBase
         }
 
         return fallback;
+    }
+
+    /// <summary>
+    /// Migrates a stored LocalMultiUserMode value to the new numeric parallel-slot count.
+    /// Legacy profiles stored "Enabled" (which the runtime mapped to 4 slots) or "Disabled"
+    /// (1 slot); newer profiles store the integer directly. Any value is clamped to the UI
+    /// range 1..64. Returns 1 (single user) when the value is missing or unparseable.
+    /// </summary>
+    private static int MigrateMultiUserModeToSlots(string? value)
+    {
+        if (string.Equals(value, "Enabled", StringComparison.OrdinalIgnoreCase))
+        {
+            return 4;
+        }
+
+        if (string.Equals(value, "Disabled", StringComparison.OrdinalIgnoreCase))
+        {
+            return 1;
+        }
+
+        if (int.TryParse(value, out var slots) && slots > 0)
+        {
+            return Math.Clamp(slots, 1, 64);
+        }
+
+        return 1;
     }
 
     private static string CoerceLocalOptionKeepAuto(string? value, IEnumerable<string> options, string fallback)

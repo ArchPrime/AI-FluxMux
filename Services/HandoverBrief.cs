@@ -30,7 +30,7 @@ public static class HandoverBrief
     /// <summary>Messages at the end of the chat that are quoted rather than summarised.</summary>
     public const int RecentMessages = 12;
 
-    public const int OpeningChars = 4000;
+    public const int OpeningChars = 2000;
 
     /// <summary>
     /// Hail Mary does not rebuild a chat whose newest message alone is over this share of the
@@ -41,15 +41,15 @@ public static class HandoverBrief
     // A brief is read once, so the model's own replies in the tail are quoted at length: they hold
     // the latest reasoning and plan, and at 1,500 characters two of three were cut off (27 Nov).
     // Tool output is held shorter; the work's values are also in the facts.
-    public const int RecentMessageChars = 3000;
-    public const int RecentToolResultChars = 600;
-    public const int RecentTotalChars = 16000;
+    public const int RecentMessageChars = 1500;
+    public const int RecentToolResultChars = 300;
+    public const int RecentTotalChars = 4000;
     public const int MaxFilesChanged = 40;
 
     // A brief is read once by a fresh chat, so it can list more of the person's messages than the
     // summary compaction repeats on every turn.
-    public const int MaxPersonMessages = 60;
-    public const int MaxSummaryChars = 20000;
+    public const int MaxPersonMessages = 40;
+    public const int MaxSummaryChars = 10000;
 
     public const string Title = "# Hand over brief";
 
@@ -121,6 +121,16 @@ public static class HandoverBrief
             .Append(LatestWinsRule)
             .Append(" File contents are not in it; the files are on disk, so reread any you need before changing them.\n");
 
+        // The "Recent work" section leads: it is the most actionable content — what was
+        // actually done and decided in the recent turns. It is already extracted from the
+        // assistant messages and is far more relevant than the raw transcript.
+        var recentWork = RecentWorkSummary(messages, keepStart);
+        if (recentWork is not null)
+        {
+            text.Append("\n## Recent work (what was done and decided)\n");
+            text.Append(recentWork);
+        }
+
         // What the task is now, first (27 Nov): a chat that began with "the dGPU vs iGPU apps listing
         // has stopped working" was, 60 messages later, about the context gauges after a model
         // change, and the brief said so nowhere; the new chat had to dig it out of the history.
@@ -164,16 +174,6 @@ public static class HandoverBrief
             }
         }
 
-        // The essence of the recent work: what the model actually did and concluded in the
-        // most recent turns. This is the most critical information for a handover — the
-        // receiving model needs to know what was worked on, not just what the person said.
-        var recentWork = RecentWorkSummary(messages, keepStart);
-        if (recentWork is not null)
-        {
-            text.Append("\n### Recent work (what was done and decided)\n");
-            text.Append(recentWork);
-        }
-
         var timeline = Timeline(messages, first + 1, nowLines.Count > 0 ? Math.Min(keepStart, nowFrom) : keepStart, earlier?.History);
         if (timeline.Count > 0)
         {
@@ -200,12 +200,6 @@ public static class HandoverBrief
         text.Append("\n## Where it started\n")
             .Append("The chat began with this request. Later messages may have changed the task; where they do, follow them.\n")
             .Append(Cap(earlier?.Started ?? opening, OpeningChars)).Append('\n');
-
-        // The VibeState is NOT included in the handover brief. Its Task field is unreliable
-        // (pivot detection misfires on commentary/questions, so it often holds the latest
-        // message rather than the stable task), and its State field is a verbatim transcript
-        // of the person's latest messages (already in "Where things stand now"). Including it
-        // wastes context space without adding useful information.
 
         text.Append("\n## Continue\n")
             .Append("Carry on from where the latest turns stop, with what you are working on now. The facts gathered are notes taken "
@@ -385,8 +379,8 @@ public static class HandoverBrief
         return null;
     }
 
-    private const int TimelineEntryChars = 240;
-    private const int TimelineChars = 8000;
+    private const int TimelineEntryChars = 200;
+    private const int TimelineChars = 4000;
     private static readonly Regex Digits = new(@"\d+", RegexOptions.Compiled);
 
     /// <summary>
@@ -763,6 +757,132 @@ public static class HandoverBrief
             : PathFields.Select(f => args[f]?.ToString()).FirstOrDefault(p => !string.IsNullOrWhiteSpace(p))?.Trim();
     }
 
+    /// <summary>
+    /// Extracts a session state summary from the chat: current state, key requests, files edited,
+    /// and build status. This is a combined heuristic that focuses on the most actionable content
+    /// for a resumed session.
+    /// </summary>
+    private static FluxMux.Avalonia.Services.ContextEngine.VibeState? ExtractVibeFromChat(JsonArray messages, int keepStart)
+    {
+        var scanStart = Math.Max(0, keepStart - 50);
+
+        // 1. Files edited
+        var fileEdits = new List<string>();
+        for (var i = scanStart; i < messages.Count; i++)
+        {
+            var msg = messages[i] as JsonObject;
+            if (msg is null) continue;
+            if (LocalHistoryCompaction.RoleOf(msg) != "assistant") continue;
+
+            if (msg["tool_calls"] is JsonArray calls)
+            {
+                foreach (var call in calls.OfType<JsonObject>())
+                {
+                    var name = call["function"]?["name"]?.ToString() ?? call["name"]?.ToString() ?? "";
+                    if (name.Contains("editor") || name.Contains("write"))
+                    {
+                        var args = call["function"]?["arguments"]?.ToString() ?? call["arguments"]?.ToString() ?? "";
+                        var pathMatch = System.Text.RegularExpressions.Regex.Match(args, @"""path""\s*:\s*""([^""]+)""");
+                        if (pathMatch.Success)
+                        {
+                            fileEdits.Add(pathMatch.Groups[1].Value);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Build results
+        var buildCount = 0;
+        var buildFailed = false;
+        for (var i = scanStart; i < messages.Count; i++)
+        {
+            var msg = messages[i] as JsonObject;
+            if (msg is null) continue;
+            if (LocalHistoryCompaction.RoleOf(msg) != "tool") continue;
+
+            var text = LocalHistoryCompaction.CollapseWhitespace(HumanText(msg));
+            if (string.IsNullOrWhiteSpace(text)) continue;
+
+            if (text.Contains("Build succeeded") || text.Contains("0 Error(s)"))
+            {
+                buildCount++;
+            }
+            else if (text.Contains("error") && text.Contains("Error(s)"))
+            {
+                buildFailed = true;
+            }
+        }
+
+        // 3. Key user requests (skip trivial messages)
+        var requests = new List<string>();
+        for (var i = scanStart; i < messages.Count; i++)
+        {
+            var msg = messages[i] as JsonObject;
+            if (msg is null) continue;
+            if (LocalHistoryCompaction.RoleOf(msg) != "user") continue;
+
+            var text = LocalHistoryCompaction.CollapseWhitespace(HumanText(msg));
+            if (string.IsNullOrWhiteSpace(text)) continue;
+
+            if (text.Length < 20) continue;
+            if (text.StartsWith("ok") || text.StartsWith("yes") || text.StartsWith("no"))
+            {
+                continue;
+            }
+
+            requests.Add(Cap(text, 150));
+        }
+
+        // 4. Latest assistant summary (last non-empty text)
+        string? latestSummary = null;
+        for (var i = messages.Count - 1; i >= Math.Max(0, messages.Count - 20); i--)
+        {
+            var msg = messages[i] as JsonObject;
+            if (msg is null) continue;
+            if (LocalHistoryCompaction.RoleOf(msg) != "assistant") continue;
+
+            var text = LocalHistoryCompaction.CollapseWhitespace(HumanText(msg));
+            if (string.IsNullOrWhiteSpace(text)) continue;
+            if (text.Length < 50) continue;
+
+            latestSummary = Cap(text, 300);
+            break;
+        }
+
+        // Build the VibeState
+        var state = new StringBuilder();
+        if (latestSummary is not null)
+        {
+            state.Append("Current state: ").Append(latestSummary);
+        }
+        if (requests.Count > 0)
+        {
+            if (state.Length > 0) state.Append("; ");
+            state.Append("Key requests: ").Append(string.Join("; ", requests.TakeLast(5)));
+        }
+        if (fileEdits.Count > 0)
+        {
+            if (state.Length > 0) state.Append("; ");
+            state.Append("Files edited: ").Append(string.Join(", ", fileEdits.Distinct().TakeLast(10)));
+        }
+        if (buildCount > 0 || buildFailed)
+        {
+            if (state.Length > 0) state.Append("; ");
+            state.Append("Build status: ").Append(buildCount).Append(" successful, ").Append(buildFailed ? "1 failed" : "0 failed");
+        }
+
+        if (state.Length == 0)
+        {
+            return null;
+        }
+
+        return new FluxMux.Avalonia.Services.ContextEngine.VibeState
+        {
+            State = state.ToString()
+        };
+    }
+
     /// <summary>The person's latest messages before the final one, for "What you are working on now".</summary>
     public const int NowMessages = 8;
 
@@ -785,6 +905,12 @@ public static class HandoverBrief
         foreach (var (i, text, question) in LocalHistoryCompaction.PersonMessages(messages, first + 1, lastIndex).Reverse())
         {
             var said = LocalHistoryCompaction.CollapseWhitespace(text);
+            // Skip trivial messages (under 20 chars) — they add noise, not substance.
+            if (said.Length < 20)
+            {
+                continue;
+            }
+
             var shape = Digits.Replace(said.ToLowerInvariant(), "#");
             if (shape == newerShape)
             {
@@ -848,7 +974,7 @@ public static class HandoverBrief
     /// this covers the recent part that would otherwise only appear word-for-word (and may be
     /// truncated).
     /// </summary>
-    private static string? RecentWorkSummary(JsonArray messages, int keepStart, int maxChars = 4000)
+    private static string? RecentWorkSummary(JsonArray messages, int keepStart, int maxChars = 6000)
     {
         var lines = new List<string>();
         var shapes = new HashSet<string>(StringComparer.Ordinal);

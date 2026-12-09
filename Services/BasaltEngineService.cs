@@ -589,9 +589,9 @@ namespace FluxMux.Avalonia.Services
 			// model's maximum (often 64), which reserves a full-context KV slot for each —
 			// on a large-context MoE model that eats the VRAM the expert cache needs and
 			// causes "no VRAM left for the expert cache." A single-user chat app only needs
-			// a handful of concurrent slots, so default to 4. Users who want more parallel
-			// conversations can raise it via the profile's BasaltMaxRunning key.
-			int maxRunning = ReadInt(profile, "BasaltMaxRunning", fallback: 4);
+			// one slot; 4 slots reserves 4x the KV cache VRAM. Default to 1. Users who want
+			// more parallel conversations can raise it via the profile's BasaltMaxRunning key.
+			int maxRunning = ReadInt(profile, "BasaltMaxRunning", fallback: 1);
 			// expert-cache: how many expert blobs to keep resident in VRAM. Some MoE builds
 			// (e.g. Qwen4 35B-A3B) fail in the default "auto" mode with "needs the profile-filled
 			// VRAM expert tier" — the engine can't size the tier without a profile. An explicit

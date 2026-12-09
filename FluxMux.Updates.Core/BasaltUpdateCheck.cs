@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -297,6 +298,15 @@ public static class BasaltUpdateCheck
 
             if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
             {
+                // Basalt publishes one Windows zip per architecture (e.g.
+                // "basalt-v0.7.2-windows-x64.zip" and "basalt-v0.7.2-windows-arm64.zip").
+                // GitHub returns the assets in a fixed order that does NOT guarantee the
+                // host's architecture comes first, so we must pick the asset that matches
+                // the host CPU architecture rather than the first "windows" zip we see.
+                // (Picking the first "windows" zip is what caused an x64 machine to install
+                // the ARM64 build and crash with "machine type mismatch".)
+                string hostArchTag = GetHostArchitectureTag();
+
                 foreach (var asset in assets.EnumerateArray())
                 {
                     string? name = asset.TryGetProperty("name", out var nameProp) ? nameProp.GetString() : null;
@@ -307,9 +317,8 @@ public static class BasaltUpdateCheck
                     }
 
                     if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
-                        (name.Contains("win", StringComparison.OrdinalIgnoreCase) ||
-                         name.Contains("windows", StringComparison.OrdinalIgnoreCase) ||
-                         name.Contains("x64", StringComparison.OrdinalIgnoreCase)))
+                        name.Contains("win", StringComparison.OrdinalIgnoreCase) &&
+                        IsWindowsZipForHostArchitecture(name, hostArchTag))
                     {
                         downloadUrl = browserUrl;
                         break;
@@ -373,5 +382,33 @@ public static class BasaltUpdateCheck
             StatusText = "Basalt is " + installedLabel + "; the latest is " + latestVersion + "." +
                          (string.IsNullOrWhiteSpace(downloadUrl) ? " No Windows zip found on the release." : " Click Update now to back up and replace basalt.exe automatically.")
         };
+    }
+
+    /// <summary>
+    /// Returns the architecture tag that identifies this host CPU in Basalt asset names:
+    /// "x64" on an x64/AMD64 machine and "arm64" on an ARM64 machine.
+    /// </summary>
+    public static string GetHostArchitectureTag()
+    {
+        return RuntimeInformation.OSArchitecture switch
+        {
+            Architecture.Arm64 => "arm64",
+            _ => "x64"
+        };
+    }
+
+    /// <summary>
+    /// Determines whether a Windows zip asset name targets the host CPU architecture.
+    /// Basalt names its Windows assets with an architecture tag, e.g.
+    /// "basalt-v0.7.2-windows-x64.zip" and "basalt-v0.7.2-windows-arm64.zip".
+    /// A name matches when it carries the host's architecture tag and does NOT carry the
+    /// other architecture's tag.
+    /// </summary>
+    public static bool IsWindowsZipForHostArchitecture(string assetName, string hostArchTag)
+    {
+        string otherArchTag = hostArchTag == "arm64" ? "x64" : "arm64";
+        bool hasHostTag = assetName.Contains(hostArchTag, StringComparison.OrdinalIgnoreCase);
+        bool hasOtherTag = assetName.Contains(otherArchTag, StringComparison.OrdinalIgnoreCase);
+        return hasHostTag && !hasOtherTag;
     }
 }

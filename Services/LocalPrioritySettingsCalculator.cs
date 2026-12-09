@@ -399,7 +399,7 @@ public static class LocalPrioritySettingsCalculator
             ["OverrideThreads"] = tunedThreads,
             ["LocalThreadsBatch"] = threadsBatch,
             ["LocalChatTemplate"] = autoTemplate,
-            ["LocalMultiUserMode"] = "Disabled",
+            ["LocalMultiUserMode"] = "1",
             ["AutoCompressEnabled"] = autoCompress.ToString(),
             ["GpuLayers"] = gpuLayers,
             ["OverrideMaxTokens"] = maxTokens,

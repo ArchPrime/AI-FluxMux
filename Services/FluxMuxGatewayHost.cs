@@ -2044,7 +2044,13 @@ public sealed class FluxMuxGatewayHost : IDisposable
             return created;
         }
 
-        _generationSpeed?.Begin(routeKind);
+        // Skip generation speed tracking for probe requests (AutoTune, stress test, launch monitor).
+        // Probes are synthetic test replies, not real user turns. Tracking them pollutes the
+        // telemetry graph with garbled/overlaid bars and increments SharedTurnCounter for non-user turns.
+        if (!isProbeRequest)
+        {
+            _generationSpeed?.Begin(routeKind);
+        }
         var sseStarted = false;
         LocalStreamHangClock? hangClock = null;
         try
@@ -2705,12 +2711,22 @@ public sealed class FluxMuxGatewayHost : IDisposable
             if (sseStarted && routeKind.Equals("local", StringComparison.OrdinalIgnoreCase))
             {
                 var endpointApp = Str(LoadState(), "endpoint_app");
-                string? hangDetails = null;
-                if (hangClock is not null)
+                // Distinguish a genuine hang-clock abort from an upstream transport failure.
+                // LastAbortReason is only set when the hang watchdog decided to end the SSE
+                // (first_byte / stall). When the stream instead died from a dropped connection
+                // (llama-server crashed / forcibly closed the socket), LastAbortReason is empty
+                // and ClassifyUpstreamError has already produced the correct connection_reset
+                // message — overriding it with the hang post-mortem would misreport a crash as
+                // a "still prefilling / hit Ns quiet" timeout.
+                var hangAborted = hangClock is not null
+                    && !string.IsNullOrWhiteSpace(hangClock.LastAbortReason);
+
+                if (hangAborted)
                 {
-                    var quietSeconds = (int)(DateTime.UtcNow - hangClock.CopyStartUtc).TotalSeconds;
+                    string? hangDetails = null;
+                    var quietSeconds = (int)(DateTime.UtcNow - hangClock!.CopyStartUtc).TotalSeconds;
                     hangDetails = PortRulesPostMortem.FormatHang(
-                        hangClock.LastAbortReason,
+                        hangClock!.LastAbortReason,
                         quietSeconds,
                         hangClock.WaitLongerCount,
                         (int)hangClock.FirstByteDeadline.TotalSeconds,
@@ -2718,37 +2734,48 @@ public sealed class FluxMuxGatewayHost : IDisposable
                         localModelReady: LocalTargetReady(LoadState()),
                         portRulesActive: portRules.Enabled);
                     ReportPortRulesFinding(hangDetails);
-                }
 
-                message = LocalStreamHangPolicy.FormatHangAbortMessage(endpointApp, hangDetails);
-                hint = string.Empty;
-                errorType = "request_timeout";
-                // Don't park llama-server on a first-byte hang for long-load/YaRN profiles.
-                // A first-byte timeout on a spill prefill is "slow", not "dead". Parking
-                // forces a cold reload on the next turn, which is even slower. Keep the
-                // server warm; only park on a confirmed mid-stream stall.
-                if (!_currentTurnIsLongLoad)
-                {
-                    var park = ParkLocalAfterHangAsync;
-                    if (park is not null)
+                    message = LocalStreamHangPolicy.FormatHangAbortMessage(endpointApp, hangDetails);
+                    hint = string.Empty;
+                    errorType = "request_timeout";
+                    // Don't park llama-server on a first-byte hang for long-load/YaRN profiles.
+                    // A first-byte timeout on a spill prefill is "slow", not "dead". Parking
+                    // forces a cold reload on the next turn, which is even slower. Keep the
+                    // server warm; only park on a confirmed mid-stream stall.
+                    if (!_currentTurnIsLongLoad)
                     {
-                        _ = park();
+                        var park = ParkLocalAfterHangAsync;
+                        if (park is not null)
+                        {
+                            _ = park();
+                        }
+                    }
+                    else
+                    {
+                        Log("local stream hang: skipping park for long-load/YaRN profile (first-byte timeout is slow, not dead)");
+                    }
+
+                    var recStatus = Str(LoadRecommend(), "status");
+                    if (FluxMuxGatewayRouting.AllowsOperatorRouting(forceRoute)
+                        && recStatus is not ("pending" or "yes" or "no" or "timeout"))
+                    {
+                        await ApplyCloudConsentAsync(
+                            message,
+                            failOnTimeout: true,
+                            waitForAnswer: false,
+                            source: RouteRecoveryPolicy.LocalHangAbortSource).ConfigureAwait(false);
                     }
                 }
                 else
                 {
-                    Log("local stream hang: skipping park for long-load/YaRN profile (first-byte timeout is slow, not dead)");
-                }
-
-                var recStatus = Str(LoadRecommend(), "status");
-                if (FluxMuxGatewayRouting.AllowsOperatorRouting(forceRoute)
-                    && recStatus is not ("pending" or "yes" or "no" or "timeout"))
-                {
-                    await ApplyCloudConsentAsync(
-                        message,
-                        failOnTimeout: true,
-                        waitForAnswer: false,
-                        source: RouteRecoveryPolicy.LocalHangAbortSource).ConfigureAwait(false);
+                    // Not a hang-clock abort: the stream ended from an upstream error the
+                    // classifier already handled (e.g. connection_reset when llama-server
+                    // crashed or closed the socket mid-turn, or a user/request cancellation).
+                    // Keep the classifier's message and errorType so the user sees the real
+                    // cause, and log it distinctly so a crash is not mistaken for a slow
+                    // prefill / hang timeout.
+                    Log("local stream ended without a hang-clock abort: errorType=" + errorType
+                        + " detail=" + exStr);
                 }
             }
 
@@ -2765,7 +2792,13 @@ public sealed class FluxMuxGatewayHost : IDisposable
         }
         finally
         {
-            _generationSpeed?.Complete();
+            // Skip generation speed tracking for probe requests (AutoTune, stress test, launch monitor).
+            // Probes are synthetic test replies, not real user turns. Tracking them pollutes the
+            // telemetry graph with garbled/overlaid bars and increments SharedTurnCounter for non-user turns.
+            if (!isProbeRequest)
+            {
+                _generationSpeed?.Complete();
+            }
         }
     }
 
@@ -3371,7 +3404,28 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 root = new JsonObject();
             }
 
-            root[model] = ratio;
+            // Load existing entry to increment the observation count.
+            int count = 1;
+            if (root.TryGetPropertyValue(model, out var existing))
+            {
+                if (existing is JsonObject obj && obj.TryGetPropertyValue("count", out var c) && c.GetValueKind() == JsonValueKind.Number)
+                {
+                    count = c.GetValue<int>() + 1;
+                }
+                else
+                {
+                    // Old format (flat number) or missing: start at count=1.
+                    count = 1;
+                }
+            }
+
+            // Save in the new format: { "ratio": value, "count": N }
+            root[model] = new JsonObject
+            {
+                ["ratio"] = ratio,
+                ["count"] = count
+            };
+
             File.WriteAllText(_promptTokenRatioPath, root.ToJsonString(new JsonSerializerOptions
             {
                 WriteIndented = true
@@ -3384,14 +3438,15 @@ public sealed class FluxMuxGatewayHost : IDisposable
     }
 
     /// <summary>
-    /// Loads the persisted per-model prompt-token ratio. Returns 1.0 (no calibration) when the file
-    /// is missing, unreadable, or has no entry for the model.
+    /// Loads the persisted per-model prompt-token ratio with confidence. Returns a tuple of
+    /// (ratio, confidence) where confidence is in [0,1] based on observation count.
+    /// Backward compatible with the old flat format (treats it as count=1).
     /// </summary>
-    public static double LoadPromptTokenRatio(string logDirectory, string? model)
+    public static (double ratio, double confidence) LoadPromptTokenRatioWithConfidence(string logDirectory, string? model)
     {
         if (string.IsNullOrWhiteSpace(model))
         {
-            return 1.0;
+            return (1.0, 0.0);
         }
 
         try
@@ -3399,22 +3454,49 @@ public sealed class FluxMuxGatewayHost : IDisposable
             string path = Path.Combine(logDirectory, "prompt_token_ratio.json");
             if (!File.Exists(path))
             {
-                return 1.0;
+                return (1.0, 0.0);
             }
 
             var root = JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
             if (root is null || !root.TryGetPropertyValue(model, out var value))
             {
-                return 1.0;
+                return (1.0, 0.0);
             }
 
-            double ratio = value.GetValue<double>();
-            return ratio > 0 ? ratio : 1.0;
+            // New format: { "ratio": 0.568, "count": 5 }
+            if (value is JsonObject obj)
+            {
+                double ratio = obj.TryGetPropertyValue("ratio", out var r) && r.GetValueKind() == JsonValueKind.Number ? r.GetValue<double>() : 1.0;
+                int count = obj.TryGetPropertyValue("count", out var c) && c.GetValueKind() == JsonValueKind.Number ? c.GetValue<int>() : 1;
+                if (ratio <= 0) ratio = 1.0;
+                if (count < 0) count = 0;
+                double confidence = count / (double)(count + 2);
+                return (ratio, confidence);
+            }
+            // Old format: flat number
+            else if (value.GetValueKind() == JsonValueKind.Number)
+            {
+                double ratio = value.GetValue<double>();
+                if (ratio <= 0) ratio = 1.0;
+                return (ratio, 1.0 / 3.0); // count=1 → C=1/3
+            }
+
+            return (1.0, 0.0);
         }
         catch
         {
-            return 1.0;
+            return (1.0, 0.0);
         }
+    }
+
+    /// <summary>
+    /// Loads the persisted per-model prompt-token ratio. Returns 1.0 (no calibration) when the file
+    /// is missing, unreadable, or has no entry for the model.
+    /// </summary>
+    public static double LoadPromptTokenRatio(string logDirectory, string? model)
+    {
+        var (ratio, _) = LoadPromptTokenRatioWithConfidence(logDirectory, model);
+        return ratio;
     }
 
     /// <summary>
@@ -3442,7 +3524,28 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 root = new JsonObject();
             }
 
-            root[model] = ratio;
+            // Load existing entry to increment the observation count.
+            int count = 1;
+            if (root.TryGetPropertyValue(model, out var existing))
+            {
+                if (existing is JsonObject obj && obj.TryGetPropertyValue("count", out var c) && c.GetValueKind() == JsonValueKind.Number)
+                {
+                    count = c.GetValue<int>() + 1;
+                }
+                else
+                {
+                    // Old format (flat number) or missing: start at count=1.
+                    count = 1;
+                }
+            }
+
+            // Save in the new format: { "ratio": value, "count": N }
+            root[model] = new JsonObject
+            {
+                ["ratio"] = ratio,
+                ["count"] = count
+            };
+
             File.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions
             {
                 WriteIndented = true
