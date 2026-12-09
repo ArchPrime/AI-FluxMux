@@ -2459,7 +2459,17 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 // the model was still loading). These are NOT real user turns — they are queued
                 // requests that got through when the model became ready. Showing "Generating..."
                 // for them would be misleading because the user hasn't sent a message yet.
-                if (!isProbeRequest && !wentThroughLoadingWait)
+                //
+                // Also do NOT fire when the model is still warming/launching. The "Generating..."
+                // display implies a response is coming, but if the model isn't ready yet, no response
+                // will come until the model finishes loading. This causes confusion (user waits for
+                // a message that never comes).
+                var localPhase = Str(state, "local_phase");
+                bool modelIsReady = !localPhase.Equals("warming", StringComparison.OrdinalIgnoreCase)
+                    && !localPhase.Equals("launching", StringComparison.OrdinalIgnoreCase)
+                    && !localPhase.Equals("transitioning", StringComparison.OrdinalIgnoreCase);
+                
+                if (!isProbeRequest && !wentThroughLoadingWait && modelIsReady)
                 {
                     ReportPrefillStarted?.Invoke(measuredPromptTokens ?? 0);
                 }
@@ -2631,7 +2641,13 @@ public sealed class FluxMuxGatewayHost : IDisposable
             // instead of sitting idle. (The streaming path fires these earlier.)
             // Do NOT fire for probe requests (same reason as the streaming path above).
             // Also do NOT fire for requests that went through the 503-retry-wait (same reason).
-            if (!isProbeRequest && !wentThroughLoadingWait)
+            // Also do NOT fire when the model is still warming/launching (same reason).
+            var localPhase = Str(state, "local_phase");
+            bool modelIsReady = !localPhase.Equals("warming", StringComparison.OrdinalIgnoreCase)
+                && !localPhase.Equals("launching", StringComparison.OrdinalIgnoreCase)
+                && !localPhase.Equals("transitioning", StringComparison.OrdinalIgnoreCase);
+            
+            if (!isProbeRequest && !wentThroughLoadingWait && modelIsReady)
             {
                 ReportPrefillStarted?.Invoke(measuredPromptTokens ?? 0);
             }
