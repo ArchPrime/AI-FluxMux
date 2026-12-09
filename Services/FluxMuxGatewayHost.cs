@@ -2464,12 +2464,12 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 // display implies a response is coming, but if the model isn't ready yet, no response
                 // will come until the model finishes loading. This causes confusion (user waits for
                 // a message that never comes).
-                var localPhase = Str(state, "local_phase");
-                bool modelIsReady = !localPhase.Equals("warming", StringComparison.OrdinalIgnoreCase)
-                    && !localPhase.Equals("launching", StringComparison.OrdinalIgnoreCase)
-                    && !localPhase.Equals("transitioning", StringComparison.OrdinalIgnoreCase);
+                var streamLocalPhase = Str(state, "local_phase");
+                bool streamModelIsReady = !streamLocalPhase.Equals("warming", StringComparison.OrdinalIgnoreCase)
+                    && !streamLocalPhase.Equals("launching", StringComparison.OrdinalIgnoreCase)
+                    && !streamLocalPhase.Equals("transitioning", StringComparison.OrdinalIgnoreCase);
                 
-                if (!isProbeRequest && !wentThroughLoadingWait && modelIsReady)
+                if (!isProbeRequest && !wentThroughLoadingWait && streamModelIsReady)
                 {
                     ReportPrefillStarted?.Invoke(measuredPromptTokens ?? 0);
                 }
