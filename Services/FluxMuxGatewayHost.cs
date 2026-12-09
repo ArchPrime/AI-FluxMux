@@ -2642,9 +2642,11 @@ public sealed class FluxMuxGatewayHost : IDisposable
             // prefill/first-byte notices here too so the bottom-bar indicator shows activity
             // instead of sitting idle. (The streaming path fires these earlier.)
             // Do NOT fire for probe requests (same reason as the streaming path above).
-            if (!isProbeRequest)
+            // Also skip for very small requests (< 100 tokens) - same reason as streaming path.
+            var promptTokens = measuredPromptTokens ?? 0;
+            if (!isProbeRequest && promptTokens >= 100)
             {
-                ReportPrefillStarted?.Invoke(measuredPromptTokens ?? 0);
+                ReportPrefillStarted?.Invoke(promptTokens);
             }
             var nonStreamStopwatch = Stopwatch.StartNew();
             var bytes = await response.Content.ReadAsByteArrayAsync(timeoutCts.Token).ConfigureAwait(false);
