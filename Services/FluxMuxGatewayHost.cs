@@ -2454,9 +2454,15 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 // firing PrefillStartedNotice for it would show a misleading "Reading a large
                 // conversation (~59 tokens)" line at launch time, before the model is even ready
                 // to prefill the user's actual (much larger) conversation.
-                if (!isProbeRequest)
+                //
+                // Also skip for very small requests (< 100 tokens). These are likely automatic
+                // requests from the Client app (e.g., chat-title requests, health checks, or
+                // auto-send features) rather than real user messages. Showing "Generating..."
+                // for these would be misleading because the user hasn't sent a message yet.
+                var promptTokens = measuredPromptTokens ?? 0;
+                if (!isProbeRequest && promptTokens >= 100)
                 {
-                    ReportPrefillStarted?.Invoke(measuredPromptTokens ?? 0);
+                    ReportPrefillStarted?.Invoke(promptTokens);
                 }
                 try
                 {
