@@ -5926,18 +5926,29 @@ public partial class MainViewModel : ViewModelBase
         int newContext = _runtimeService.GetLocalProfileContextLimit(model, variant);
         if (newContext <= 0) return false;
 
-        // Estimate the active chat's token count. Two sources, in order of preference:
-        //   1. The model's own measured prompt-token count (from Local_Context_Usage.json, written
-        //      by the gateway after each reply). Accurate, but only for the *previous* model — it
-        //      may be stale or 0 (cleared by a launch event).
-        //   2. The calibrated chars/4 estimate (chars/4 × the new model's token-density ratio from
+        // Estimate the active chat's token count. Three sources, in order of preference:
+        //   1. served_tokens (from Local_Context_Usage.json) — what the model ACTUALLY held after
+        //      its last reply. This is the most accurate signal: it reflects the real compacted size
+        //      the server served, not the over-estimating chars/4 heuristic. Only trusted when it is
+        //      for the same model and context limit as the target.
+        //   2. The model's own measured prompt-token count (prompt_tokens in Local_Context_Usage.json,
+        //      written by the gateway after each reply). Accurate, but only for the *previous* model —
+        //      it may be stale or 0 (cleared by a launch event).
+        //   3. The calibrated chars/4 estimate (chars/4 × the new model's token-density ratio from
         //      prompt_token_ratio.json). This is model-agnostic and works even when the measured
         //      value is unavailable. The ratio is learned from each model's own tokenizer, so it's
-        //      accurate for that model.
-        // Use the measured value when it's valid; otherwise fall back to the calibrated estimate.
-        int estimatedPayloadTokens = ReadMeasuredPromptTokens();
+        //      accurate for that model. BUT it estimates the RAW payload size, not the compacted size
+        //      the server actually serves — so it systematically over-estimates for chats with lots
+        //      of tool output. Use it only as a last resort.
+        // Use served_tokens when valid; otherwise the measured prompt_tokens; otherwise the calibrated estimate.
+        int estimatedPayloadTokens = ReadServedTokensFor(model, newContext);
         bool isMeasured = estimatedPayloadTokens > 0;
         double confidence = 0.0;
+        if (!isMeasured)
+        {
+            estimatedPayloadTokens = ReadMeasuredPromptTokens();
+            isMeasured = estimatedPayloadTokens > 0;
+        }
         if (!isMeasured)
         {
             var activeChat = global::FluxMux.Avalonia.Services.SavedChats.Preferred();
@@ -5972,7 +5983,7 @@ public partial class MainViewModel : ViewModelBase
         }
         else
         {
-            // Measured values are high confidence.
+            // Measured values (served_tokens or prompt_tokens) are high confidence.
             confidence = 1.0;
         }
         if (estimatedPayloadTokens <= 0) return false;
@@ -6049,6 +6060,46 @@ public partial class MainViewModel : ViewModelBase
                 pt.ValueKind == System.Text.Json.JsonValueKind.Number)
             {
                 int tokens = pt.GetInt32();
+                return tokens > 0 ? tokens : 0;
+            }
+        }
+        catch
+        {
+            // Best-effort: a read failure just means we fall back to the estimate.
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// Reads what the model actually held after its last reply (served_tokens) from
+    /// Local_Context_Usage.json, but only when that value is for the same model and context
+    /// limit as the target. This is the most accurate signal for the pre-switch warning: it
+    /// reflects the real compacted size the server served, not the over-estimating chars/4
+    /// heuristic. Returns 0 when unavailable or for a different model/context.
+    /// </summary>
+    private int ReadServedTokensFor(string model, int contextLimit)
+    {
+        try
+        {
+            string path = Path.Combine(_runtimeService.LogDirectory, "Local_Context_Usage.json");
+            if (!File.Exists(path)) return 0;
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            var root = doc.RootElement;
+
+            // Only trust served_tokens when it is for the same model and context limit.
+            string recordedModel = root.TryGetProperty("model", out var m) && m.ValueKind == System.Text.Json.JsonValueKind.String
+                ? m.GetString() ?? string.Empty : string.Empty;
+            int recordedContext = root.TryGetProperty("context_limit", out var cl) && cl.ValueKind == System.Text.Json.JsonValueKind.Number
+                ? cl.GetInt32() : 0;
+
+            if (!string.Equals(recordedModel, model, StringComparison.Ordinal) || recordedContext != contextLimit)
+            {
+                return 0;
+            }
+
+            if (root.TryGetProperty("served_tokens", out var st) && st.ValueKind == System.Text.Json.JsonValueKind.Number)
+            {
+                int tokens = st.GetInt32();
                 return tokens > 0 ? tokens : 0;
             }
         }
