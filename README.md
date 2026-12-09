@@ -1,4 +1,4 @@
-# AI-FluxMux 0.4.1
+# AI-FluxMux 0.4.2
 
 Desktop router for local and cloud models. Designed for any OpenAI-compatible Client app (Cline, DeepSeek Harness, and similar). Extensive control, turn by turn, or per stored model profile, or via port rules, over model behavior. Model tuning wizard, model switch testing, YaRN context extension, Basalt model support, and more.
 
@@ -21,11 +21,13 @@ Desktop router for local and cloud models. Designed for any OpenAI-compatible Cl
 - **AutoTune speed optimizations (new in 0.4.1)** — AutoTune now tunes threads, Flash Attention, Cache Reuse, and Reasoning Preserve based on the user's priority order. When Speed is the top priority, AutoTune uses more threads, enables Flash Attention (llama-server), increases Cache Reuse, and disables Reasoning Preserve. When Context is the top priority, AutoTune uses fewer threads, decreases Cache Reuse, and respects the maximum context the hardware can support.
 - **VIBE STATE distilled (new in 0.4.1)** — the session note's State line is now a distilled "where are we" line instead of a verbatim echo of the person's last two messages. System-generated noise is stripped from the task and steer lines.
 - **In-app Help** — install, llama-server/Basalt, Cline, Harness, and Port rules. Setting Help links keep a stable topic id so a later Help text update does not break the jump.
+- **Stale status message fixes (new in 0.4.2)** — fixed status bar messages that would persist indefinitely after steering or recovery actions completed. Status messages now properly clear and reset to appropriate state.
+- **In-app Help** — install, llama-server/Basalt, Cline, Harness, and Port rules. Setting Help links keep a stable topic id so a later Help text update does not break the jump.
 
 ## Install (Release zip)
 
 1. Download the app zip. Use this direct link (it skips the GitHub releases page, whose asset list can fail to load):
-   [AI-FluxMux-0.4.1.zip](https://github.com/ArchPrime/AI-FluxMux/releases/download/v0.4.1/AI-FluxMux-0.4.1.zip)
+   [AI-FluxMux-0.4.2.zip](https://github.com/ArchPrime/AI-FluxMux/releases/download/v0.4.2/AI-FluxMux-0.4.2.zip)
    It is about 85 MB. Do **not** use the "Source code (zip)" download on the repo's Code menu — that is the source to build from, not the app, and it has no ready-to-run exe.
 2. Unzip it. You get a folder of files (no nested subfolder). Move or open that folder somewhere you own (for example `C:\AI-FluxMux`). Do not use Program Files — Help updates write next to the program, and Windows will refuse that there.
 3. Double-click `FluxMux.Avalonia.exe` **inside that unzipped folder**. If Windows SmartScreen appears, choose **More info**, then **Run anyway**. This build is not code-signed.
@@ -46,7 +48,7 @@ Do not copy `fluxmux_config.json` or `fluxmux_secrets.json` from a development P
 Publishing into `artifacts\publish` is safe while the Debug window is open:
 
 ```
-dotnet publish -c Release -p:PublishProfile=win-x64-selfcontained -o artifacts\publish\AI-FluxMux-0.4.1
+dotnet publish -c Release -p:PublishProfile=win-x64-selfcontained -o artifacts\publish\AI-FluxMux-0.4.2
 ```
 
 Zip that folder. Do not launch the daily app from `artifacts\`.
