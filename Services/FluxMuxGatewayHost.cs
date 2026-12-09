@@ -2454,7 +2454,12 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 // firing PrefillStartedNotice for it would show a misleading "Reading a large
                 // conversation (~59 tokens)" line at launch time, before the model is even ready
                 // to prefill the user's actual (much larger) conversation.
-                if (!isProbeRequest)
+                //
+                // Also do NOT fire for requests that went through the 503-retry-wait (queued while
+                // the model was still loading). These are NOT real user turns — they are queued
+                // requests that got through when the model became ready. Showing "Generating..."
+                // for them would be misleading because the user hasn't sent a message yet.
+                if (!isProbeRequest && !wentThroughLoadingWait)
                 {
                     ReportPrefillStarted?.Invoke(measuredPromptTokens ?? 0);
                 }
@@ -2625,7 +2630,8 @@ public sealed class FluxMuxGatewayHost : IDisposable
             // prefill/first-byte notices here too so the bottom-bar indicator shows activity
             // instead of sitting idle. (The streaming path fires these earlier.)
             // Do NOT fire for probe requests (same reason as the streaming path above).
-            if (!isProbeRequest)
+            // Also do NOT fire for requests that went through the 503-retry-wait (same reason).
+            if (!isProbeRequest && !wentThroughLoadingWait)
             {
                 ReportPrefillStarted?.Invoke(measuredPromptTokens ?? 0);
             }
