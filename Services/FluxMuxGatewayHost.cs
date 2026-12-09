@@ -2459,21 +2459,21 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 // requests from the Client app (e.g., chat-title requests, health checks, or
                 // auto-send features) rather than real user messages. Showing "Generating..."
                 // for these would be misleading because the user hasn't sent a message yet.
-                var promptTokens = measuredPromptTokens ?? 0;
+                var currentPromptTokens = measuredPromptTokens ?? 0;
                 
                 // Diagnostic: log all requests to see what's triggering the generation phase.
                 try
                 {
-                    string diagPath = Path.Combine(_runtimeService.LogDirectory, "GenerationPhaseDiag.log");
-                    string diagLine = $"[{DateTime.UtcNow:O}] promptTokens={promptTokens} isProbe={isProbeRequest} " +
-                        $"willShow={(promptTokens >= 100 && !isProbeRequest)}";
+                    string diagPath = Path.Combine(LogDirectory, "GenerationPhaseDiag.log");
+                    string diagLine = $"[{DateTime.UtcNow:O}] promptTokens={currentPromptTokens} isProbe={isProbeRequest} " +
+                        $"willShow={(currentPromptTokens >= 100 && !isProbeRequest)}";
                     File.AppendAllText(diagPath, diagLine + Environment.NewLine);
                 }
                 catch { /* best-effort */ }
                 
-                if (!isProbeRequest && promptTokens >= 100)
+                if (!isProbeRequest && currentPromptTokens >= 100)
                 {
-                    ReportPrefillStarted?.Invoke(promptTokens);
+                    ReportPrefillStarted?.Invoke(currentPromptTokens);
                 }
                 try
                 {
@@ -2643,10 +2643,10 @@ public sealed class FluxMuxGatewayHost : IDisposable
             // instead of sitting idle. (The streaming path fires these earlier.)
             // Do NOT fire for probe requests (same reason as the streaming path above).
             // Also skip for very small requests (< 100 tokens) - same reason as streaming path.
-            var promptTokens = measuredPromptTokens ?? 0;
-            if (!isProbeRequest && promptTokens >= 100)
+            var nonStreamPromptTokens = measuredPromptTokens ?? 0;
+            if (!isProbeRequest && nonStreamPromptTokens >= 100)
             {
-                ReportPrefillStarted?.Invoke(promptTokens);
+                ReportPrefillStarted?.Invoke(nonStreamPromptTokens);
             }
             var nonStreamStopwatch = Stopwatch.StartNew();
             var bytes = await response.Content.ReadAsByteArrayAsync(timeoutCts.Token).ConfigureAwait(false);
