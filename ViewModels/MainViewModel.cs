@@ -5941,14 +5941,23 @@ public partial class MainViewModel : ViewModelBase
         //      the server actually serves — so it systematically over-estimates for chats with lots
         //      of tool output. Use it only as a last resort.
         // Use served_tokens when valid; otherwise the measured prompt_tokens; otherwise the calibrated estimate.
-        int estimatedPayloadTokens = ReadServedTokensFor(model, newContext);
+        int servedTokens = ReadServedTokensFor(model, newContext);
+        int measuredTokens = ReadMeasuredPromptTokens();
+        int estimatedPayloadTokens = servedTokens > 0 ? servedTokens : measuredTokens;
         bool isMeasured = estimatedPayloadTokens > 0;
         double confidence = 0.0;
-        if (!isMeasured)
+
+        // Diagnostic: log which signal was used and why others were rejected.
+        try
         {
-            estimatedPayloadTokens = ReadMeasuredPromptTokens();
-            isMeasured = estimatedPayloadTokens > 0;
+            string diagPath = Path.Combine(_runtimeService.LogDirectory, "PreSwitchContextDiag.log");
+            string diagLine = $"[{DateTime.UtcNow:O}] model='{model}' variant='{variant}' context={newContext} " +
+                $"served_tokens={servedTokens} prompt_tokens={measuredTokens} " +
+                $"used={(isMeasured ? (servedTokens > 0 ? "served" : "measured") : "calibrated")}";
+            File.AppendAllText(diagPath, diagLine + Environment.NewLine);
         }
+        catch { /* best-effort */ }
+
         if (!isMeasured)
         {
             var activeChat = global::FluxMux.Avalonia.Services.SavedChats.Preferred();
@@ -6092,7 +6101,9 @@ public partial class MainViewModel : ViewModelBase
             int recordedContext = root.TryGetProperty("context_limit", out var cl) && cl.ValueKind == System.Text.Json.JsonValueKind.Number
                 ? cl.GetInt32() : 0;
 
-            if (!string.Equals(recordedModel, model, StringComparison.Ordinal) || recordedContext != contextLimit)
+            // Case-insensitive comparison: the model name may differ in casing between the
+            // profile config and the usage file.
+            if (!string.Equals(recordedModel, model, StringComparison.OrdinalIgnoreCase) || recordedContext != contextLimit)
             {
                 return 0;
             }
