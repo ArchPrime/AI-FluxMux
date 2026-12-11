@@ -2,6 +2,42 @@
 
 **New chat? Read `BRIEFING.md` first** — it has the specific open items, key file map, and testing instructions.
 
+## 📋 NEXT STEPS: Telemetry Graph — Turn/Step Relabel + Turn-Boundary Shading (12/10)
+
+**Context:** The live telemetry graphs ("Reply speed" mode) plot one point per completed gateway request. The X-axis is labelled "Chat Turn" and the tooltip says "turn N", but the unit is a **model call within a turn**, not a human-assistant pair. A single human message can trigger multiple model calls (tool calls, multi-step reasoning), each producing its own `[turn N]` log line and its own graph point.
+
+**What the log shows:** In a 30-second window (09:01:50–09:02:19), there were 10 gateway requests, 9 `[turn N]` lines, and 10 `gen stats` lines — all carrying the same `blockHash=b6a0f959` (the newest user message). So nine model calls, all answering the same human message, each got its own `[turn N]` number.
+
+**Terminology (confirmed against DeepSeek Harness docs):**
+- **Turn**: one model-loop execution, opened by `turn/start` and closed by `turn/end`.
+- **Step**: one model call plus the tool executions it requested, opened by `step/start` and closed by `step/end`.
+- Hierarchy: Session → Turn → Step.
+
+**What FluxMux currently calls a "turn" is a step within a turn.**
+
+**Proposed changes (not yet implemented):**
+
+1. **Relabel the X-axis** from "Chat Turn" to "Step" (or "Step within turn"). The tooltip should say "Step N" instead of "turn N". The axis title in `PlotTurnTelemetry` (`MainViewModel.cs` ~line 6727) currently says "Chat Turn"; change to "Step".
+
+2. **Shade the graph background per turn boundary.** Since the gateway already knows when a turn starts and ends (the `blockHash` is stable within a human turn, and the gateway sees the turn boundaries), the graph could shade alternating background bands for each turn, with small visual gaps between them. This would make it visually clear which steps belong to which turn.
+
+3. **Add a lines option** after the above. The current graph is bars only; a lines option would show the trend over time more clearly.
+
+**Key files:**
+- `ViewModels/MainViewModel.cs` — `PlotTurnTelemetry` (~line 6698), axis titles, tooltip text.
+- `ViewModels/TelemetryGraphViewModel.cs` — graph rendering, bar/point geometry.
+- `Views/MainWindow.axaml` — graph XAML layout.
+- `Views/MainWindow.axaml.cs` — scroll animation, axis label positioning.
+- `Services/GenerationSpeedTracker.cs` — snapshot data (TTFT, tok/s, completion tokens).
+- `Services/FluxMuxGatewayHost.cs` — `SharedTurnCounter` (~line 37), `[turn N]` log line (~line 2144), turn boundary detection.
+
+**Open questions:**
+- Should the turn-boundary shading be per-human-message (using `blockHash` as the turn identifier) or per-gateway-request (using `SharedTurnCounter`)? The former is more semantically correct; the latter is simpler.
+- Should the lines option replace the bars or be a toggle?
+- Should the turn number be shown in the tooltip alongside the step number (e.g., "Turn 12 · Step 3")?
+
+**Status:** Not started. This is a UI/UX improvement, not a bug fix. Address after more urgent matters.
+
 ## 🟡 FIXED IN SOURCE — Phantom "Generating..." Display (12/10)
 
 **Symptom (user report):** "After the model becomes ready but before I type any message, the progress bar switches on and says 'Generating... (this may take a while) 42s · waiting for tok...' This causes confusion — I wait for a message that never comes."
@@ -23,12 +59,53 @@ The bottom-bar phase was driven by two incomplete signals:
 - `GenerationSpeedTrackerTests`: 10 passed, 0 failed (including new visible/reasoning-only/empty/malformed JSON-body regression tests).
 - Live confirmation still requires rebuilding/restarting the running app and observing a launch plus a background request.
 
+**Additional diagnostics left in place:**
+Diagnostic logging has been added to monitor state changes between prefilling, generating, and completion phases. This will help track any future issues with the bottom-bar phase transitions. The diagnostics are in:
+- `Services/FluxMuxGatewayHost.cs` — phase transition logging
+- `Services/OpenAiStreamTelemetryProxy.cs` — visible content detection logging
+- `ViewModels/MainViewModel.cs` — bottom-bar state change logging
+
+**Observed behaviour:**
+Erratic behaviour was observed in the chat that solved this issue: thinking content was being dumped into solution boxes, including walls of thinking text. This suggests the visible-content detection logic may be too permissive, allowing reasoning-only content to enter the generation phase. Monitor for any instability in the bottom-bar phase transitions and verify that reasoning-only responses do not trigger the generation phase.
+
+**Interesting observation:**
+The instability in the chat may have actually helped find the solution. A more stable chat might not have explored the problem space as thoroughly, or might have missed the root cause. The erratic behaviour (thinking dumped into solution boxes) could have forced the chat to examine the visible-content detection logic more carefully, leading to the discovery that reasoning-only content was triggering the generation phase.
+
 **Key files:**
 - `Services/FluxMuxGatewayHost.cs` — probe exclusion, non-streaming visible-content check, `ReportChatCompleted`.
 - `Services/OpenAiStreamTelemetryProxy.cs` — `JsonBodyHasVisibleContent`.
 - `Services/FluxMuxRuntimeService.cs` — `ChatCompletedNotice` forwarding.
 - `ViewModels/MainViewModel.cs` — authoritative bottom-bar completion reset.
 - `FluxMux.Avalonia.Tests/GenerationSpeedTrackerTests.cs` — regression coverage.
+
+## 📋 NEXT STEPS: Improve Handover Brief Generator (12/10)
+
+**Problem:**
+The handover brief generated for the chat that solved the phantom "Generating..." issue contained excessive meta-commentary and reasoning, which may have contributed to the erratic behaviour observed (thinking dumped into solution boxes, walls of thinking text).
+
+**What the brief included that could destabilise a chat:**
+1. **Massive "Latest turns" section with raw assistant reasoning** — internal debugging process verbatim ("Good question. Let me check...", "The probe result has a `Content` field...", long chains of "Let me think about this differently...")
+2. **Contradictory information** — both the successful fix and the full history of failed attempts
+3. **"What the model concluded" section** — speculative analysis that "may have been wrong"
+4. **Volume of information** — extremely long brief with repetitive debugging cycles
+5. **"Recent work" section with fragment phrases** — "Good question.", "The probe result has a `Content` field.", "This is just copying the probe result."
+
+**Why this matters:**
+Feeding walls of thinking text to a new chat could cause it to mirror the behaviour — dumping its own reasoning into responses instead of producing clean output. The handover brief should provide clear, actionable context, not the full debugging process.
+
+**Improvements needed:**
+1. **Strip assistant reasoning** — keep only conclusions and decisions, not the debugging process
+2. **Deduplicate** — if the same issue was investigated multiple times, keep only the final resolution
+3. **Summarise failed attempts** — don't include the full history of what didn't work
+4. **Clean up "Recent work"** — replace fragment phrases with meaningful summaries
+5. **Filter "What the model concluded"** — only include verified facts, not speculative analysis
+
+**Key files:**
+- `Services/HandoverBrief.cs` — the handover brief generator
+- `HandoverBriefTest/Program.cs` — test harness for iterating on heuristics
+
+**Note:**
+The instability in the chat may have actually helped find the solution. A more stable chat might not have explored the problem space as thoroughly. However, the handover brief generator should still be improved to provide cleaner, more actionable context for future chats.
 
 ## 🔴 BRIEF: Solving AI-FluxMux Mishandling of Basalt Model Contexts (12/8)
 
