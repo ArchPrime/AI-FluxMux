@@ -320,7 +320,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
     /// Reports the measured prompt-token count + context limit for the live "Context" gauge.
     /// Called by the gateway each turn after the real token count is measured.
     /// </summary>
-    public Action<int, int, string>? ReportContextUsage { get; set; }
+    public Action<int, int, string, int>? ReportContextUsage { get; set; }
 
     /// <summary>
     /// Reports what the model held after a local reply, from llama-server's own usage (prompt plus
@@ -424,6 +424,14 @@ public sealed class FluxMuxGatewayHost : IDisposable
     /// bottom-bar generation phase even when no visible reply reached the Client app.
     /// </summary>
     public Action? ReportChatCompleted { get; set; }
+
+    /// <summary>
+    /// Raised when a chat request is cancelled before the step counter increments. The UI uses
+    /// this to plot a "cancelled" marker in the telemetry graph so the true sequence is shown:
+    /// 38 → 39(cancelled) → 40. A cancelled step is data — it means the model hung, timed out,
+    /// or was superseded.
+    /// </summary>
+    public Action<int>? ReportCancelledStep { get; set; }
 
     /// <summary>
     /// Set by the gateway when the current request has produced its first VISIBLE content
@@ -1221,7 +1229,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
         // Set when this request went through the 503-retry-wait (i.e., it was queued while the
         // local model was still loading). Such requests are not "real" user turns — they are
         // queued requests that got through when the model became ready. We suppress the
-        // "[turn N]" log line for them to avoid flooding the telemetry during a launch.
+        // "[step N]" log line for them to avoid flooding the telemetry during a launch.
         bool wentThroughLoadingWait = false;
         // VIBE_STATE bookkeeping for this turn. It used to run twice on some turns (once in the
         // measured-token path and again in the reinflating-client path), recording everything
@@ -1298,12 +1306,50 @@ public sealed class FluxMuxGatewayHost : IDisposable
                         + LocalRequestOverlayRouting.EstimatePromptTokens(payload).ToString(CultureInfo.InvariantCulture)
                         + ")"
                         + (measuredFromAccurateEndpoint ? " [accurate]" : " [approximate]"));
-                    // Report the live context usage for the UI's "Context" gauge.
-                    ReportContextUsage?.Invoke(
-                        measuredPromptTokens.Value,
-                        hotContext,
-                        Str(state, "local_preferred_model"));
+                }
 
+                // Report the live context usage for the UI's "Context" gauge.
+                // Priority:
+                // 1. /slots endpoint (exact — matches what Cline reports, includes cached prefix).
+                // 2. Measured count from llama-server's input_tokens endpoint (current prompt only).
+                // 3. Chars/4 estimate (fallback).
+                int activeSlotCount = 0;
+                int? gaugePromptTokens = null;
+
+                // Try /slots first — it matches Cline's count (includes cached prefix).
+                Log("[gauge] trying /slots...");
+                var (slotTotalTokens, slotCount) = await LocalPromptTokenCounter.ReadBasaltSlotContextAsync(
+                    localPort, handlerToken, Log).ConfigureAwait(false);
+                Log($"[gauge] /slots returned: {slotTotalTokens} tokens from {slotCount} slot(s)");
+                if (slotTotalTokens > 0)
+                {
+                    gaugePromptTokens = slotTotalTokens;
+                    activeSlotCount = slotCount;
+                }
+
+                // Fall back to input_tokens if /slots is unavailable.
+                if (!gaugePromptTokens.HasValue && measuredPromptTokens.HasValue)
+                {
+                    gaugePromptTokens = measuredPromptTokens;
+                    Log($"[gauge] using input_tokens: {gaugePromptTokens.Value}");
+                }
+
+                // Final fallback: chars/4 estimate.
+                if (!gaugePromptTokens.HasValue)
+                {
+                    var gaugeModel = Str(state, "local_preferred_model");
+                    gaugePromptTokens = LocalRequestOverlayRouting.EstimatePromptTokens(payload);
+                    Log($"[gauge] fallback to chars/4 estimate: {gaugePromptTokens.Value} (no ratio)");
+                }
+
+                ReportContextUsage?.Invoke(
+                    gaugePromptTokens.Value,
+                    hotContext,
+                    Str(state, "local_preferred_model"),
+                    activeSlotCount);
+
+                if (tokenCountResult is not null)
+                {
                     // The overflow check should only use the measured count when it comes from
                     // llama-server's input_tokens endpoint (accurate). When it comes from Basalt's
                     // /tokenize endpoint (under-counting: only counts raw text content, not the
@@ -1482,7 +1528,8 @@ public sealed class FluxMuxGatewayHost : IDisposable
                     ReportContextUsage?.Invoke(
                         measuredPromptTokens.Value,
                         hotContext,
-                        Str(state, "local_preferred_model"));
+                        Str(state, "local_preferred_model"),
+                        0);
                 }
 
                 // The turn is blocked for context reasons. Pass blockedForContext: true so the
@@ -1679,7 +1726,8 @@ public sealed class FluxMuxGatewayHost : IDisposable
                         ReportContextUsage?.Invoke(
                             measuredPromptTokens.Value,
                             hotContext,
-                            Str(state, "local_preferred_model"));
+                            Str(state, "local_preferred_model"),
+                            0);
                     }
                     // Use the profile-aware compaction mode (same pattern as the filling-block
                     // path above) so the overflow message only references Port rules when the
@@ -2020,17 +2068,25 @@ public sealed class FluxMuxGatewayHost : IDisposable
             {
                 localDeclaredTools = names;
                 localAllowParallel = LocalToolCallHealing.AllowsParallelToolCalls(payload);
-                Log("[turn] local declared tools: [" + string.Join(",", names) + "]");
+                Log("[step] local declared tools: [" + string.Join(",", names) + "]");
             }
             else
             {
-                Log("[turn] local declared tools: EMPTY (payload tools=" + (payload["tools"] is JsonArray a ? a.Count.ToString() : "null") + ")");
+                Log("[step] local declared tools: EMPTY (payload tools=" + (payload["tools"] is JsonArray a ? a.Count.ToString() : "null") + ")");
             }
         }
 
         if (routeKind.Equals("local", StringComparison.OrdinalIgnoreCase))
         {
             LocalStopHygiene.Apply(payload, portRules.StopHygieneMode);
+
+            // Request usage stats in streaming responses so tok/s telemetry uses the server's
+            // actual tokenizer count instead of the chars/4 estimate. This makes the telemetry
+            // graph values match what a benchmarking tool would report.
+            if (payload["stream"]?.ToString() == "true" && payload["stream_options"] == null)
+            {
+                payload["stream_options"] = new JsonObject { ["include_usage"] = true };
+            }
 
             // Last change to the pack before it is sent, so every earlier copy a pointer refers to
             // has survived Omit and compaction. Same gate as Omit: the Cline-like client style asks
@@ -2132,29 +2188,33 @@ public sealed class FluxMuxGatewayHost : IDisposable
             int startSupersedeGeneration = CurrentSupersedeGeneration;
             // The per-turn timeout still governs the upstream send + 503-retry waits.
             var handlerToken2 = timeoutCts.Token;
-            // Only log the [turn] line when we have a real token measurement AND the request
-            // did not go through the 503-retry-wait. During launch (503 retries) the
-            // measurement is null, and logging "n/a tokens" is just noise. Requests that went
-            // through the loading wait are queued requests that got through when the model
-            // became ready — they are not "real" user turns, so we suppress the log line to
-            // avoid flooding the telemetry during a launch.
-            if (measuredPromptTokens is not null && !wentThroughLoadingWait)
+            // Increment the step counter for every real user turn (not probes, not requests that
+            // went through the 503-retry-wait). The counter must advance even when the token
+            // measurement is unavailable (e.g. Basalt has no accurate endpoint), otherwise all
+            // graph points get X=0 and stack on top of each other.
+            if (!wentThroughLoadingWait)
             {
                 // Requests can be handled concurrently; a plain ++ could give two turns one number.
                 Interlocked.Increment(ref SharedTurnCounter);
-                Log("[turn " + SharedTurnCounter + "] " + routeKind + " · " + (DateTime.Now - turnStart).TotalMilliseconds.ToString("0", CultureInfo.InvariantCulture) + " ms");
 
-                // DIAG (temporary): one line that ties together the measured prompt size, which
-                // context transforms fired this turn, and whether the client reinflates the context.
-                // This lets us see from the log whether the prompt is large (context-size problem)
-                // or small-but-reprefilled (cache-miss problem), and which transform is active.
-                // Remove once the prefill behavior is understood.
-                if (routeKind.Equals("local", StringComparison.OrdinalIgnoreCase))
+                // Only log the [step] line when we have a real token measurement — during launch
+                // (503 retries) the measurement is null, and logging "n/a tokens" is just noise.
+                if (measuredPromptTokens is not null)
                 {
-                    var reinflate = GetUserClientReinflatesContext?.Invoke() == true;
-                    Log("[prefill-diag] turn=" + SharedTurnCounter
-                        + " promptTokens=" + measuredPromptTokens
-                        + " reinflate=" + reinflate);
+                    Log("[step " + SharedTurnCounter + "] " + routeKind + " · " + (DateTime.Now - turnStart).TotalMilliseconds.ToString("0", CultureInfo.InvariantCulture) + " ms");
+
+                    // DIAG (temporary): one line that ties together the measured prompt size, which
+                    // context transforms fired this turn, and whether the client reinflates the context.
+                    // This lets us see from the log whether the prompt is large (context-size problem)
+                    // or small-but-reprefilled (cache-miss problem), and which transform is active.
+                    // Remove once the prefill behavior is understood.
+                    if (routeKind.Equals("local", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var reinflate = GetUserClientReinflatesContext?.Invoke() == true;
+                        Log("[prefill-diag] turn=" + SharedTurnCounter
+                            + " promptTokens=" + measuredPromptTokens
+                            + " reinflate=" + reinflate);
+                    }
                 }
             }
             HttpResponseMessage? response = null;

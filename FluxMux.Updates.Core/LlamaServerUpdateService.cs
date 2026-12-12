@@ -95,7 +95,8 @@ public static class LlamaServerUpdateService
         IReadOnlyList<int>? runningPids = null,
         string? backupIntoFolder = null,
         Action<long, long>? reportBytes = null,
-        bool isFreshInstall = false)
+        bool isFreshInstall = false,
+        int? installedBuild = null)
     {
         void Report(string message) => reportProgress?.Invoke(message);
 
@@ -187,36 +188,94 @@ public static class LlamaServerUpdateService
                     ?? ResolvePayloadDir(rtExtract, "cudart64_11.dll");
             }
 
-            if (hasExistingInstall)
-            {
-                Report("Backing up the current install...");
-                Directory.Move(installDir, backup);
-                Directory.CreateDirectory(installDir);
-            }
-            else
-            {
-                // Fresh install: nothing to back up. Ensure the directory exists.
-                Directory.CreateDirectory(installDir);
-            }
-
-            Report("Installing the new llama-server...");
-            CopyTree(payload, installDir);
+            // Build the complete new install in a staging directory first, then swap it in
+            // atomically. This is what makes the update safe in a batch run: the live folder
+            // is never left holding the old binary while the backup holds the new one (the
+            // failure mode that made a batch "update" report success without changing the
+            // version). We stage, verify the new exe is present and its build number actually
+            // advanced past the installed one, and only then move the old install aside and
+            // move the staged tree in. If any step fails, the old install is restored so the
+            // user is never left with a broken or unchanged install.
+            Report("Preparing the new llama-server in a staging folder...");
+            var staged = Path.Combine(work, "staged");
+            Directory.CreateDirectory(staged);
+            CopyTree(payload, staged);
 
             if (rtPayload is not null)
             {
                 Report("Merging the CUDA runtime DLLs...");
-                CopyTree(rtPayload, installDir);
+                CopyTree(rtPayload, staged);
             }
 
-            Report("Restoring any CUDA DLLs the new zip did not ship...");
-            foreach (var dll in CudaDllNames)
+            // Restore any CUDA DLLs the new zip did not ship, from the existing install,
+            // into the staged tree (not the live one) so the swap is a single atomic move.
+            if (hasExistingInstall)
             {
-                var from = Path.Combine(backup, dll);
-                var to = Path.Combine(installDir, dll);
-                if (File.Exists(from) && !File.Exists(to))
+                Report("Restoring any CUDA DLLs the new zip did not ship...");
+                foreach (var dll in CudaDllNames)
                 {
-                    File.Copy(from, to);
+                    var from = Path.Combine(installDir, dll);
+                    var to = Path.Combine(staged, dll);
+                    if (File.Exists(from) && !File.Exists(to))
+                    {
+                        File.Copy(from, to);
+                    }
                 }
+            }
+
+            // Verify the staged install is complete and actually newer before touching the
+            // live folder. A missing exe or a build that did not advance means the swap would
+            // leave the user with the same (or an older) version, so refuse it.
+            var stagedExe = Path.Combine(staged, "llama-server.exe");
+            if (!File.Exists(stagedExe))
+            {
+                return Fail("The staged llama-server install is missing llama-server.exe. Nothing was changed.");
+            }
+            var stagedBuild = LlamaCppBuildNumber.TryParse(LlamaServerUpdateCheck.ReadVersionText(stagedExe));
+            if (!isFreshInstall && stagedBuild is not null && installedBuild is not null && stagedBuild <= installedBuild)
+            {
+                return Fail(
+                    "The staged llama-server build (b" + stagedBuild.Value + ") is not newer than the installed build (b"
+                    + installedBuild.Value + "). Nothing was changed.");
+            }
+
+            if (hasExistingInstall)
+            {
+                Report("Backing up the current install...");
+                try
+                {
+                    Directory.Move(installDir, backup);
+                }
+                catch (Exception moveEx)
+                {
+                    return Fail("Could not move the current install to the backup folder: " + moveEx.Message
+                        + " Nothing was changed.");
+                }
+            }
+
+            Report("Installing the new llama-server...");
+            try
+            {
+                Directory.Move(staged, installDir);
+            }
+            catch (Exception swapEx)
+            {
+                // The swap failed after we moved the old install aside. Restore the old
+                // install so the user is not left without a working llama-server.
+                try
+                {
+                    if (Directory.Exists(installDir))
+                    {
+                        Directory.Delete(installDir, recursive: true);
+                    }
+                    Directory.Move(backup, installDir);
+                }
+                catch
+                {
+                    // If the restore also fails, the backup is still intact at 'backup'.
+                }
+                return Fail("The update stopped before finishing: " + swapEx.Message
+                    + " The previous install is kept at " + backup + ". You can point Servers back at it if needed.");
             }
 
             var newBuild = LlamaCppBuildNumber.TryParse(LlamaServerUpdateCheck.ReadVersionText(Path.Combine(installDir, "llama-server.exe")));

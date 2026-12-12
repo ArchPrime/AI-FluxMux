@@ -2,6 +2,37 @@
 
 **New chat? Read `BRIEFING.md` first** — it has the specific open items, key file map, and testing instructions.
 
+## 🔴 OPEN: Telemetry Graph — Missing Bars + Flickering During Scroll (12/11)
+
+**Symptom (user report):**
+1. Missing step numbers and associated bars in the telemetry graphs
+2. Bars flicker in and out during scroll (momentarily appear, then disappear)
+3. User hypothesis: "the graph info being clipped as it scrolls left is being momentarily echoed on top of the live section of graph"
+
+**What's been tried:**
+1. **Y-axis range caching** — attempted to cache the Y-axis range to prevent flicker, but this caused bars to overflow and overwrite value labels. Reverted.
+2. **Removed bar skip logic** — removed the `if (nx < -3.5 || nx > 103.5) { continue; }` check that was skipping off-screen bars. This should have fixed the flicker, but the issue persists.
+
+**Root cause hypothesis:**
+The XAML file (`MainWindow.axaml`) is very large (~13K lines) and the telemetry graph rendering is embedded within it. The search and editing of this file has been problematic, leading to truncated results and difficulty locating the specific polyline bindings.
+
+**Next steps:**
+1. **Address the XAML file issue** — the file is too large to search/edit effectively. Consider:
+   - Extracting the telemetry graph rendering into a separate UserControl
+   - Using a more targeted search strategy (e.g., searching for specific binding patterns)
+   - Breaking the file into smaller, more manageable sections
+2. **Investigate the flickering** — once the XAML issue is resolved, investigate:
+   - Whether the polyline geometry is being clipped correctly
+   - Whether the scroll animation is causing the bars to be repositioned incorrectly
+   - Whether the `PolylinePoints` collection is being updated correctly during scroll
+
+**Key files:**
+- `Views/MainWindow.axaml` — the main XAML file (very large, ~13K lines)
+- `ViewModels/TelemetryGraphViewModel.cs` — graph rendering logic, polyline points
+- `ViewModels/MainViewModel.cs` — `PlotStepTelemetry`, `PlotCancelledStep`
+
+**Status:** Blocked on XAML file issue. Need to address the logistical problem before resuming on the flickering issue.
+
 ## 📋 NEXT STEPS: Telemetry Graph — Turn/Step Relabel + Turn-Boundary Shading (12/10)
 
 **Context:** The live telemetry graphs ("Reply speed" mode) plot one point per completed gateway request. The X-axis is labelled "Chat Turn" and the tooltip says "turn N", but the unit is a **model call within a turn**, not a human-assistant pair. A single human message can trigger multiple model calls (tool calls, multi-step reasoning), each producing its own `[turn N]` log line and its own graph point.

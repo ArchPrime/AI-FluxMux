@@ -48,6 +48,12 @@ public partial class MainWindow : Window
     private double _briefPulsePhase;
     private DispatcherTimer? _generationTextPulseTimer;
     private double _generationTextPulsePhase;
+    private DispatcherTimer? _autoTunePulseTimer;
+    private double _autoTunePulsePhase;
+    private DispatcherTimer? _liveSwitchPulseTimer;
+    private double _liveSwitchPulsePhase;
+    private DispatcherTimer? _stressTestPulseTimer;
+    private double _stressTestPulsePhase;
 
     static MainWindow()
     {
@@ -67,6 +73,7 @@ public partial class MainWindow : Window
 
         DataContextChanged += OnDataContextChanged;
         Opened += OnWindowOpened;
+        KeyDown += OnWindowKeyDown;
         Closing += OnWindowClosing;
         AddHandler(PointerPressedEvent, OnUserInterfaceActivity, RoutingStrategies.Tunnel, handledEventsToo: true);
         AddHandler(KeyDownEvent, OnUserInterfaceActivity, RoutingStrategies.Tunnel, handledEventsToo: true);
@@ -131,6 +138,37 @@ public partial class MainWindow : Window
             e.Handled = true;
             _ = vm.KillLocalModelNowCommand.ExecuteAsync(null);
         }
+    }
+
+    /// <summary>
+    /// Handles any key press to abort the active test (stress test, AutoTune, or live-switch benchmark).
+    /// Only fires when a test is running (the indicators are visible).
+    /// </summary>
+    private void OnWindowKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (DataContext is not MainViewModel vm)
+        {
+            return;
+        }
+
+        // Only abort if a test is actually running (one of the indicators is set).
+        bool testRunning = !string.IsNullOrEmpty(vm.AutoTuneIndicator)
+            || !string.IsNullOrEmpty(vm.LiveSwitchIndicator)
+            || !string.IsNullOrEmpty(vm.StressTestIndicator);
+
+        if (!testRunning)
+        {
+            return;
+        }
+
+        // Don't intercept Ctrl+Shift+K (the existing abort hotkey) or modifier-only presses.
+        if (e.KeyModifiers.HasFlag(KeyModifiers.Control) && e.KeyModifiers.HasFlag(KeyModifiers.Shift))
+        {
+            return;
+        }
+
+        e.Handled = true;
+        vm.AbortActiveTest();
     }
 
     private void OnWindowClosing(object? sender, WindowClosingEventArgs e)
@@ -214,6 +252,24 @@ public partial class MainWindow : Window
         };
         _generationTextPulseTimer.Tick += OnGenerationTextPulseTick;
         _generationTextPulseTimer.Start();
+        _autoTunePulseTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(50)
+        };
+        _autoTunePulseTimer.Tick += OnAutoTunePulseTick;
+        _autoTunePulseTimer.Start();
+        _liveSwitchPulseTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(50)
+        };
+        _liveSwitchPulseTimer.Tick += OnLiveSwitchPulseTick;
+        _liveSwitchPulseTimer.Start();
+        _stressTestPulseTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(50)
+        };
+        _stressTestPulseTimer.Tick += OnStressTestPulseTick;
+        _stressTestPulseTimer.Start();
     }
 
     private void ApplySavedGeometry(MainViewModel vm)
@@ -283,6 +339,54 @@ public partial class MainWindow : Window
         if (prefillText is { IsVisible: true })
         {
             prefillText.Opacity = opacity;
+        }
+    }
+
+    private void OnAutoTunePulseTick(object? sender, EventArgs e)
+    {
+        _autoTunePulsePhase += 0.08;
+        if (_autoTunePulsePhase > Math.PI * 2.0)
+        {
+            _autoTunePulsePhase -= Math.PI * 2.0;
+        }
+        // Pulse between 0.5 and 1.0 opacity for a subtle but noticeable effect.
+        var opacity = 0.5 + 0.5 * (0.5 + 0.5 * Math.Sin(_autoTunePulsePhase));
+        var indicator = this.FindControl<global::Avalonia.Controls.TextBlock>("AutoTuneIndicatorText");
+        if (indicator is { IsVisible: true })
+        {
+            indicator.Opacity = opacity;
+        }
+    }
+
+    private void OnLiveSwitchPulseTick(object? sender, EventArgs e)
+    {
+        _liveSwitchPulsePhase += 0.08;
+        if (_liveSwitchPulsePhase > Math.PI * 2.0)
+        {
+            _liveSwitchPulsePhase -= Math.PI * 2.0;
+        }
+        // Pulse between 0.5 and 1.0 opacity for a subtle but noticeable effect.
+        var opacity = 0.5 + 0.5 * (0.5 + 0.5 * Math.Sin(_liveSwitchPulsePhase));
+        var indicator = this.FindControl<global::Avalonia.Controls.TextBlock>("LiveSwitchIndicatorText");
+        if (indicator is { IsVisible: true })
+        {
+            indicator.Opacity = opacity;
+        }
+    }
+
+    private void OnStressTestPulseTick(object? sender, EventArgs e)
+    {
+        _stressTestPulsePhase += 0.08;
+        if (_stressTestPulsePhase > Math.PI * 2.0)
+        {
+            _stressTestPulsePhase -= Math.PI * 2.0;
+        }
+        // Pulse between 0.5 and 1.0 opacity for a subtle but noticeable effect.
+        var opacity = 0.5 + 0.5 * (0.5 + 0.5 * Math.Sin(_stressTestPulsePhase));
+        var indicator = this.FindControl<global::Avalonia.Controls.TextBlock>("StressTestIndicatorText");
+        if (indicator is { IsVisible: true })
+        {
+            indicator.Opacity = opacity;
         }
     }
 

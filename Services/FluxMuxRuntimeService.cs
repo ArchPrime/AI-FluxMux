@@ -201,6 +201,15 @@ public sealed class FluxMuxRuntimeService
 		public string MaxTokens { get; init; } = "4096";
 
 		public string CacheRam { get; init; } = "8192";
+
+		/// <summary>True when the model is a Mixture-of-Experts model (expert_count > 0).</summary>
+		public bool IsMoE { get; init; }
+
+		/// <summary>Number of experts in a MoE model, or 0 for dense models.</summary>
+		public int ExpertCount { get; init; }
+
+		/// <summary>Number of experts selected per token in a MoE model, or 0.</summary>
+		public int ExpertUsedCount { get; init; }
 	}
 
 	private sealed class GgufModelShape
@@ -241,6 +250,12 @@ public sealed class FluxMuxRuntimeService
 
 		/// <summary>True when the file declares a state-space-model layout (ssm.state_size), i.e. a hybrid linear-attention model.</summary>
 		public bool HasSsm { get; init; }
+
+		/// <summary>Number of experts in a Mixture-of-Experts model (expert_count), or 0 for dense models.</summary>
+		public int ExpertCount { get; init; }
+
+		/// <summary>Number of experts selected per token in a MoE model (expert_used_count), or 0.</summary>
+		public int ExpertUsedCount { get; init; }
 
 		public long FileLength { get; init; }
 
@@ -442,6 +457,12 @@ public sealed class FluxMuxRuntimeService
 
 	private DateTime _nvidiaGpuInventoryCacheUtc;
 
+	// Cache for BuildLocalHardwareLaunchAdvice to avoid freezing the UI when switching profiles.
+	// Keyed on model path + vision settings. Valid for 10 seconds (longer than nvidia-smi cache
+	// since the model file doesn't change, but GPU free memory does).
+	private readonly object _hardwareAdviceLock = new object();
+	private Dictionary<string, (LocalHardwareLaunchAdvice Advice, DateTime CachedUtc)> _hardwareAdviceCache = new(StringComparer.OrdinalIgnoreCase);
+
 	private Process? _localServerProcess;
 
 	// Tracks the in-progress local launch so a second launch can immediately supersede it.
@@ -631,6 +652,14 @@ public sealed class FluxMuxRuntimeService
 	public event Action? ChatCompletedNotice;
 
 	/// <summary>
+	/// Raised when a chat request is cancelled before the step counter increments. The UI uses
+	/// this to plot a "cancelled" marker in the telemetry graph so the true sequence is shown:
+	/// 38 → 39(cancelled) → 40. A cancelled step is data — it means the model hung, timed out,
+	/// or was superseded.
+	/// </summary>
+	public event Action<int>? CancelledStepNotice;
+
+	/// <summary>
 	/// True when the current real request has produced its first visible content token.
 	/// The UI uses this to avoid treating an early SSE/header first-byte notice as the
 	/// start of generation.
@@ -706,6 +735,15 @@ public sealed class FluxMuxRuntimeService
 		int MaxImageEdge);
 
 	private string _lastLocalStderrTail = string.Empty;
+
+	/// <summary>
+	/// The most recent captured stderr/output tail from the local engine (llama-server or
+	/// Basalt), truncated to ~1200 chars. Exposed so the UI can surface the engine's last
+	/// output in the Diagnostic Terminal when a launch fails, without the UI having to
+	/// re-read the engine log file. Empty when no output has been captured or after a
+	/// successful launch reset.
+	/// </summary>
+	public string LastLocalStderrTail => _lastLocalStderrTail;
 
 	private string _lastCloudProxyTail = string.Empty;
 
@@ -1087,6 +1125,7 @@ public sealed class FluxMuxRuntimeService
 		};
 		host.ReportThinkingStarted = elapsedMs => ThinkingStartedNotice?.Invoke(elapsedMs);
 		host.ReportChatCompleted = () => ChatCompletedNotice?.Invoke();
+		host.ReportCancelledStep = stepNumber => CancelledStepNotice?.Invoke(stepNumber);
 		host.HasVisibleContentForCurrentRequest = () => _gatewayHost?.HasVisibleContentForCurrentRequest?.Invoke() ?? false;
 		host.PortRules = _portForwardingRules;
 		TryCaptureAndRedactExistingRuntimeState();
@@ -1684,6 +1723,12 @@ public sealed class FluxMuxRuntimeService
 	/// Used by the post-launch context-fit check to query the new model's real token count.
 	/// </summary>
 	public int ManagedLocalPort => _managedLocalPort;
+
+	/// <summary>
+	/// The type of the currently running local server ("Basalt", "llama-server", or null if none).
+	/// Used to determine whether the web portal is available (only Basalt has one).
+	/// </summary>
+	public string? LocalServerType => GetLocalServerType(_localServerProcess);
 
 	public int? GetLocalIdleStopMinutesRemaining()
 	{
@@ -4156,6 +4201,189 @@ public sealed class FluxMuxRuntimeService
 	}
 
 	/// <summary>
+	/// Force-stops the local model runtime: cancels any in-progress launch and monitors, then
+	/// kills the tracked llama-server/basalt process tree directly (rather than relying on a
+	/// graceful shutdown that can hang when the server is wedged), sweeps any orphaned basalt /
+	/// llama-server processes, clears the managed local state, and waits for the port and VRAM
+	/// to settle. This is the escalation path for a "server stuck" failure where the normal
+	/// Stop does not work. It is best-effort and never throws.
+	/// </summary>
+	public async Task<RuntimeActionResult> ForceStopLocalAsync()
+	{
+		await _idleLifecycle.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+		try
+		{
+			CancelInProgressLocalLaunch();
+
+			Process? tracked = _localServerProcess;
+			int stoppedPid = 0;
+			bool killedTracked = false;
+			if (tracked != null)
+			{
+				bool hasExited;
+				int pid = 0;
+				try { hasExited = tracked.HasExited; pid = tracked.Id; }
+				catch (Exception) { hasExited = true; }
+				if (!hasExited)
+				{
+					try
+					{
+						await Task.Run(() => KillProcessTree(tracked)).ConfigureAwait(false);
+						killedTracked = true;
+						stoppedPid = pid;
+					}
+					catch
+					{
+						// Best-effort; fall through to the orphan sweep.
+					}
+				}
+				_localServerProcess = null;
+			}
+
+			// Sweep any orphaned basalt / llama-server / basalt-python processes that the
+			// tracked handle did not cover (e.g. a process launched by a different code path,
+			// or a wedged child the tree walk missed).
+			bool sweptOrphans = KillRunningBasaltProcesses();
+
+			int stoppedPort = ((_managedLocalPort > 0) ? _managedLocalPort : ((_unmanagedLocalEndpointPort > 0) ? _unmanagedLocalEndpointPort : 0));
+			ClearManagedLocalState("force-stop");
+			StopRamWatchdog();
+
+			if (stoppedPort > 0)
+			{
+				await WaitForPortToCloseAsync(stoppedPort, CancellationToken.None, 5000).ConfigureAwait(false);
+			}
+			await WaitForVramToFreeAsync().ConfigureAwait(false);
+
+			if (killedTracked || sweptOrphans)
+			{
+				return new RuntimeActionResult
+				{
+					IsSuccess = true,
+					Status = "Local route force-stopped",
+					Details = stoppedPid > 0
+						? $"Force-killed the local model process tree (PID {stoppedPid}) and swept orphaned processes."
+						: "Swept orphaned local model processes."
+				};
+			}
+			return new RuntimeActionResult
+			{
+				IsSuccess = true,
+				Status = "Local route force-stopped",
+				Details = "No running local model process was found to force-stop; managed state was cleared."
+			};
+		}
+		catch (Exception ex)
+		{
+			return new RuntimeActionResult
+			{
+				IsSuccess = false,
+				Status = "Force stop failed",
+				Details = ex.Message
+			};
+		}
+		finally
+		{
+			_idleLifecycle.Release();
+		}
+	}
+
+	/// <summary>
+	/// Frees the local model's daemon port by finding and killing whatever process is holding
+	/// it (when that process is part of the managed local stack), then waits for the port to
+	/// close. Use this for a "port already in use" failure where the owner is a wedged or
+	/// orphaned local-model process. Returns a result describing what was stopped.
+	/// </summary>
+	public async Task<RuntimeActionResult> FreeLocalPortAsync()
+	{
+		await _idleLifecycle.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+		try
+		{
+			int port = ((_managedLocalPort > 0) ? _managedLocalPort : ((_unmanagedLocalEndpointPort > 0) ? _unmanagedLocalEndpointPort : 0));
+			if (port <= 0)
+			{
+				return new RuntimeActionResult
+				{
+					IsSuccess = false,
+					Status = "No local port to free",
+					Details = "The managed local daemon port is not known, so there is nothing to free."
+				};
+			}
+
+			if (TryStopLocalEndpointOwnerByPort(port, out int ownerPid, out string ownerName))
+			{
+				await WaitForPortToCloseAsync(port, CancellationToken.None, 5000).ConfigureAwait(false);
+				ClearManagedLocalState("free-port");
+				return new RuntimeActionResult
+				{
+					IsSuccess = true,
+					Status = "Local port freed",
+					Details = $"Stopped the process holding port {port} ({ownerName}, PID {ownerPid})."
+				};
+			}
+
+			return new RuntimeActionResult
+			{
+				IsSuccess = false,
+				Status = "Could not free the local port",
+				Details = $"Port {port} is in use, but the owning process is not part of the managed local stack and was not killed. Close the owning program manually, then retry."
+			};
+		}
+		catch (Exception ex)
+		{
+			return new RuntimeActionResult
+			{
+				IsSuccess = false,
+				Status = "Free port failed",
+				Details = ex.Message
+			};
+		}
+		finally
+		{
+			_idleLifecycle.Release();
+		}
+	}
+
+	/// <summary>
+	/// Deep reset of the local server state for a "server stuck" situation that a force stop
+	/// did not resolve: force-stops the runtime, clears the request overlays and any stale
+	/// managed local state, and waits for the port and VRAM to settle. This is the last-resort
+	/// recovery before the user gives up and restarts the app. Best-effort; never throws.
+	/// </summary>
+	public async Task<RuntimeActionResult> ResetLocalServerStateAsync()
+	{
+		var stop = await ForceStopLocalAsync().ConfigureAwait(false);
+		try
+		{
+			ResetLocalRequestOverlays();
+			ClearManagedLocalState("reset-server-state");
+			StopRamWatchdog();
+		}
+		catch
+		{
+			// Best-effort; the force stop already did the heavy lifting.
+		}
+		return stop;
+	}
+
+	/// <summary>
+	/// Clears the managed local runtime state (process handle, port, model/variant, overlays)
+	/// without killing anything. Used by the recovery paths after the processes have already
+	/// been force-killed, so the UI does not keep showing a stale "running" local route.
+	/// </summary>
+	private void ClearManagedLocalState(string reason)
+	{
+		_localServerProcess = null;
+		_managedLocalPort = -1;
+		_managedLocalModel = string.Empty;
+		_managedLocalVariant = string.Empty;
+		_hasUnmanagedLocalEndpoint = false;
+		_unmanagedLocalEndpointPort = -1;
+		_localRequestOverlays.Clear();
+		ClearLocalRuntimeState(reason);
+	}
+
+	/// <summary>
 	/// Starts the RAM-overflow watchdog: a background timer that monitors the llama-server
 	/// process's working set and auto-kills it if it exceeds 85% of total RAM for 30 seconds.
 	/// This is the "belt" in the belt-and-suspenders abort strategy.
@@ -5341,7 +5569,7 @@ public sealed class FluxMuxRuntimeService
 								LogLaunchMonitor("engine needs mmap-experts; stopping process and re-launching with mmap-experts");
 								string mmapNote = "This model needs mmap-experts to run on this machine. AI-FluxMux is retrying with that setting.";
 								progressReporter?.Invoke(mmapNote);
-										int oldPid = process.Id;
+										int oldPid = SafeProcessId(process);
 										bool killSucceeded = false;
 										try { process.Kill(entireProcessTree: true); killSucceeded = true; } catch (Exception killEx) { LogLaunchMonitor($"mmap-experts re-launch: process.Kill FAILED for PID {oldPid}: {killEx.Message}"); }
 										LogLaunchMonitor($"mmap-experts re-launch: killed PID {oldPid} (success={killSucceeded}); re-invoking LaunchLocalAsync with forceMmapExperts=true");
@@ -5352,7 +5580,7 @@ public sealed class FluxMuxRuntimeService
 
 						if (elapsedSinceFirstFail > 30)
 						{
-							WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "warming", $"{engineName} is responding on the daemon port; the public endpoint has been failing for over 30 seconds.");
+							WriteLocalRuntimeState(modelPath, localBackendPort, SafeProcessId(process), "warming", $"{engineName} is responding on the daemon port; the public endpoint has been failing for over 30 seconds.");
 							WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "warming", probeDetails, GetGatewayPid());
 							return new RuntimeActionResult
 							{
@@ -5362,7 +5590,7 @@ public sealed class FluxMuxRuntimeService
 							};
 						}
 
-						WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "warming", $"{engineName} is responding on the daemon port; the local model is still loading.");
+						WriteLocalRuntimeState(modelPath, localBackendPort, SafeProcessId(process), "warming", $"{engineName} is responding on the daemon port; the local model is still loading.");
 						WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "warming", probeDetails, GetGatewayPid());
 						consecutivePollFails++;
 						pollIntervalMs = consecutivePollFails >= 10 ? 2000 : 500;
@@ -5392,7 +5620,7 @@ public sealed class FluxMuxRuntimeService
 						};
 					}
 
-					WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "ready", $"{engineName} is responding on the daemon port; Port check failed.");
+					WriteLocalRuntimeState(modelPath, localBackendPort, SafeProcessId(process), "ready", $"{engineName} is responding on the daemon port; Port check failed.");
 					WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "ready", probeDetails, GetGatewayPid());
 					return new RuntimeActionResult
 					{
@@ -5408,7 +5636,7 @@ public sealed class FluxMuxRuntimeService
 				pollIntervalMs = 500;
 				int readyMs = (int)Math.Min(2147483647L, launchStopwatch.ElapsedMilliseconds);
 				LogLaunchMonitor($"launch SUCCESS in {readyMs}ms; local_phase=ready");
-				WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "ready", $"{engineName} on the daemon port and Port are both responding.");
+				WriteLocalRuntimeState(modelPath, localBackendPort, SafeProcessId(process), "ready", $"{engineName} on the daemon port and Port are both responding.");
 				_ = RecordTemplateTraitsAsync(modelPath, localBackendPort);
 				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "ready", "Port is ready.", GetGatewayPid());
 				SeedForwardCompactFromProfile(selectedLocalModel, selectedVariant);
@@ -5467,7 +5695,7 @@ public sealed class FluxMuxRuntimeService
 						readyDetails += " " + LocalVramPressureAdvisor.FormatMeasuredFootnote(measuredDeltaGiB, DateTimeOffset.UtcNow);
 					}
 				}
-				progressReporter?.Invoke("AI-FluxMux and llama-server are ready");
+				progressReporter?.Invoke("AI-FluxMux and " + engineName + " are ready");
 				return new RuntimeActionResult
 				{
 					IsSuccess = true,
@@ -5502,7 +5730,7 @@ public sealed class FluxMuxRuntimeService
 				if (startupAttempt < LocalLaunchStartupRetry.MaxAttempts && !LocalLaunchStartupRetry.LooksPermanent(_lastLocalStderrTail))
 				{
 					string retryEngineName = useBasalt ? "Basalt" : "llama-server";
-					LogLaunchMonitor($"launch budget expired but {retryEngineName} (PID {process.Id}) is still alive and not ready; auto-retrying launch (attempt {startupAttempt}/{LocalLaunchStartupRetry.MaxAttempts}) — replicating a manual re-launch");
+					LogLaunchMonitor($"launch budget expired but {retryEngineName} (PID {SafeProcessId(process)}) is still alive and not ready; auto-retrying launch (attempt {startupAttempt}/{LocalLaunchStartupRetry.MaxAttempts}) — replicating a manual re-launch");
 					WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "transitioning", $"{retryEngineName} did not become ready in time; AI-FluxMux is restarting it automatically.", GetGatewayPid());
 					progressReporter?.Invoke($"AI-FluxMux is restarting {retryEngineName} (first attempt did not finish in time)");
 					try
@@ -5521,7 +5749,7 @@ public sealed class FluxMuxRuntimeService
 				}
 
 				WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "warming", "Local process running while endpoint warms up.");
-				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "warming", "llama-server is still warming up on the daemon port.", GetGatewayPid());
+				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "warming", engineName + " is still warming up on the daemon port.", GetGatewayPid());
 				// For an interactive (user-initiated) launch, the launch window has now expired and
 				// the model is NOT ready. Reporting this as a success (IsSuccess=true) makes the
 				// caller enter an indefinite "still warming" poll with the progress bar animating,
@@ -5536,14 +5764,14 @@ public sealed class FluxMuxRuntimeService
 				{
 					IsSuccess = !interactiveLaunch,
 					Status = "Local route warming up",
-					Details = "llama-server is running and its port is open, but llama-server health is not ready yet. Current startup window is about " + FormatDurationMs(launchBudgetMs) + " for this model profile based on prior launches. Wait a little longer, then use Check Connection Health." + (string.IsNullOrWhiteSpace(_lastLocalStderrTail) ? string.Empty : (" Last llama-server output: " + _lastLocalStderrTail))
+					Details = engineName + " is running and its port is open, but " + engineName + " health is not ready yet. Current startup window is about " + FormatDurationMs(launchBudgetMs) + " for this model profile based on prior launches. Wait a little longer, then use Check Connection Health." + (string.IsNullOrWhiteSpace(_lastLocalStderrTail) ? string.Empty : (" Last " + engineName + " output: " + _lastLocalStderrTail))
 				};
 			}
 			return new RuntimeActionResult
 			{
 				IsSuccess = false,
 				Status = "Local launch still in progress",
-				Details = "llama-server is still running but is not ready yet. llama-server did not finish launching within its previous manual launch timeframe for this model profile (" + FormatDurationMs((estimatedLaunchMs > 0) ? estimatedLaunchMs : launchBudgetMs) + " observed baseline); VRAM availability or other conditions may have changed. Wait and check health before relaunching to avoid duplicate startup attempts." + (string.IsNullOrWhiteSpace(_lastLocalStderrTail) ? string.Empty : (" Last llama-server output: " + _lastLocalStderrTail))
+				Details = engineName + " is still running but is not ready yet. " + engineName + " did not finish launching within its previous manual launch timeframe for this model profile (" + FormatDurationMs((estimatedLaunchMs > 0) ? estimatedLaunchMs : launchBudgetMs) + " observed baseline); VRAM availability or other conditions may have changed. Wait and check health before relaunching to avoid duplicate startup attempts." + (string.IsNullOrWhiteSpace(_lastLocalStderrTail) ? string.Empty : (" Last " + engineName + " output: " + _lastLocalStderrTail))
 			};
 		}
 		return new RuntimeActionResult
@@ -7461,10 +7689,8 @@ public sealed class FluxMuxRuntimeService
 		{
 			list.Add("--slots");
 		}
-		else if (SupportsArg(helpText, "--no-slots") && multiUserMode.Equals("Disabled", StringComparison.OrdinalIgnoreCase))
-		{
-			list.Add("--no-slots");
-		}
+		// Slots are enabled by default. We no longer add --no-slots, so the /slots endpoint
+		// is always available for the context gauge to read exact token counts.
 		string warmup = GetString(profile, "LocalWarmup");
 		if (warmup.Equals("Enabled", StringComparison.OrdinalIgnoreCase) && SupportsArg(helpText, "--warmup"))
 		{
@@ -7476,8 +7702,8 @@ public sealed class FluxMuxRuntimeService
 			list.Add("--ctx-shift");
 		}
 		string noWebUi = GetString(profile, "LocalNoWebUi");
-		bool disableWebUi = noWebUi.Equals("Enabled", StringComparison.OrdinalIgnoreCase)
-			|| string.IsNullOrWhiteSpace(noWebUi);
+		// Web UI is enabled by default. Only disable it if explicitly set to "Enabled".
+		bool disableWebUi = noWebUi.Equals("Enabled", StringComparison.OrdinalIgnoreCase);
 		if (disableWebUi && SupportsArg(helpText, "--no-webui"))
 		{
 			list.Add("--no-webui");
@@ -7524,11 +7750,18 @@ public sealed class FluxMuxRuntimeService
 			}
 			if (specType.StartsWith("draft-", StringComparison.OrdinalIgnoreCase))
 			{
+				string rawDraftNMax = GetString(profile, "LocalSpecDraftNMax");
+				string displayDraftNMax = string.IsNullOrWhiteSpace(rawDraftNMax) ? "(unset)" : rawDraftNMax;
 				int profileInt5 = GetProfileInt(profile, "LocalSpecDraftNMax", 2);
 				if (profileInt5 > 0 && SupportsArg(helpText, "--spec-draft-n-max"))
 				{
 					list.Add("--spec-draft-n-max");
 					list.Add(profileInt5.ToString());
+					LogLaunchMonitor($"spec-draft-n-max: passing {profileInt5} to {specType} (profile value: {displayDraftNMax})");
+				}
+				else
+				{
+					LogLaunchMonitor($"spec-draft-n-max: NOT passing (profile value: {displayDraftNMax}, parsed: {profileInt5}, server supports arg: {SupportsArg(helpText, "--spec-draft-n-max")})");
 				}
 			}
 			else if (specType.StartsWith("ngram", StringComparison.OrdinalIgnoreCase) && SupportsArg(helpText, "--spec-n-max"))
@@ -8369,6 +8602,14 @@ public sealed class FluxMuxRuntimeService
 
 	public IReadOnlyList<string> GetSpeculativeTypesFor(LocalHardwareLaunchAdvice advice)
 	{
+		// Basalt models only have DSpark speculation. It is on by default (Auto) and can be
+		// turned off (Disabled, --spec 1). The llama-server spec types (draft-mtp, ngram-simple,
+		// etc.) don't apply.
+		if (advice.BasaltEngine)
+		{
+			return new List<string> { "Auto", "Disabled" };
+		}
+
 		HashSet<string> listed;
 		try
 		{
@@ -9013,7 +9254,38 @@ public sealed class FluxMuxRuntimeService
 		{
 			modelPath = selectedLocalModel ?? string.Empty;
 		}
-		return BuildLocalHardwareLaunchAdvice(modelPath, visionEnabled, visionProjectorPath, visionMaxImageEdge);
+
+		// Build a cache key from the model path and vision settings.
+		string cacheKey = $"{modelPath}|{visionEnabled}|{visionProjectorPath ?? ""}|{visionMaxImageEdge}";
+
+		// Check the cache first.
+		lock (_hardwareAdviceLock)
+		{
+			if (_hardwareAdviceCache.TryGetValue(cacheKey, out var cached) && DateTime.UtcNow - cached.CachedUtc < TimeSpan.FromSeconds(10.0))
+			{
+				return cached.Advice;
+			}
+		}
+
+		// Cache miss or expired — build the advice.
+		LocalHardwareLaunchAdvice advice = BuildLocalHardwareLaunchAdvice(modelPath, visionEnabled, visionProjectorPath, visionMaxImageEdge);
+
+		// Store in the cache.
+		lock (_hardwareAdviceLock)
+		{
+			// Evict old entries to prevent unbounded growth.
+			if (_hardwareAdviceCache.Count > 20)
+			{
+				var oldest = _hardwareAdviceCache.OrderBy(kv => kv.Value.CachedUtc).Take(_hardwareAdviceCache.Count - 10).ToList();
+				foreach (var kv in oldest)
+				{
+					_hardwareAdviceCache.Remove(kv.Key);
+				}
+			}
+			_hardwareAdviceCache[cacheKey] = (advice, DateTime.UtcNow);
+		}
+
+		return advice;
 	}
 
 	private void ApplyRecommendedAutoLaunchSettings(JsonObject profile, string modelPath, string selectedVariant)
@@ -9291,7 +9563,10 @@ public sealed class FluxMuxRuntimeService
 			EnableSwaFull = hybridKv && !slidingWindowPattern,
 			BasaltEngine = string.Equals(Path.GetExtension(modelPath), ".basalt", StringComparison.OrdinalIgnoreCase),
 			MaxTokens = maxTokens.ToString(CultureInfo.InvariantCulture),
-			CacheRam = cacheRam
+			CacheRam = cacheRam,
+			IsMoE = (ggufModelShape?.ExpertCount ?? 0) > 0,
+			ExpertCount = ggufModelShape?.ExpertCount ?? 0,
+			ExpertUsedCount = ggufModelShape?.ExpertUsedCount ?? 0
 		};
 		double KvGb(int tokens)
 		{
@@ -9452,6 +9727,8 @@ public sealed class FluxMuxRuntimeService
 			double? samplingTemperature = null;
 			int nextnPredictLayers = 0;
 			bool hasSsm = false;
+			int expertCount = 0;
+			int expertUsedCount = 0;
 			string chatTemplate = string.Empty;
 			for (ulong metadataIndex = 0uL; metadataIndex < metadataCount; metadataIndex++)
 			{
@@ -9554,6 +9831,14 @@ public sealed class FluxMuxRuntimeService
 				{
 					hasSsm = value2 > 0;
 				}
+				else if (keyName.EndsWith(".expert_count", StringComparison.Ordinal))
+				{
+					expertCount = value2;
+				}
+				else if (keyName.EndsWith(".expert_used_count", StringComparison.Ordinal))
+				{
+					expertUsedCount = value2;
+				}
 			}
 			GgufModelShape ggufModelShape = new GgufModelShape
 			{
@@ -9572,6 +9857,8 @@ public sealed class FluxMuxRuntimeService
 				SamplingTemperature = samplingTemperature,
 				NextnPredictLayers = nextnPredictLayers,
 				HasSsm = hasSsm,
+				ExpertCount = expertCount,
+				ExpertUsedCount = expertUsedCount,
 				LoopEnd = loopEnd,
 				FileLength = fileInfo.Length,
 				LastWriteUtc = fileInfo.LastWriteTimeUtc,
@@ -11946,6 +12233,31 @@ public sealed class FluxMuxRuntimeService
 		}
 	}
 
+	/// <summary>
+	/// Returns the PID of <paramref name="process"/> when it is associated with a running
+	/// process, or 0 when it is not (null, never started, already exited, or the handle is
+	/// stale). Accessing <see cref="Process.Id"/> throws
+	/// <see cref="InvalidOperationException"/> ("No process is associated with this object")
+	/// when the process handle is stale — e.g. the engine exited after binding the port but
+	/// before the readiness probe completed. This helper lets the launch-readiness code record
+	/// a runtime state without crashing the UI dispatcher thread when that happens.
+	/// </summary>
+	private static int SafeProcessId(Process? process)
+	{
+		if (process == null)
+		{
+			return 0;
+		}
+		try
+		{
+			return process.Id;
+		}
+		catch (Exception)
+		{
+			return 0;
+		}
+	}
+
 	private static bool TryStopLocalEndpointOwnerByPort(int port, out int ownerPid, out string ownerName)
 	{
 		ownerPid = 0;
@@ -12861,7 +13173,7 @@ private List<GpuProcessUse> CollectGpuProcessUses()
 	/// <c>local_context</c> for the currently-loaded profile, so the gauge denominator tracks
 	/// profile switches instead of staying frozen at a stale value.
 	/// </summary>
-	private void WriteLocalContextUsage(int promptTokens, int contextLimit, string model)
+	private void WriteLocalContextUsage(int promptTokens, int contextLimit, string model, int activeSlotCount = 0)
 	{
 		lock (_localContextUsageGate)
 		{
@@ -12872,6 +13184,7 @@ private List<GpuProcessUse> CollectGpuProcessUses()
 					["prompt_tokens"] = promptTokens,
 					["context_limit"] = contextLimit,
 					["model"] = model ?? string.Empty,
+					["active_slot_count"] = activeSlotCount,
 					["updated_utc"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture)
 				};
 				// What the model held after the last reply stays while the same model and Context
@@ -12940,8 +13253,12 @@ private List<GpuProcessUse> CollectGpuProcessUses()
 	}
 
 	/// <summary>
-	/// What the Context gauge shows: the tokens the model held after the last reply when known,
-	/// else the chat as the Client app last sent it; <c>Held</c> says which.
+	/// What the Context gauge shows: the chat as the Client app last sent it, measured by the
+	/// model's tokenizer. The served count (what the model held after AI-FluxMux shortened the
+	/// pack) is kept in the file for diagnostics but no longer drives the gauge: alternating
+	/// between the two every step made the gauge swing by the whole shortening (100K+ tokens on
+	/// long chats), which grew with the chat and made context management impossible. <c>Held</c>
+	/// is always false now; the parameter is kept so the call site compiles unchanged.
 	/// </summary>
 	public (int Tokens, int ContextLimit, string Model, bool Held) ReadContextGauge()
 	{
@@ -12952,11 +13269,10 @@ private List<GpuProcessUse> CollectGpuProcessUses()
 				return (0, 0, string.Empty, false);
 			}
 			JsonObject root = LoadJson(_localContextUsagePath);
-			int served = ParseInt(root["served_tokens"]?.ToString() ?? string.Empty, 0);
 			int prompt = ParseInt(root["prompt_tokens"]?.ToString() ?? string.Empty, 0);
 			int contextLimit = ParseInt(root["context_limit"]?.ToString() ?? string.Empty, 0);
 			string model = root["model"]?.ToString() ?? string.Empty;
-			return served > 0 ? (served, contextLimit, model, true) : (prompt, contextLimit, model, false);
+			return (prompt, contextLimit, model, false);
 		}
 		catch
 		{

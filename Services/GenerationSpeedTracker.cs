@@ -32,6 +32,7 @@ public sealed class GenerationSpeedTracker
     private int _completionTokens;
     private double _liveTokensPerSecond;
     private double _lastTokensPerSecond;
+    private double? _serverReportedRate;
     private int _lastCompletionTokens;
     private string _lastRouteKind = string.Empty;
     private double _lastTtftSeconds;
@@ -67,6 +68,7 @@ public sealed class GenerationSpeedTracker
             _lastTokenUtc = default;
             _completionTokens = 0;
             _liveTokensPerSecond = 0;
+            _serverReportedRate = null;
         }
     }
 
@@ -138,6 +140,7 @@ public sealed class GenerationSpeedTracker
             _completionTokens = 0;
             _liveTokensPerSecond = 0;
             _lastTokensPerSecond = 0;
+            _serverReportedRate = null;
             _lastCompletionTokens = 0;
             _lastRouteKind = string.Empty;
             _lastTtftSeconds = 0;
@@ -156,7 +159,12 @@ public sealed class GenerationSpeedTracker
         {
             if (_active)
             {
-                RecalculateLiveRateLocked(DateTimeOffset.UtcNow, useLiveClock: true);
+                // If the server reported a predicted_per_second, use it directly — don't recalculate
+                // with FluxMux's end-to-end measurement, which includes network/proxy overhead.
+                if (!_serverReportedRate.HasValue)
+                {
+                    RecalculateLiveRateLocked(DateTimeOffset.UtcNow, useLiveClock: true);
+                }
                 return BuildSnapshotLocked(
                     active: true,
                     routeKind: _routeKind,
@@ -197,6 +205,7 @@ public sealed class GenerationSpeedTracker
         }
 
         var applied = false;
+        var hasServerRate = false;
         if (TryReadInt(timings["predicted_n"], out var predictedN) && predictedN > 0)
         {
             completionTokens = Math.Max(completionTokens, predictedN);
@@ -205,20 +214,16 @@ public sealed class GenerationSpeedTracker
 
         if (TryReadDouble(timings["predicted_per_second"], out var predictedPerSecond) && predictedPerSecond > 0)
         {
-            // The predicted rate is calculated by llama-server over a small window (often just
-            // the last few tokens), so it can spike to 2000+ tok/s when a burst of tokens
-            // arrives quickly. The live rate (completionTokens / elapsed) is a cumulative
-            // average and is more stable. Only use the predicted rate if the live rate is
-            // not yet available (i.e., still 0). Once the live rate is established, it takes
-            // precedence over the predicted rate to avoid mid-stream spikes.
-            if (tokensPerSecond <= 0)
-            {
-                tokensPerSecond = predictedPerSecond;
-            }
+            // The server-reported predicted_per_second is the cumulative average over the entire
+            // decode phase, calculated by the server's own tokenizer. This is more accurate and
+            // consistent than FluxMux's end-to-end measurement (which includes network/proxy overhead).
+            // Always prefer the server-reported rate when available.
+            tokensPerSecond = predictedPerSecond;
             applied = true;
+            hasServerRate = true;
         }
 
-        return applied;
+        return hasServerRate;
     }
 
     public static bool TryApplyUsage(JsonObject root, ref int completionTokens)
@@ -321,10 +326,19 @@ public sealed class GenerationSpeedTracker
             var liveRate = _liveTokensPerSecond;
             var completionTokens = _completionTokens;
             var previousCompletionTokens = _completionTokens;
-            _ = TryApplyTimings(root, ref completionTokens, ref liveRate);
+            var serverReportedRate = TryApplyTimings(root, ref completionTokens, ref liveRate);
             _ = TryApplyUsage(root, ref completionTokens);
             _completionTokens = completionTokens;
-            if (liveRate > 0)
+
+            if (serverReportedRate)
+            {
+                // The server-reported predicted_per_second is the ground truth — use it directly.
+                // Do NOT recalculate with FluxMux's end-to-end measurement, which includes
+                // network/proxy overhead and produces inflated values.
+                _liveTokensPerSecond = liveRate;
+                _serverReportedRate = liveRate;
+            }
+            else if (liveRate > 0)
             {
                 _liveTokensPerSecond = liveRate;
             }
@@ -338,7 +352,10 @@ public sealed class GenerationSpeedTracker
             // Basalt models with a different tokenizer density). If the accurate count differs
             // from the estimated count by more than 20%, recalculate the live rate using the
             // accurate count so the graph doesn't show a discontinuity.
-            if (completionTokens > 0 && previousCompletionTokens > 0
+            // BUT: if we have a server-reported rate, don't override it — the server's rate
+            // already accounts for the accurate token count.
+            if (!_serverReportedRate.HasValue
+                && completionTokens > 0 && previousCompletionTokens > 0
                 && Math.Abs(completionTokens - previousCompletionTokens) > previousCompletionTokens * 0.2)
             {
                 RecalculateLiveRateLocked(now, useLiveClock: false);
@@ -349,7 +366,14 @@ public sealed class GenerationSpeedTracker
     private void FinalizeGenerationLocked()
     {
         var now = DateTimeOffset.UtcNow;
-        RecalculateLiveRateLocked(now, useLiveClock: false);
+
+        // If the server reported a predicted_per_second, use it directly — don't recalculate
+        // with FluxMux's end-to-end measurement, which includes network/proxy overhead.
+        if (!_serverReportedRate.HasValue)
+        {
+            RecalculateLiveRateLocked(now, useLiveClock: false);
+        }
+
         if (_liveTokensPerSecond > 0)
         {
             _lastTokensPerSecond = _liveTokensPerSecond;

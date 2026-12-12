@@ -121,7 +121,9 @@ public sealed class AutoCompactModeNoneTests
         bool compactOn)
     {
         // measuredPromptTokens is null: these tests exercise the estimate-based path.
-        return (bool)TryApplyForwardCompact.Invoke(host, new object[] { payload, state, compactOn, null, false })!;
+        // The method signature is: TryApplyForwardCompact(payload, state, compactOn, 
+        //   measuredPromptTokens, forceCompact, measuredFromAccurateEndpoint)
+        return (bool)TryApplyForwardCompact.Invoke(host, new object[] { payload, state, compactOn, null, false, true })!;
     }
 
     [Fact]
@@ -148,6 +150,9 @@ public sealed class AutoCompactModeNoneTests
             ("none", 0.80, 6, 8, 2000));
 
         var (state, payload) = BuildOverflowingState();
+        // Set context low enough that the ~2093-token payload exceeds 95% of it.
+        // With context=2000, 95% threshold = 1900 tokens, and 2093 > 1900.
+        state["local_context"] = "2000";
         var result = InvokeTryApplyForwardCompact(host, payload, state, compactOn: true);
 
         Assert.True(result, "A turn over 95% of the Context must be shortened so it runs, even when the Client app controls context compaction.");
@@ -165,6 +170,9 @@ public sealed class AutoCompactModeNoneTests
             "An unresolvable profile is treated like 'the Client app': no Port-rules compaction below the last-resort line.");
 
         var (overState, overPayload) = BuildOverflowingState();
+        // Set context low enough that the ~2093-token payload exceeds 95% of it.
+        // With context=2000, 95% threshold = 1900 tokens, and 2093 > 1900.
+        overState["local_context"] = "2000";
         Assert.True(InvokeTryApplyForwardCompact(host, overPayload, overState, compactOn: true),
             "Above the last-resort line it is still shortened so the turn runs.");
     }
@@ -177,6 +185,9 @@ public sealed class AutoCompactModeNoneTests
             ("port-rules", 0.80, 6, 8, 2000));
 
         var (state, payload) = BuildOverflowingState();
+        // Set context low enough that the ~2093-token payload exceeds 80% of it.
+        // With context=2500, 80% threshold = 2000 tokens, and 2093 > 2000.
+        state["local_context"] = "2500";
         var result = InvokeTryApplyForwardCompact(host, payload, state, compactOn: true);
 
         Assert.True(result, "Port-rules mode should still apply the Port-rules compaction fallback when the prompt overflows.");
@@ -190,6 +201,10 @@ public sealed class AutoCompactModeNoneTests
             ("per-profile", 0.60, 6, 8, 2000));
 
         var (state, payload) = BuildOverflowingState();
+        // Set context low enough that the ~2093-token payload exceeds 60% of it.
+        // With context=3000, 60% threshold = 1800 tokens, and 2093 > 1800.
+        state["local_context"] = "3000";
+        
         var result = InvokeTryApplyForwardCompact(host, payload, state, compactOn: true);
 
         Assert.True(result, "Per-profile mode should compact when the prompt exceeds the trigger threshold.");

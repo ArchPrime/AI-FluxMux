@@ -83,7 +83,8 @@ public static class LocalPrioritySettingsCalculator
         string yarnMaxContext = "Auto",
         long? effectiveKvBytesPerToken = null,
         string? kvCacheChoice = null,
-        bool useYarn = true)
+        bool useYarn = true,
+        string? currentDraftNMax = null)
     {
         int Rank(string name)
         {
@@ -388,6 +389,50 @@ public static class LocalPrioritySettingsCalculator
             tunedReasoningPreserve = "Disabled";
         }
 
+        // MTP draft length: when Speed is the top priority and the spec type is a draft- type,
+        // use a longer draft (4) to maximize speculative acceptance. But only if:
+        // 1. The context wasn't already shrunk by FitToLearnedCompute (which means VRAM is tight).
+        // 2. The current draft-max is "Auto" or unset (meaning it hasn't been tuned by AutoTune yet).
+        // If AutoTune has already found a better value, respect it.
+        var tunedDraftNMax = "Auto";
+        if (speed == 0 && spec.StartsWith("draft-", StringComparison.OrdinalIgnoreCase))
+        {
+            // If FitToLearnedCompute already shrank the context, VRAM is tight — don't add more.
+            var contextWasShrunk = int.TryParse(ctx, NumberStyles.Integer, CultureInfo.InvariantCulture, out var finalCtx)
+                && int.TryParse(wizardContext.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var wizardCtx)
+                && finalCtx < wizardCtx;
+
+            // If the current draft-max is already set to a specific value (not "Auto"), respect it.
+            // AutoTune may have found a better value for this machine.
+            var currentIsTuned = !string.IsNullOrWhiteSpace(currentDraftNMax)
+                && !currentDraftNMax.Equals("Auto", StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(currentDraftNMax, NumberStyles.Integer, CultureInfo.InvariantCulture, out var currentDraft)
+                && currentDraft > 0;
+
+            tunedDraftNMax = (contextWasShrunk || currentIsTuned) ? "Auto" : "4";
+        }
+
+        // MoE expert offload: when the model is MoE and VRAM is tight, offload some experts to CPU
+        // to free VRAM for context. This is llama-server only (--n-cpu-moe); Basalt manages experts
+        // via mmap-experts and expert-cache instead.
+        var tunedNCpuMoE = "0";
+        if (advice.IsMoE && !advice.BasaltEngine)
+        {
+            // Check if VRAM is tight: context was shrunk, or the model file is large relative to VRAM.
+            var contextWasShrunk = int.TryParse(ctx, NumberStyles.Integer, CultureInfo.InvariantCulture, out var finalCtx2)
+                && int.TryParse(wizardContext.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var wizardCtx2)
+                && finalCtx2 < wizardCtx2;
+            var modelIsLarge = advice.ModelFileGb > advice.GpuTotalGb * 0.7; // Model takes >70% of VRAM
+
+            if (contextWasShrunk || modelIsLarge)
+            {
+                // Offload a fraction of experts to CPU. For a model with N experts, offload ~25% to free VRAM.
+                // Round to a reasonable value (1, 2, 4, 8, etc.).
+                var expertsToOffload = Math.Max(1, advice.ExpertCount / 4);
+                tunedNCpuMoE = expertsToOffload.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+
         return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["OverrideContext"] = ctx,
@@ -406,6 +451,8 @@ public static class LocalPrioritySettingsCalculator
             ["LocalBatchSize"] = batch,
             ["LocalUbatchSize"] = ubatch,
             ["LocalSpecType"] = spec,
+            ["LocalSpecDraftNMax"] = tunedDraftNMax,
+            ["LocalNCpuMoE"] = tunedNCpuMoE,
             ["LocalCacheReuse"] = tunedCacheReuse,
             ["LocalCacheRam"] = cacheRam,
             ["LocalFit"] = fit,

@@ -160,6 +160,13 @@ public static class LocalRequestOverlayRouting
             imageCount = 1;
         }
 
+        // Count tool definitions (Cline sends these, and they can be quite large).
+        // The tools are in payload["tools"] as an array of tool definition objects.
+        if (payload["tools"] is JsonArray tools)
+        {
+            CollectTextAndImages(tools, ref textChars, ref imageCount);
+        }
+
         var per = Math.Max(1, charsPerToken);
         return Math.Max(0, textChars / per) + (imageCount * ImagePromptTokens);
     }

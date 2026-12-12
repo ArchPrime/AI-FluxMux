@@ -562,7 +562,16 @@ namespace FluxMux.Avalonia.Services
 					"and select it.");
 			}
 
-			string kv = NormalizeKv(ReadString(profile, "LocalKvCacheTypeK"), ReadBasaltArchitecture(modelPath));
+			// KV cache: prefer the per-profile BasaltKvCache (int8/fp8/bf16) so AutoTune can trial
+		// it independently of the llama-server KV type. Fall back to LocalKvCacheTypeK (the
+		// shared llama-server field) when BasaltKvCache is unset, preserving the old behaviour.
+		// NormalizeKv maps the raw value to a Basalt-valid type for this model's architecture.
+		string kvRaw = ReadString(profile, "BasaltKvCache");
+		if (string.IsNullOrWhiteSpace(kvRaw))
+		{
+			kvRaw = ReadString(profile, "LocalKvCacheTypeK");
+		}
+		string kv = NormalizeKv(kvRaw, ReadBasaltArchitecture(modelPath));
 			string gpu = ReadString(profile, "LocalMainGpu");
 			if (string.IsNullOrWhiteSpace(gpu) || gpu.Equals("Auto", StringComparison.OrdinalIgnoreCase))
 			{
@@ -584,7 +593,24 @@ namespace FluxMux.Avalonia.Services
 			bool mmapExperts = ReadBool(profile, "BasaltMmapExperts", fallback: false);
 			string expertProfilePath = ReadString(profile, "BasaltExpertProfilePath");
 			int maxContext = ReadInt(profile, "OverrideContext", fallback: 262144);
-			bool specOn = ReadBool(profile, "BasaltSpec", fallback: true);
+			// DSpark speculation: the speculative dropdown (LocalVariantSpecType) is the single
+			// source of truth. "Disabled" turns it off (--spec 1); "Auto" (or anything else)
+			// leaves it on. The legacy BasaltSpec bool is honoured as a fallback when the
+			// dropdown value is unset, so older profiles keep working.
+			string specType = ReadString(profile, "LocalVariantSpecType");
+			bool specOn;
+			if (string.Equals(specType, "Disabled", StringComparison.OrdinalIgnoreCase))
+			{
+				specOn = false;
+			}
+			else if (string.IsNullOrWhiteSpace(specType))
+			{
+				specOn = ReadBool(profile, "BasaltSpec", fallback: true);
+			}
+			else
+			{
+				specOn = true;
+			}
 			// max-running: the most requests that run at once. The engine's default is the
 			// model's maximum (often 64), which reserves a full-context KV slot for each —
 			// on a large-context MoE model that eats the VRAM the expert cache needs and

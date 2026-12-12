@@ -22,6 +22,10 @@ public sealed class UpdaterForm : Form
     private string _action = "Close";
     private Action? _actionCallback;
     private bool _finished;
+    // When true, Finish() only records the result without enabling the action button. Used by
+    // the batch updater so each component's step does not pop the "Restart AI-FluxMux" button
+    // after the first step — the button appears only once, when the whole batch is done.
+    private bool _suppressFinish;
 
     // Throttle progress UI updates to reduce flicker during fast downloads.
     private readonly System.Windows.Forms.Timer _progressTimer;
@@ -31,6 +35,19 @@ public sealed class UpdaterForm : Form
 
     /// <summary>True once <see cref="Finish"/> has been called (the form is no longer in progress).</summary>
     public bool IsFinished => _finished;
+
+    /// <summary>
+    /// When true, <see cref="Finish"/> records the result but does not enable the action button.
+    /// The batch updater sets this before running each component step so the "Restart AI-FluxMux"
+    /// button does not appear after the first step; it clears this and calls Finish once, after
+    /// all steps complete, so the button appears exactly once at the end.
+    /// </summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool SuppressFinish
+    {
+        get => _suppressFinish;
+        set => _suppressFinish = value;
+    }
 
     public UpdaterForm(string title)
     {
@@ -99,12 +116,13 @@ public sealed class UpdaterForm : Form
             BorderStyle = BorderStyle.None,
             Font = new Font("Segoe UI", 9F, FontStyle.Regular),
             ForeColor = SystemColors.GrayText,
-            Height = 120,
+            MinimumSize = new Size(0, 120),
             Margin = new Padding(0, 0, 0, 0)
         };
-        // Anchor the detail box to all four sides so it grows with the form when the user
-        // resizes the dialog (to see update errors that would otherwise scroll out of sight).
-        _detailBox.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+        // The detail box is docked to FILL the form's middle region (between the top content
+        // and the bottom button panel) so it grows with the dialog when the user resizes it —
+        // letting them see update errors that would otherwise scroll out of sight. It is NOT
+        // placed inside the auto-sized TableLayoutPanel (which would trap it at a fixed size).
 
         _actionButton = new Button
         {
@@ -152,9 +170,6 @@ public sealed class UpdaterForm : Form
         _titleLabel.Anchor = AnchorStyles.None;
         _statusLabel.MaximumSize = new Size(contentWidth, 0);
         _statusLabel.Anchor = AnchorStyles.None;
-        _detailBox.Width = contentWidth;
-        // Note: _detailBox.Anchor is set to Top|Bottom|Left|Right above (so it grows with the
-        // form when resized). Do NOT override it here with AnchorStyles.None.
 
         // Stack content top-to-bottom in a TableLayoutPanel with a single column.
         // Each control is Dock=Fill with HorizontalAlignment=Center, so the layout
@@ -179,7 +194,7 @@ public sealed class UpdaterForm : Form
         var content = new TableLayoutPanel
         {
             ColumnCount = 1,
-            RowCount = 5,
+            RowCount = 4,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowOnly,
             Dock = DockStyle.None,
@@ -190,7 +205,6 @@ public sealed class UpdaterForm : Form
             // Each row sizes to its content.
             RowStyles =
             {
-                new RowStyle(SizeType.AutoSize),
                 new RowStyle(SizeType.AutoSize),
                 new RowStyle(SizeType.AutoSize),
                 new RowStyle(SizeType.AutoSize),
@@ -222,7 +236,6 @@ public sealed class UpdaterForm : Form
         AddCentered(_statusLabel, 1);
         AddCentered(_progressBar, 2);
         AddCentered(_progressLabel, 3);
-        AddCentered(_detailBox, 4);
 
         // Center the action button horizontally in the button panel instead of
         // right-aligning it. The button is repositioned on layout so it stays
@@ -244,9 +257,15 @@ public sealed class UpdaterForm : Form
             _actionButton.Top = 0;
         };
 
+        // Dock order matters: the bottom button panel and the top content wrapper are docked
+        // first, then the detail box is docked to FILL the remaining middle region. Because it
+        // fills the leftover space, it grows and shrinks with the dialog as the user resizes it.
         Controls.Add(buttonPanel);
         contentWrapper.Controls.Add(content);
         Controls.Add(contentWrapper);
+        _detailBox.Dock = DockStyle.Fill;
+        _detailBox.Padding = new Padding(sidePad, 0, sidePad, 0);
+        Controls.Add(_detailBox);
 
         // Let the form size to its content once the controls have measured.
         // Use GrowOnly so the form never shrinks below the width established by
@@ -382,6 +401,15 @@ public sealed class UpdaterForm : Form
         {
             _action = "Close";
             _actionCallback = Close;
+        }
+
+        // Batch mode: record the result but do not enable the button yet. The batch caller
+        // clears SuppressFinish and calls Finish again once all steps are done, so the
+        // "Restart AI-FluxMux" button appears exactly once, at the end of the batch.
+        if (_suppressFinish)
+        {
+            _finished = false; // allow the batch's final Finish call to run
+            return;
         }
 
         _actionButton.Text = _action;

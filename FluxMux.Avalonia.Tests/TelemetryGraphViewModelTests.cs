@@ -563,12 +563,12 @@ public sealed class TelemetryGraphViewModelTests
     public void RefreshAfterTrim_rederives_bounds_from_remaining_points()
     {
         var vm = new TelemetryGraphViewModel();
-        vm.SetSeries("test", "Turn", "tok/s");
+        vm.SetSeries("test", "Step", "tok/s");
 
         // Add points across a wide X range; the bounds should span all of them.
         for (var i = 1; i <= 25; i++)
         {
-            vm.AddPoint(i, i * 10.0, label: $"turn {i}");
+            vm.AddPoint(i, i * 10.0, label: $"Step {i}");
         }
 
         Assert.Equal(25, vm.Points.Count);
@@ -583,7 +583,7 @@ public sealed class TelemetryGraphViewModelTests
         vm.RefreshAfterTrim();
 
         // After the trim the graph still renders (HasPoints) and the remaining points are the
-        // newer ones (turns 6..25). The polyline must have been rebuilt from the survivors.
+        // newer ones (Steps 6..25). The polyline must have been rebuilt from the survivors.
         Assert.True(vm.HasPoints);
         Assert.Equal(6.0, vm.Points[0].X);
         Assert.Equal(25.0, vm.Points[^1].X);
@@ -594,8 +594,8 @@ public sealed class TelemetryGraphViewModelTests
     public void RefreshAfterTrim_with_no_points_clears_the_graph()
     {
         var vm = new TelemetryGraphViewModel();
-        vm.SetSeries("test", "Turn", "tok/s");
-        vm.AddPoint(1, 12.0, label: "turn 1");
+        vm.SetSeries("test", "Step", "tok/s");
+        vm.AddPoint(1, 12.0, label: "step 1");
 
         vm.Points.Clear();
         vm.RefreshAfterTrim();
@@ -609,20 +609,20 @@ public sealed class TelemetryGraphViewModelTests
     {
         // Regression: bar-value labels were positioned at the axis tick X (XAxisPos1-6, evenly
         // spaced 0/20/40/60/80/100%), but the bars sit at the actual data-point X. In the
-        // per-turn view (turn indices 1..N, no fixed axis range) that offset the value labels
+        // per-Step view (Step indices 1..N, no fixed axis range) that offset the value labels
         // from the bars. BarValueX1-6 must equal each bar's center so the code-behind centers
         // each label on its own bar.
         var vm = new TelemetryGraphViewModel();
-        vm.SetSeries("test", "Turn", "tok/s");
-        // Three turns at X = 1, 2, 3 (no fixed axis range, so the data range is [1,3]).
-        vm.AddPoint(1, 10.0, label: "turn 1");
-        vm.AddPoint(2, 20.0, label: "turn 2");
-        vm.AddPoint(3, 30.0, label: "turn 3");
+        vm.SetSeries("test", "Step", "tok/s");
+        // Three Steps at X = 1, 2, 3 (no fixed axis range, so the data range is [1,3]).
+        vm.AddPoint(1, 10.0, label: "step 1");
+        vm.AddPoint(2, 20.0, label: "step 2");
+        vm.AddPoint(3, 30.0, label: "step 3");
 
         // The bars are centered on the normalized X of each point. With data range [1,3]:
-        //   turn 1 -> (1-1)/(3-1)*100 = 0
-        //   turn 2 -> (2-1)/(3-1)*100 = 50
-        //   turn 3 -> (3-1)/(3-1)*100 = 100
+        //   step 1 -> (1-1)/(3-1)*100 = 0
+        //   step 2 -> (2-1)/(3-1)*100 = 50
+        //   step 3 -> (3-1)/(3-1)*100 = 100
         Assert.Equal(0.0, vm.BarValueX1, 3);
         Assert.Equal(50.0, vm.BarValueX2, 3);
         Assert.Equal(100.0, vm.BarValueX3, 3);
@@ -633,8 +633,8 @@ public sealed class TelemetryGraphViewModelTests
         // they diverge: a single point at X=1 with data range [1,1] (zero width) centers at 50,
         // while the axis tick 1 would be at 0.
         var vm2 = new TelemetryGraphViewModel();
-        vm2.SetSeries("test", "Turn", "tok/s");
-        vm2.AddPoint(5, 42.0, label: "turn 5");
+        vm2.SetSeries("test", "Step", "tok/s");
+        vm2.AddPoint(5, 42.0, label: "step 5");
         // Single point: data range [5,5], zero width -> centered at 50.
         Assert.Equal(50.0, vm2.BarValueX1, 3);
         // The axis tick 1 (XAxisPos1) is at 0, not 50 — proving BarValueX is the bar center,
@@ -646,22 +646,22 @@ public sealed class TelemetryGraphViewModelTests
     [Fact]
     public void XAxisLabels_collection_is_populated_without_a_fixed_axis_range()
     {
-        // Regression: the no-axis-range fallback (used by the per-turn view) set the
+        // Regression: the no-axis-range fallback (used by the per-Step view) set the
         // XAxisLabel1-6 PROPERTIES but never populated the XAxisLabels COLLECTION that the
-        // code-behind's PositionAxisLabelSet actually reads. Result: the per-turn view showed
+        // code-behind's PositionAxisLabelSet actually reads. Result: the per-Step view showed
         // no X-axis scale at all. The collection must be populated so the labels render.
         var vm = new TelemetryGraphViewModel();
-        vm.SetSeries("test", "Turn", "tok/s");
-        vm.AddPoint(1, 10.0, label: "turn 1");
-        vm.AddPoint(2, 20.0, label: "turn 2");
-        vm.AddPoint(3, 30.0, label: "turn 3");
+        vm.SetSeries("test", "Step", "tok/s");
+        vm.AddPoint(1, 10.0, label: "step 1");
+        vm.AddPoint(2, 20.0, label: "step 2");
+        vm.AddPoint(3, 30.0, label: "step 3");
 
         // No SetAxisRange call -> data-range fallback. The collection must now hold 6 labels.
         Assert.Equal(6, vm.XAxisLabels.Count);
         // Positions are evenly spaced 0/20/40/60/80/100.
         Assert.Equal(0.0, vm.XAxisLabels[0].Position, 3);
         Assert.Equal(100.0, vm.XAxisLabels[5].Position, 3);
-        // Text reflects the actual X values (turn indices 1..3): "1", "1.4", "1.8", "2.2", "2.6", "3".
+        // Text reflects the actual X values (Step indices 1..3): "1", "1.4", "1.8", "2.2", "2.6", "3".
         Assert.Equal("1", vm.XAxisLabels[0].Text);
         Assert.Equal("3", vm.XAxisLabels[5].Text);
         // Every label has non-empty text (none hidden).
@@ -671,60 +671,60 @@ public sealed class TelemetryGraphViewModelTests
     [Fact]
     public void ScrollMode_newest_bar_starts_at_right_edge_and_slides_left()
     {
-        // Scroll mode (live per-turn view): the newest bar sits at the right edge (X=100) when
+        // Scroll mode (live per-Step view): the newest bar sits at the right edge (X=100) when
         // the scroll offset is 0, and slides left by one slot as the offset advances to 1. Bars
         // are spaced 100/window units apart. Verify the sliding-window X formula.
         var vm = new TelemetryGraphViewModel();
-        vm.SetSeries("test", "Turn", "tok/s");
+        vm.SetSeries("test", "Step", "tok/s");
         vm.BeginScrollMode(windowSize: 6);
-        // Three turns at indices 1, 2, 3. The newest is 3.
-        vm.AddPoint(1, 10.0, label: "turn 1");
-        vm.AddPoint(2, 20.0, label: "turn 2");
-        vm.AddPoint(3, 30.0, label: "turn 3");
+        // Three Steps at indices 1, 2, 3. The newest is 3.
+        vm.AddPoint(1, 10.0, label: "step 1");
+        vm.AddPoint(2, 20.0, label: "step 2");
+        vm.AddPoint(3, 30.0, label: "step 3");
 
-        // At offset 0 (the default after BeginScrollMode), the newest bar (turn 3) is at X=103.5
+        // At offset 0 (the default after BeginScrollMode), the newest bar (step 3) is at X=103.5
         // (100 + 3.5 offset for half bar width). slot = 100/6 = 16.667.
-        //   turn 3 -> 100 - (3-3+0)*slot + 3.5 = 103.5
-        //   turn 2 -> 100 - (3-2+0)*slot + 3.5 = 86.833
-        //   turn 1 -> 100 - (3-1+0)*slot + 3.5 = 70.167
+        //   step 3 -> 100 - (3-3+0)*slot + 3.5 = 103.5
+        //   step 2 -> 100 - (3-2+0)*slot + 3.5 = 86.833
+        //   step 1 -> 100 - (3-1+0)*slot + 3.5 = 70.167
         var slot = 100.0 / 6.0;
         var offset = 3.5; // half bar width offset
-        Assert.Equal(100.0 + offset, vm.BarValueX3, 2); // newest (turn 3) at the right edge + offset
-        Assert.Equal(100.0 - slot + offset, vm.BarValueX2, 2); // turn 2 one slot left
-        Assert.Equal(100.0 - 2 * slot + offset, vm.BarValueX1, 2); // turn 1 two slots left
+        Assert.Equal(100.0 + offset, vm.BarValueX3, 2); // newest (step 3) at the right edge + offset
+        Assert.Equal(100.0 - slot + offset, vm.BarValueX2, 2); // step 2 one slot left
+        Assert.Equal(100.0 - 2 * slot + offset, vm.BarValueX1, 2); // step 1 two slots left
 
         // Advance the scroll to offset 1: every bar slides left by one slot.
         vm.ScrollTo(1.0);
-        Assert.Equal(100.0 - slot + offset, vm.BarValueX3, 2); // turn 3 now one slot left of the edge
+        Assert.Equal(100.0 - slot + offset, vm.BarValueX3, 2); // step 3 now one slot left of the edge
         Assert.Equal(100.0 - 2 * slot + offset, vm.BarValueX2, 2);
-        Assert.Equal(100.0 - 3 * slot + offset, vm.BarValueX1, 2); // turn 1 three slots left
+        Assert.Equal(100.0 - 3 * slot + offset, vm.BarValueX1, 2); // step 1 three slots left
     }
 
     [Fact]
-    public void ScrollMode_x_axis_labels_show_turn_numbers_at_bar_positions()
+    public void ScrollMode_x_axis_labels_show_Step_numbers_at_bar_positions()
     {
-        // In scroll mode the X-axis shows the TURN NUMBER of each visible bar, positioned at the
+        // In scroll mode the X-axis shows the Step NUMBER of each visible bar, positioned at the
         // same screen-X as the bar so each number scrolls beneath its own bar. Verify the labels
-        // match the bars' X positions and carry the correct turn numbers.
+        // match the bars' X positions and carry the correct Step numbers.
         var vm = new TelemetryGraphViewModel();
-        vm.SetSeries("test", "Turn", "tok/s");
+        vm.SetSeries("test", "Step", "tok/s");
         vm.BeginScrollMode(windowSize: 6);
-        vm.AddPoint(4, 10.0, label: "turn 4");
-        vm.AddPoint(5, 20.0, label: "turn 5");
-        vm.AddPoint(6, 30.0, label: "turn 6");
+        vm.AddPoint(4, 10.0, label: "step 4");
+        vm.AddPoint(5, 20.0, label: "step 5");
+        vm.AddPoint(6, 30.0, label: "step 6");
 
-        // Three visible turns (4, 5, 6). The labels should be ordered left-to-right (oldest to
+        // Three visible Steps (4, 5, 6). The labels should be ordered left-to-right (oldest to
         // newest): "4", "5", "6", each at the matching bar's X.
         Assert.Equal(3, vm.XAxisLabels.Count);
         Assert.Equal("4", vm.XAxisLabels[0].Text);
         Assert.Equal("5", vm.XAxisLabels[1].Text);
         Assert.Equal("6", vm.XAxisLabels[2].Text);
 
-        // The newest bar (turn 6) is at X=103.5 (100 + 3.5 offset) at offset 0; its label matches.
+        // The newest bar (step 6) is at X=103.5 (100 + 3.5 offset) at offset 0; its label matches.
         var offset = 3.5; // half bar width offset
         Assert.Equal(100.0 + offset, vm.BarValueX3, 2);
         Assert.Equal(100.0 + offset, vm.XAxisLabels[2].Position, 2);
-        // The oldest visible (turn 4) is two slots left; its label matches its bar.
+        // The oldest visible (step 4) is two slots left; its label matches its bar.
         var slot = 100.0 / 6.0;
         Assert.Equal(100.0 - 2 * slot + offset, vm.BarValueX1, 2);
         Assert.Equal(100.0 - 2 * slot + offset, vm.XAxisLabels[0].Position, 2);
@@ -760,9 +760,9 @@ public sealed class TelemetryGraphViewModelTests
         // After a scroll-mode session, EndScrollMode (called when the stress test takes over)
         // disables the sliding window so the fixed axis range is used again.
         var vm = new TelemetryGraphViewModel();
-        vm.SetSeries("test", "Turn", "tok/s");
+        vm.SetSeries("test", "Step", "tok/s");
         vm.BeginScrollMode(windowSize: 6);
-        vm.AddPoint(1, 10.0, label: "turn 1");
+        vm.AddPoint(1, 10.0, label: "step 1");
         Assert.True(vm.IsScrollMode);
 
         // Switch to a fixed axis range (as the stress test does) and exit scroll mode.
@@ -773,5 +773,30 @@ public sealed class TelemetryGraphViewModelTests
         Assert.False(vm.IsScrollMode);
         // With the fixed range [0,110], the bar at X=50 normalizes to 50/110*100 = 45.45.
         Assert.Equal(50.0 / 110.0 * 100.0, vm.BarValueX2, 2);
+    }
+    [Fact]
+    public void Step_series_has_no_phantom_zero_bars()
+    {
+        // Regression test for the phantom-gap bug: SharedTurnCounter only advances for real user
+        // steps, so a cancelled/failed step never gets a step number. The graph must plot only
+        // real steps with contiguous numbering — never invent zero-value "aborted" bars at step
+        // numbers that were never issued. (The old gap-filling logic did exactly that, producing
+        // 0 tok/s bars for steps that never existed.)
+        var vm = new TelemetryGraphViewModel();
+        vm.SetSeries("test", "Step", "tok/s");
+        vm.BeginScrollMode();
+
+        // Steps 1, 2, 3 complete. Step 4 is cancelled (counter does NOT advance).
+        // Step 5 completes — it is still step 4, because the counter never saw the cancellation.
+        vm.AddPoint(1, 100, "step 1: 100 tok/s");
+        vm.AddPoint(2, 150, "step 2: 150 tok/s");
+        vm.AddPoint(3, 200, "step 3: 200 tok/s");
+        vm.AddPoint(4, 250, "step 4: 250 tok/s");
+
+        Assert.Equal(4, vm.Points.Count);
+        Assert.Equal(new[] { 1, 2, 3, 4 }, vm.Points.Select(p => (int)p.X).ToArray());
+        // No zero-value bars anywhere: every plotted step produced tokens.
+        Assert.All(vm.Points, p => Assert.True(p.Y > 0));
+        Assert.DoesNotContain("aborted", string.Join(" ", vm.Points.Select(p => p.Label)));
     }
 }

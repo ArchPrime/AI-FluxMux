@@ -14,7 +14,7 @@
             Background="{DynamicResource FluxCardBackground}"
             BorderBrush="{DynamicResource FluxCardBorder}"
             BorderThickness="1">
-        <StackPanel Spacing="10" HorizontalAlignment="Center">
+        <StackPanel Spacing="14" Margin="0,4,0,0">
             <TextBlock x:Name="HeadingText"
                        FontSize="{DynamicResource FluxFontSizeTitle}"
                        FontWeight="SemiBold"
@@ -28,25 +28,49 @@
                        TextAlignment="Center"
                        HorizontalAlignment="Center"
                        Foreground="{DynamicResource FluxHeadingForeground}" />
-            <WrapPanel HorizontalAlignment="Center">
-                <Button x:Name="SmallerContextButton"
-                        Margin="0,0,8,0"
-                        Click="SmallerContext_Click" />
-                <Button x:Name="RetryButton"
-                        Margin="0,0,8,0"
-                        Click="Retry_Click" />
-                <Button x:Name="SmallerModelButton"
-                        Margin="0,0,8,0"
-                        Click="SmallerModel_Click" />
-                <Button x:Name="StopButton"
-                        Margin="0,0,8,0"
-                        IsVisible="False"
-                        Click="Stop_Click" />
-                <Button x:Name="WaitLongerButton"
-                        Margin="0,0,8,0"
-                        IsVisible="False"
-                        Click="WaitLonger_Click" />
-            </WrapPanel>
+
+            <!-- Escalation stack: a vertical list grouped into three tiers, ordered from the
+                 gentlest recovery to the most aggressive. Each tier header and button is shown
+                 only when relevant to the failure kind (see Configure in the code-behind). -->
+
+            <!-- Tier 1 — Try these first -->
+            <TextBlock x:Name="Tier1Header"
+                       FontSize="{DynamicResource FluxFontSizeBody}"
+                       FontWeight="SemiBold"
+                       Margin="0,4,0,0"
+                       Foreground="{DynamicResource FluxHeadingForeground}"
+                       Text="Try these first" />
+            <StackPanel Spacing="8">
+                <Button x:Name="RetryButton" HorizontalAlignment="Stretch" Click="Retry_Click">Retry as-is</Button>
+                <Button x:Name="WaitLongerButton" HorizontalAlignment="Stretch" IsVisible="False" Click="WaitLonger_Click">Wait longer</Button>
+                <Button x:Name="SmallerContextButton" HorizontalAlignment="Stretch" Click="SmallerContext_Click">Use a smaller context</Button>
+            </StackPanel>
+
+            <!-- Tier 2 — If that doesn't work -->
+            <TextBlock x:Name="Tier2Header"
+                       FontSize="{DynamicResource FluxFontSizeBody}"
+                       FontWeight="SemiBold"
+                       Margin="0,4,0,0"
+                       Foreground="{DynamicResource FluxHeadingForeground}"
+                       Text="If that doesn't work" />
+            <StackPanel Spacing="8">
+                <Button x:Name="SmallerModelButton" HorizontalAlignment="Stretch" Click="SmallerModel_Click">Pick a smaller model</Button>
+                <Button x:Name="OpenLogsButton" HorizontalAlignment="Stretch" Click="OpenLogs_Click">Open logs</Button>
+            </StackPanel>
+
+            <!-- Tier 3 — Last resort -->
+            <TextBlock x:Name="Tier3Header"
+                       FontSize="{DynamicResource FluxFontSizeBody}"
+                       FontWeight="SemiBold"
+                       Margin="0,4,0,0"
+                       Foreground="{DynamicResource FluxHeadingForeground}"
+                       Text="Last resort" />
+            <StackPanel Spacing="8">
+                <Button x:Name="StopButton" HorizontalAlignment="Stretch" IsVisible="False" Click="Stop_Click">Stop and clean up</Button>
+                <Button x:Name="ForceStopButton" HorizontalAlignment="Stretch" Click="ForceStop_Click">Force stop</Button>
+                <Button x:Name="FreePortButton" HorizontalAlignment="Stretch" IsVisible="False" Click="FreePort_Click">Free the port</Button>
+                <Button x:Name="ResetStateButton" HorizontalAlignment="Stretch" Click="ResetState_Click">Reset server state</Button>
+            </StackPanel>
         </StackPanel>
     </Border>
 </Window>

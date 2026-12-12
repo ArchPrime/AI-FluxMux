@@ -277,6 +277,12 @@ public partial class MainViewModel : ViewModelBase
     // Cancellation source for the on-demand context-fill stress test. Set while the test
     // is running so the "Cancel stress test" button can stop it early.
     private CancellationTokenSource? _stressTestCts;
+    // Cancellation source for the AutoTune (measured hardware tune). Set while the tune is
+    // running so "press any key to abort" can stop it early.
+    private CancellationTokenSource? _autoTuneCts;
+    // Cancellation source for the live-switch benchmark. Set while the benchmark is running
+    // so "press any key to abort" can stop it early.
+    private CancellationTokenSource? _benchmarkCts;
     // Set to true when the countdown is stopped, so the background task can't write a
     // stale frame after the stop is posted (the task may be mid-iteration when the stop
     // is dispatched to the UI thread). Checked before each write to the countdown text.
@@ -736,6 +742,15 @@ public partial class MainViewModel : ViewModelBase
                 StopGenerationTimer();
                 StopPrefillTimer();
                 ResetPrefillIndicatorToIdle();
+            });
+        };
+        _runtimeService.CancelledStepNotice += stepNumber =>
+        {
+            SafeUiInvoke(() =>
+            {
+                // A step was cancelled before the counter incremented. Plot a "cancelled" marker
+                // in the telemetry graph so the true sequence is shown: 38 → 39(cancelled) → 40.
+                PlotCancelledStep(stepNumber);
             });
         };
         _runtimeService.PrefillFirstByteNotice += elapsedMs =>
@@ -2869,6 +2884,10 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     public partial string LocalVariantSpecDraftNMax { get; set; } = "Auto";
 
+    /// <summary>Number of MoE experts to offload to CPU (--n-cpu-moe). 0 = all on GPU (default).</summary>
+    [ObservableProperty]
+    public partial string LocalVariantNCpuMoE { get; set; } = "0";
+
     /// <summary>Thinking-token cap (--reasoning-budget). 0 = no thinking; Unlimited = flag off.</summary>
     [ObservableProperty]
     public partial string LocalVariantReasoningBudget { get; set; } = "Unlimited";
@@ -2946,6 +2965,97 @@ public partial class MainViewModel : ViewModelBase
     public bool IsLocalVariantMaxRunningEnabled =>
         ServerTypeFlags.AppliesTo(LocalVariantMaxRunningAppliesTo, ParseCurrentServerType());
 
+    /// <summary>
+    /// DSpark drafter (Basalt only). On by default — this is what gives Basalt its speed boost.
+    /// Turning it off frees a little VRAM but drops generation speed significantly.
+    /// Per-profile so users can A/B test it for each model without affecting others.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool LocalVariantBasaltSpec { get; set; } = true;
+
+    /// <summary>
+    /// Basalt DSpark (Basalt only). For llama-server, use LocalVariantSpecType.
+    /// </summary>
+    public ServerType LocalVariantBasaltSpecAppliesTo => ServerType.Basalt;
+
+    /// <summary>
+    /// Whether the DSpark checkbox is enabled for the selected local model.
+    /// </summary>
+    public bool IsLocalVariantBasaltSpecEnabled =>
+        ServerTypeFlags.AppliesTo(LocalVariantBasaltSpecAppliesTo, ParseCurrentServerType());
+
+    /// <summary>
+    /// Basalt KV cache type (Basalt only). int8 is the default and usually fastest.
+    /// Per-profile so users can test different cache types for each model.
+    /// </summary>
+    [ObservableProperty]
+    public partial string LocalVariantBasaltKvCache { get; set; } = "int8";
+
+    /// <summary>
+    /// Basalt KV cache (Basalt only). For llama-server, use LocalKvCacheTypeK/V.
+    /// </summary>
+    public ServerType LocalVariantBasaltKvCacheAppliesTo => ServerType.Basalt;
+
+    /// <summary>
+    /// Whether the KV cache type dropdown is enabled for the selected local model.
+    /// </summary>
+    public bool IsLocalVariantBasaltKvCacheEnabled =>
+        ServerTypeFlags.AppliesTo(LocalVariantBasaltKvCacheAppliesTo, ParseCurrentServerType());
+
+    /// <summary>
+    /// Basalt resident experts (Basalt only). Leave OFF for normal use.
+    /// Per-profile so users can test it for specific models that need it.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool LocalVariantBasaltResidentExperts { get; set; } = false;
+
+    /// <summary>
+    /// Basalt resident experts (Basalt only).
+    /// </summary>
+    public ServerType LocalVariantBasaltResidentExpertsAppliesTo => ServerType.Basalt;
+
+    /// <summary>
+    /// Whether the Resident experts checkbox is enabled for the selected local model.
+    /// </summary>
+    public bool IsLocalVariantBasaltResidentExpertsEnabled =>
+        ServerTypeFlags.AppliesTo(LocalVariantBasaltResidentExpertsAppliesTo, ParseCurrentServerType());
+
+    /// <summary>
+    /// Basalt expert profile path (Basalt only). Only needed when Resident experts is ON.
+    /// Per-profile so each model can have its own expert profile.
+    /// </summary>
+    [ObservableProperty]
+    public partial string LocalVariantBasaltExpertProfilePath { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Basalt expert profile path (Basalt only).
+    /// </summary>
+    public ServerType LocalVariantBasaltExpertProfilePathAppliesTo => ServerType.Basalt;
+
+    /// <summary>
+    /// Whether the expert profile path is enabled for the selected local model.
+    /// </summary>
+    public bool IsLocalVariantBasaltExpertProfilePathEnabled =>
+        ServerTypeFlags.AppliesTo(LocalVariantBasaltExpertProfilePathAppliesTo, ParseCurrentServerType());
+
+    /// <summary>
+    /// Basalt vision (Basalt only). Enable dynamic vision (--vision dynamic).
+    /// Per-profile so users can test vision for specific models.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool LocalVariantBasaltVision { get; set; } = true;
+
+    /// <summary>
+    /// Basalt vision (Basalt only).
+    /// </summary>
+    public ServerType LocalVariantBasaltVisionAppliesTo => ServerType.Basalt;
+
+    /// <summary>
+    /// Whether the Vision checkbox is enabled for the selected local model.
+    /// </summary>
+    public bool IsLocalVariantBasaltVisionEnabled =>
+        ServerTypeFlags.AppliesTo(LocalVariantBasaltVisionAppliesTo, ParseCurrentServerType());
+
     private ServerType ParseCurrentServerType()
     {
         if (Enum.TryParse<ServerType>(CurrentServerType, out var parsed))
@@ -2996,6 +3106,18 @@ public partial class MainViewModel : ViewModelBase
 
     /// <summary>GPU Offload Mode is only applicable to llama-server models. Greyed out for Basalt.</summary>
     public bool IsGpuOffloadModeEnabled => !IsLocalVariantBasalt;
+
+    /// <summary>MoE expert offload (--n-cpu-moe) is only applicable to MoE models on llama-server. Greyed out for Basalt and dense models.</summary>
+    public bool IsNCpuMoEEnabled => !IsLocalVariantBasalt && CurrentLocalHardwareAdvice().IsMoE;
+
+    /// <summary>Speculative type is only changeable for llama-server models. For Basalt, it shows "DSpark (always on)" but is still visible.</summary>
+    public bool IsSpecTypeEnabled => true;
+
+    /// <summary>Basalt KV cache type (int8/fp8/bf16) is only applicable to Basalt models. Greyed out for llama-server.</summary>
+    public bool IsBasaltKvCacheEnabled => IsLocalVariantBasalt;
+
+    /// <summary>Basalt expert cache size is only applicable to Basalt models. Greyed out for llama-server.</summary>
+    public bool IsBasaltExpertCacheEnabled => IsLocalVariantBasalt;
 
     [ObservableProperty]
     public partial string LocalVariantSwaFull { get; set; } = "Enabled";
@@ -4640,14 +4762,12 @@ public partial class MainViewModel : ViewModelBase
                 ContextGauge.DetailText = promptTokens.ToString("0", CultureInfo.InvariantCulture)
                     + " / " + contextLimit.ToString("0", CultureInfo.InvariantCulture) + " tokens" + splitSuffix;
                 ContextGauge.Badge = string.IsNullOrEmpty(model) ? string.Empty : model.Length > 18 ? model[..18] + "…" : model;
-                // After a reply the gauge shows what the model held: llama-server's own count of the
-                // request it was sent (after AI-FluxMux shortened it) plus the reply, the same
-                // count Cline's gauge shows (27 Nov). Before the first reply on this model it shows
-                // the chat as the Client app sent it.
+                // The gauge shows the chat as the Client app sent it, measured by the model's
+                // tokenizer. It used to alternate with the served count (what the model held after
+                // AI-FluxMux shortened the pack), which swung the gauge by the whole shortening
+                // every step — 100K+ tokens on long chats — and made context management impossible.
                 ContextGauge.Tooltip = "Context fill: " + ContextGauge.DetailText + " (" + ContextGauge.PercentText + "). "
-                    + (held
-                        ? "What the model held after its last reply, as llama-server counted it: the request AI-FluxMux sent (after any shortening) plus the reply. A Client app's own gauge counts the same, though it keeps the Context it was given when it started."
-                        : "The chat as the Client app sent it, measured by the model's tokenizer; after the first reply this shows what the model held.");
+                    + "The chat as the Client app sent it, measured by the model's tokenizer. This is the number that decides whether the next turn fits; the shorter count the model actually held after AI-FluxMux shortened the pack is kept in the usage file for diagnostics.";
                 HailMaryButtonVisible = true;
             }
             else
@@ -4697,7 +4817,7 @@ public partial class MainViewModel : ViewModelBase
             && snapshot.UpdatedUtc != _lastPlottedTurnUtc)
         {
             _lastPlottedTurnUtc = snapshot.UpdatedUtc;
-            PlotTurnTelemetry(snapshot);
+            PlotStepTelemetry(snapshot);
         }
 
         _lastTurnTelemetryActive = snapshot?.Active ?? false;
@@ -6684,18 +6804,18 @@ public partial class MainViewModel : ViewModelBase
     // TTFT (s) vs turn index, and tok/s vs turn index. This reuses the same two graph panels so
     // no new UI is needed; the stress test and the turn view are mutually exclusive because the
     // stress test's SetSeries() call re-titles and clears the axes.
-    private bool _turnTelemetryArmed;
+    private bool _stepTelemetryArmed;
     private bool _lastTurnTelemetryActive;
     private DateTimeOffset _lastPlottedTurnUtc = DateTimeOffset.MinValue;
-    private const int TurnTelemetryWindow = 20;
+    private const int StepTelemetryWindow = 20;
 
     /// <summary>
-    /// Plots one point per completed chat turn on the two telemetry graphs. Called from
-    /// <see cref="RefreshGenerationSpeedTelemetry"/> when a turn finishes. Gated on the
+    /// Plots one point per completed generation step on the two telemetry graphs. Called from
+    /// <see cref="RefreshGenerationSpeedTelemetry"/> when a step finishes. Gated on the
     /// "Reply speed" telemetry switch, so it is off by default and adds no overhead until the
     /// operator turns it on.
     /// </summary>
-    private void PlotTurnTelemetry(Services.GenerationSpeedSnapshot snapshot)
+    private void PlotStepTelemetry(Services.GenerationSpeedSnapshot snapshot)
     {
         if (!GenerationSpeedTelemetryEnabled)
         {
@@ -6708,28 +6828,30 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
-        // Use SharedTurnCounter directly to match the terminal's [turn N] log line. The terminal
-        // logs [turn N] where N = SharedTurnCounter (see FluxMuxGatewayHost.cs line 1519).
-        // This ensures the graph turn numbers match the terminal turn numbers.
+        // Use SharedTurnCounter directly to match the terminal's [step N] log line. The terminal
+        // logs [step N] where N = SharedTurnCounter (see FluxMuxGatewayHost.cs). This ensures the
+        // graph step numbers match the terminal step numbers.
         //
-        // Note: If a turn is aborted (by the safety check, user cancellation, or error), the
-        // SharedTurnCounter advances but no point is plotted, creating a gap in the graph.
-        // This is intentional — the gap indicates that a turn was aborted.
+        // Note: SharedTurnCounter only advances for real user steps (not probes, not requests that
+        // went through the 503-retry-wait). If a step is aborted (by the safety check, user
+        // cancellation, or error), the counter does NOT advance and no point is plotted. The graph
+        // shows only real steps with contiguous numbering — there are no "gaps" to fill because
+        // aborted steps never get a step number in the first place.
         var x = FluxMuxGatewayHost.SharedTurnCounter;
 
-        // Re-title the axes for the turn view the first time it is used in this session, so the
-        // stress-test axis titles ("Context (tok)") are replaced by "Turn". SetSeries clears the
-        // points, so only call it when we are starting a fresh turn series (not mid-series).
+        // Re-title the axes for the step view the first time it is used in this session, so the
+        // stress-test axis titles ("Context (tok)") are replaced by "Step". SetSeries clears the
+        // points, so only call it when we are starting a fresh step series (not mid-series).
         // Also, don't switch to telemetry mode if the stress test is running — the stress test
         // has already taken over the graphs, and switching back would cause residual text.
-        if (!_turnTelemetryArmed && !StressTestRunning)
+        if (!_stepTelemetryArmed && !StressTestRunning)
         {
-            TelemetryGraph.SetSeries("TTFT (s)", "Chat Turn", "TTFT (s)",
-                "TTFT = Time To First Token (latency from turn start to first token)");
-            TelemetryGraphThroughput.SetSeries("(tok/s)", "Chat Turn", "tok/s",
+            TelemetryGraph.SetSeries("TTFT (s)", "Generation Step", "TTFT (s)",
+                "TTFT = Time To First Token (latency from step start to first token)");
+            TelemetryGraphThroughput.SetSeries("(tok/s)", "Generation Step", "tok/s",
                 "tok/s = tokens per second (generation speed after the first token)");
-            // Enter scroll mode: the per-turn view shows a smooth right-to-left scrolling window
-            // of the last few turns (new bars enter at the right, old bars exit off the left).
+            // Enter scroll mode: the per-step view shows a smooth right-to-left scrolling window
+            // of the last few steps (new bars enter at the right, old bars exit off the left).
             // The stress test disarms this via EndScrollMode when it takes over the panels.
             TelemetryGraph.BeginScrollMode();
             TelemetryGraphThroughput.BeginScrollMode();
@@ -6738,7 +6860,7 @@ public partial class MainViewModel : ViewModelBase
             // the baseline more visible instead of compressing them near the bottom.
             TelemetryGraph.SetYAxisMinOffset(200.0);
             TelemetryGraphThroughput.SetYAxisMinOffset(180.0);
-            _turnTelemetryArmed = true;
+            _stepTelemetryArmed = true;
         }
 
         // Don't add telemetry data points if the stress test is running — the stress test
@@ -6746,23 +6868,51 @@ public partial class MainViewModel : ViewModelBase
         if (!StressTestRunning)
         {
             TelemetryGraph.AddPoint(x, snapshot.TtftSeconds,
-                $"turn {x}: {snapshot.TtftSeconds:0.##}s");
+                $"step {x}: {snapshot.TtftSeconds:0.##}s");
             TelemetryGraphThroughput.AddPoint(x, snapshot.TokensPerSecond,
-                $"turn {x}: {snapshot.TokensPerSecond:0.##} tok/s");
+                $"step {x}: {snapshot.TokensPerSecond:0.##} tok/s");
 
             // Keep a rolling window so the graphs stay readable over a long session. The graph VM
-            // holds points in a public collection; trim the oldest so only the last N turns show.
-            TrimTurnTelemetryWindow(TelemetryGraph);
-            TrimTurnTelemetryWindow(TelemetryGraphThroughput);
+            // holds points in a public collection; trim the oldest so only the last N steps show.
+            TrimStepTelemetryWindow(TelemetryGraph);
+            TrimStepTelemetryWindow(TelemetryGraphThroughput);
         }
     }
 
-    private static void TrimTurnTelemetryWindow(TelemetryGraphViewModel graph)
+    /// <summary>
+    /// Plots a "cancelled" marker for a step that was cancelled before the counter incremented.
+    /// This ensures the graph shows the true sequence: 38 → 39(cancelled) → 40. A cancelled step
+    /// is data — it means the model hung, timed out, or was superseded.
+    /// </summary>
+    private void PlotCancelledStep(int stepNumber)
+    {
+        if (!GenerationSpeedTelemetryEnabled)
+        {
+            return;
+        }
+
+        // Don't add telemetry data points if the stress test is running — the stress test
+        // has taken over the graphs, and adding telemetry points would cause residual text.
+        if (!StressTestRunning)
+        {
+            // Plot a cancelled marker at Y=0 with a "cancelled" label. We use isFailure: false
+            // so it renders as a regular point at the bottom of the chart (not a red X at the top).
+            // The label clearly indicates it was cancelled.
+            TelemetryGraph.AddPoint(stepNumber, 0, $"step {stepNumber}: cancelled", isFailure: false);
+            TelemetryGraphThroughput.AddPoint(stepNumber, 0, $"step {stepNumber}: cancelled", isFailure: false);
+
+            // Keep a rolling window so the graphs stay readable over a long session.
+            TrimStepTelemetryWindow(TelemetryGraph);
+            TrimStepTelemetryWindow(TelemetryGraphThroughput);
+        }
+    }
+
+    private static void TrimStepTelemetryWindow(TelemetryGraphViewModel graph)
     {
         var points = graph.Points;
-        if (points.Count > TurnTelemetryWindow)
+        if (points.Count > StepTelemetryWindow)
         {
-            var remove = points.Count - TurnTelemetryWindow;
+            var remove = points.Count - StepTelemetryWindow;
             for (var i = 0; i < remove; i++)
             {
                 points.RemoveAt(0);
@@ -7658,6 +7808,18 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     public partial string StatusMessage { get; set; } = "Ready";
 
+    /// <summary>Persistent AutoTune indicator that stays visible throughout the tuning process.</summary>
+    [ObservableProperty]
+    public partial string AutoTuneIndicator { get; set; }
+
+    /// <summary>Persistent live-switch testing indicator that stays visible throughout the benchmark.</summary>
+    [ObservableProperty]
+    public partial string LiveSwitchIndicator { get; set; }
+
+    /// <summary>Persistent stress test indicator that stays visible throughout the context-fill test.</summary>
+    [ObservableProperty]
+    public partial string StressTestIndicator { get; set; }
+
     partial void OnStatusMessageChanged(string value)
     {
         if (!_benchmarkStatusActive && !_suppressStatusDiagnostic)
@@ -7730,7 +7892,8 @@ public partial class MainViewModel : ViewModelBase
         {
             return "launch: ready";
         }
-        if (text.StartsWith("llama-server is ready on the daemon port", StringComparison.OrdinalIgnoreCase))
+        if (text.StartsWith("llama-server is ready on the daemon port", StringComparison.OrdinalIgnoreCase)
+            || text.StartsWith("Basalt is ready on the daemon port", StringComparison.OrdinalIgnoreCase))
         {
             return "launch: daemon port ready, checking public endpoint";
         }
@@ -9258,6 +9421,9 @@ public partial class MainViewModel : ViewModelBase
 
     public ObservableCollection<string> LocalSpecDraftNMaxOptions { get; } =
     ["Auto", "1", "2", "3", "4", "5", "6"];
+
+    public ObservableCollection<string> LocalNCpuMoEOptions { get; } =
+    ["0", "1", "2", "4", "8", "12", "16", "24", "32", "40", "48"];
 
     public ObservableCollection<string> LocalReasoningBudgetOptions { get; } =
     ["Unlimited", "0", "1024", "2048", "4096", "8192", "16384"];
@@ -12092,6 +12258,25 @@ public partial class MainViewModel : ViewModelBase
     }
 
     /// <summary>
+    /// Returns a short, user-facing description of a <see cref="LocalLaunchFailureKind"/> for
+    /// the Diagnostic Terminal. The "warming" flag distinguishes a cold-start timeout (the model
+    /// was still loading when the launch window expired) from a hard crash.
+    /// </summary>
+    private static string DescribeLaunchFailureKind(LocalLaunchFailureKind kind, bool isWarming)
+    {
+        if (isWarming)
+        {
+            return "launch did not finish in time (cold start?)";
+        }
+        return kind switch
+        {
+            LocalLaunchFailureKind.Oom => "out of memory (VRAM or RAM)",
+            LocalLaunchFailureKind.PortInUse => "daemon port already in use",
+            _ => "engine crashed or did not finish launching",
+        };
+    }
+
+    /// <summary>
     /// Classifies a non-success local launch result into a <see cref="LocalLaunchFailureKind"/>
     /// so the recovery dialog can show the right message and buttons. OOM is detected from the
     /// llama-server stderr/status text; port-in-use from the "Local port already in use" /
@@ -12134,6 +12319,21 @@ public partial class MainViewModel : ViewModelBase
         {
             var kind = ClassifyLocalLaunchFailure(result);
             var isWarming = result.IsLocalRouteWarming;
+
+            // Feed the failure diagnosis to the Diagnostic Terminal so the user can see what
+            // went wrong (and which stage of the launch chain broke) by default. This is async
+            // (AppendDiagnosticEntry posts to the UI thread), so it adds no delay. The diagnosis
+            // includes the failure kind, the runtime result details, and the engine's stderr tail
+            // when available — the same information the recovery dialog surfaces, but in the
+            // terminal where the user can scroll back and copy it.
+            var failureDiagnosis = "Launch failed (" + DescribeLaunchFailureKind(kind, isWarming) + "): "
+                + model + " / " + variant + ". " + result.Details;
+            var stderrTail = _runtimeService.LastLocalStderrTail;
+            if (!string.IsNullOrWhiteSpace(stderrTail))
+            {
+                failureDiagnosis += Environment.NewLine + "Engine output: " + stderrTail;
+            }
+            AppendDiagnosticEntry("LAUNCH-FAIL", failureDiagnosis, "AI-FluxMux");
 
             // Compute the largest context target that should fit, to pre-fill the
             // "Use a smaller context" action.
@@ -12216,7 +12416,11 @@ public partial class MainViewModel : ViewModelBase
                 smallerContextLabel,
                 showSmallerContext: showSmallerContext && smallerContextAvailable,
                 showStop: true,
-                showWaitLonger: showWaitLonger);
+                showWaitLonger: showWaitLonger,
+                showForceStop: true,
+                showFreePort: kind == LocalLaunchFailureKind.PortInUse,
+                showResetState: true,
+                showOpenLogs: true);
 
             switch (action)
             {
@@ -12246,6 +12450,18 @@ public partial class MainViewModel : ViewModelBase
                     break;
                 case Views.LocalLaunchRecoveryAction.WaitLonger:
                     await WaitLongerOnLocalLaunchAsync(model, variant);
+                    break;
+                case Views.LocalLaunchRecoveryAction.ForceStop:
+                    await ForceStopLocalRouteAsync("Local launch recovery");
+                    break;
+                case Views.LocalLaunchRecoveryAction.FreePort:
+                    await FreeLocalPortAsync("Local launch recovery");
+                    break;
+                case Views.LocalLaunchRecoveryAction.ResetState:
+                    await ResetLocalServerStateAsync("Local launch recovery");
+                    break;
+                case Views.LocalLaunchRecoveryAction.OpenLogs:
+                    OpenLocalLaunchLogs();
                     break;
                 default:
                     // Dialog could not be shown (no main window) or was dismissed.
@@ -12782,7 +12998,9 @@ public partial class MainViewModel : ViewModelBase
                         {
                             _lastHealthDetail = publicProbe.Details;
                             ConnectionHealthText = publicProbe.Details;
-                            StatusMessage = "llama-server is ready on the daemon port, but the Port check did not succeed yet.";
+                            // Use the engine name derived from the model path so a Basalt model
+                            // is not misreported as "llama-server" here.
+                            StatusMessage = $"{GetLocalEngineName(model)} is ready on the daemon port, but the Port check did not succeed yet.";
                             LocalRouteIndicatorState = RouteIndicatorState.Amber;
                         });
                         continue;
@@ -13035,6 +13253,9 @@ public partial class MainViewModel : ViewModelBase
         StatusMessage = "Running model profile switch benchmark...";
         _benchmarkStatusActive = true;
         _benchmarkProgressText = StatusMessage;
+        // Set the persistent indicator that stays visible throughout the benchmark.
+        LiveSwitchIndicator = "⏳ Live-switch testing in progress, please wait… (press any key to abort)";
+        _benchmarkCts = new CancellationTokenSource();
         SwitchBenchmarkResultText = "Switch benchmark running...";
         SwitchBenchmarkSummaryText = "Test underway. Each profile reads the chat and answers the recall questions.";
         SwitchBenchmarkRecommendationText = "Test underway. Final recommendation will appear when the benchmark finishes.";
@@ -13144,6 +13365,10 @@ public partial class MainViewModel : ViewModelBase
             }
             _benchmarkStatusActive = false;
             _benchmarkProgressText = string.Empty;
+            // Clear the persistent indicator now that the benchmark is done.
+            LiveSwitchIndicator = string.Empty;
+            _benchmarkCts?.Dispose();
+            _benchmarkCts = null;
             StopLocalLaunchCountdownMonitor();
             StatusMessage = result.IsSuccess ? "Switch benchmark test complete" : result.Status;
         }
@@ -13158,6 +13383,10 @@ public partial class MainViewModel : ViewModelBase
             SwitchBenchmarkAdvancedDetailsText = detail;
             _benchmarkStatusActive = false;
             _benchmarkProgressText = string.Empty;
+            // Clear the persistent indicator on failure too.
+            LiveSwitchIndicator = string.Empty;
+            _benchmarkCts?.Dispose();
+            _benchmarkCts = null;
             StopLocalLaunchCountdownMonitor();
             StatusMessage = "Switch benchmark failed";
         }
@@ -13278,6 +13507,226 @@ public partial class MainViewModel : ViewModelBase
         {
             StopManagedHarnessWebForHygiene(
                 "Harness web stopped because the local model was unloaded.");
+        }
+    }
+
+    /// <summary>
+    /// Force-stops the local model runtime via the runtime service's force path: kills the
+    /// tracked llama-server/basalt process tree directly (rather than a graceful shutdown that
+    /// can hang when the server is wedged), sweeps orphaned processes, and clears the managed
+    /// local state. This is the escalation from the normal "Stop and clean up" for a server
+    /// that is stuck. Mirrors <see cref="StopLocalRouteAsync"/> for the UI-state cleanup.
+    /// </summary>
+    private async Task ForceStopLocalRouteAsync(string slotLabel)
+    {
+        CancelLocalRuntimeMonitors();
+        _runtimeService.CancelInProgressLocalLaunch();
+        try
+        {
+            _localValidateCts?.Cancel();
+        }
+        catch
+        {
+        }
+        StatusMessage = $"{slotLabel}: force-stopping the local model runtime...";
+        var stoppedModel = FirstNonEmpty(_runningLocalModel, _mountedRouteType.Equals("Local", StringComparison.OrdinalIgnoreCase) ? SelectedLocalProfile : string.Empty);
+        var stoppedVariant = FirstNonEmpty(_runningLocalVariant, BaseVariantDisplayName);
+        RuntimeActionResult result;
+        try
+        {
+            result = await _runtimeService.ForceStopLocalAsync();
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = slotLabel + ": force stop failed, but AI-FluxMux is still running. " + ex.Message;
+            ConnectionHealthText = StatusMessage;
+            return;
+        }
+        _lastHealthDetail = result.Details;
+        ConnectionHealthText = result.Details;
+        StatusMessage = result.Status;
+        LocalRouteIndicatorState = RouteIndicatorState.Off;
+        RunContextFillStressTestCommand.NotifyCanExecuteChanged();
+        if (RequestRoutingEnabled && !string.IsNullOrWhiteSpace(_mountedCloudProvider))
+        {
+            _runningLocalModel = string.Empty;
+            _runningLocalVariant = string.Empty;
+            _mountedRouteType = "Cloud";
+            BindActiveQuickSelectSlotToMountedRoute();
+            RefreshRouteSlotIndicators();
+        }
+        else if (_mountedRouteType.Equals("Local", StringComparison.OrdinalIgnoreCase)
+            || _mountedRouteType.Equals("Route", StringComparison.OrdinalIgnoreCase))
+        {
+            ClearMountedRoute();
+        }
+        else
+        {
+            _runningLocalModel = string.Empty;
+            _runningLocalVariant = string.Empty;
+        }
+
+        UpdateRoutingPoolStatus();
+        RefreshLocalProfilePresentationAfterRuntimeChange(stoppedModel, stoppedVariant);
+        if (string.IsNullOrWhiteSpace(_runningLocalModel))
+        {
+            StopManagedHarnessWebForHygiene(
+                "Harness web stopped because the local model was unloaded.");
+        }
+    }
+
+    /// <summary>
+    /// Frees the local model's daemon port by killing whatever process is holding it (when it
+    /// is part of the managed local stack). Use this for a "port already in use" failure where
+    /// the owner is a wedged or orphaned local-model process.
+    /// </summary>
+    private async Task FreeLocalPortAsync(string slotLabel)
+    {
+        StatusMessage = $"{slotLabel}: freeing the local daemon port...";
+        RuntimeActionResult result;
+        try
+        {
+            result = await _runtimeService.FreeLocalPortAsync();
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = slotLabel + ": free port failed, but AI-FluxMux is still running. " + ex.Message;
+            ConnectionHealthText = StatusMessage;
+            return;
+        }
+        _lastHealthDetail = result.Details;
+        ConnectionHealthText = result.Details;
+        StatusMessage = result.Status;
+        if (result.IsSuccess)
+        {
+            LocalRouteIndicatorState = RouteIndicatorState.Off;
+            UpdateRoutingPoolStatus();
+        }
+    }
+
+    /// <summary>
+    /// Deep reset of the local server state for a "server stuck" situation that a force stop
+    /// did not resolve: force-stops the runtime, clears the request overlays and any stale
+    /// managed local state, and waits for the port and VRAM to settle. Last-resort recovery
+    /// before the user gives up and restarts the app.
+    /// </summary>
+    private async Task ResetLocalServerStateAsync(string slotLabel)
+    {
+        StatusMessage = $"{slotLabel}: resetting the local server state...";
+        RuntimeActionResult result;
+        try
+        {
+            result = await _runtimeService.ResetLocalServerStateAsync();
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = slotLabel + ": reset failed, but AI-FluxMux is still running. " + ex.Message;
+            ConnectionHealthText = StatusMessage;
+            return;
+        }
+        _lastHealthDetail = result.Details;
+        ConnectionHealthText = result.Details;
+        StatusMessage = result.Status;
+        LocalRouteIndicatorState = RouteIndicatorState.Off;
+        _runningLocalModel = string.Empty;
+        _runningLocalVariant = string.Empty;
+        UpdateRoutingPoolStatus();
+        RefreshLocalProfilePresentationAfterRuntimeChange(string.Empty, string.Empty);
+    }
+
+    /// <summary>
+    /// Opens the log files relevant to a local-model launch failure so the user can diagnose
+    /// it. Opens the app's Logs folder (which holds llama_server_output.log — the llama-server
+    /// stderr capture) and, when a Basalt engine log exists, the most recent one. Best-effort:
+    /// if a path cannot be opened, the status message says so rather than throwing.
+    /// </summary>
+    private void OpenLocalLaunchLogs()
+    {
+        try
+        {
+            var opened = new List<string>();
+
+            // The app's Logs folder holds llama_server_output.log (llama-server stderr) and the
+            // proxy/runtime logs. Open the folder so the user can see all of them.
+            string logDir = _runtimeService.LogDirectory;
+            if (Directory.Exists(logDir))
+            {
+                OpenPath(logDir);
+                opened.Add(logDir);
+            }
+
+            // The Basalt engine log lives in the user cache (~/.cache/basalt/<hash>/engine.log).
+            // Open the most recently written one so the user sees the latest engine output.
+            string? basaltEngineLog = FindMostRecentBasaltEngineLog();
+            if (basaltEngineLog is not null && File.Exists(basaltEngineLog))
+            {
+                OpenPath(basaltEngineLog);
+                opened.Add(basaltEngineLog);
+            }
+
+            StatusMessage = opened.Count > 0
+                ? "Opened the local-model logs: " + string.Join(", ", opened)
+                : "No local-model log files were found to open.";
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = "Could not open the local-model logs: " + ex.Message;
+        }
+    }
+
+    /// <summary>
+    /// Finds the most recently written Basalt engine log under the user's cache directory
+    /// (~/.cache/basalt/&lt;hash&gt;/engine.log), or null when none exists.
+    /// </summary>
+    private static string? FindMostRecentBasaltEngineLog()
+    {
+        try
+        {
+            string cacheRoot = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".cache", "basalt");
+            if (!Directory.Exists(cacheRoot))
+            {
+                return null;
+            }
+
+            string? newest = null;
+            DateTime newestUtc = DateTime.MinValue;
+            foreach (string dir in Directory.GetDirectories(cacheRoot))
+            {
+                string engineLog = Path.Combine(dir, "engine.log");
+                if (!File.Exists(engineLog))
+                {
+                    continue;
+                }
+                DateTime written = File.GetLastWriteTimeUtc(engineLog);
+                if (written > newestUtc)
+                {
+                    newestUtc = written;
+                    newest = engineLog;
+                }
+            }
+            return newest;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void OpenPath(string path)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = path,
+                UseShellExecute = true
+            });
+        }
+        catch
+        {
+            // Best-effort; the status message reports the failure.
         }
     }
 
@@ -13881,10 +14330,60 @@ public partial class MainViewModel : ViewModelBase
         DiagnosticTerminalText = "Diagnostic log cleared.";
     }
 
+    [RelayCommand]
+    private void OpenServerPortal()
+    {
+        var port = _runtimeService.ManagedLocalPort;
+        if (port <= 0)
+        {
+            StatusMessage = "No local server is running — start a model first.";
+            return;
+        }
+        // Randomise the subdomain to defeat browser caching. Each click generates a unique
+        // hostname (e.g. "a3f2b1.localhost:5002"), so the browser treats it as a completely
+        // new origin and fetches fresh content. The server binds to 127.0.0.1 and responds
+        // to any hostname on that IP, so the random subdomain works without server changes.
+        var randomSubdomain = Guid.NewGuid().ToString("N")[..8];
+        var url = $"http://{randomSubdomain}.localhost:{port}/";
+        AppendDiagnosticEntry("Portal", $"Opening server portal: {url}");
+        OpenExternalLink(url);
+    }
+
     /// <summary>
     /// Returns true when a local model is currently running and ready for a stress test.
     /// The stress test button is disabled (greyed out) when no model is loaded.
     /// </summary>
+    /// <summary>
+    /// Aborts the active test (stress test, AutoTune, or live-switch benchmark) if one is running.
+    /// Called by the "press any key to abort" key handler.
+    /// </summary>
+    public void AbortActiveTest()
+    {
+        bool aborted = false;
+        if (StressTestRunning)
+        {
+            _stressTestCts?.Cancel();
+            AppendDiagnosticEntry("Stress", "aborted: key pressed");
+            aborted = true;
+        }
+        if (_localAutoTuneRunning)
+        {
+            _autoTuneCts?.Cancel();
+            AppendDiagnosticEntry("AutoTune", "aborted: key pressed");
+            aborted = true;
+        }
+        if (_benchmarkCts is { IsCancellationRequested: false })
+        {
+            _benchmarkCts.Cancel();
+            AppendDiagnosticEntry("Benchmark", "aborted: key pressed");
+            aborted = true;
+        }
+        if (aborted)
+        {
+            StatusMessage = "Test aborted.";
+        }
+    }
+
     private bool CanRunContextFillStressTest()
     {
         // The button is always enabled when a local model is running. When a stress test is
@@ -13949,7 +14448,7 @@ public partial class MainViewModel : ViewModelBase
         // the axes back to "Turn" instead of appending onto the stress-test series. Also exit
         // scroll mode so the sliding-window positioning is disabled and the stress test's fixed
         // axis range (evenly-spaced fill-level bars) is used instead.
-        _turnTelemetryArmed = false;
+        _stepTelemetryArmed = false;
         TelemetryGraph.EndScrollMode();
         TelemetryGraphThroughput.EndScrollMode();
 
@@ -14038,6 +14537,8 @@ public partial class MainViewModel : ViewModelBase
         var cts = new CancellationTokenSource();
         _stressTestCts = cts;
         StressTestRunning = true;
+        // Set the persistent indicator that stays visible throughout the stress test.
+        StressTestIndicator = "⏳ Stress testing in progress, please wait… (press any key to abort)";
         RunContextFillStressTestCommand.NotifyCanExecuteChanged();
         try
         {
@@ -14218,7 +14719,7 @@ public partial class MainViewModel : ViewModelBase
                 var highestTokens = successfulLevels.Count > 0
                     ? successfulLevels.Max(l => l.PromptTokens)
                     : 0;
-                StatusMessage = $"Stress test complete · highest fill {FormatTokens(highestTokens)}";
+                StatusMessage = $"Stress test complete · highest fill {FormatTokens(highestTokens)} · see terminal log for results";
             }
         }
         catch (Exception ex)
@@ -14238,6 +14739,8 @@ public partial class MainViewModel : ViewModelBase
             // OnStressTestRunningChanged(false) which collapses the diagnostics panel.
             // We then re-expand the panel for 8 seconds so the user can read the results.
             StressTestRunning = false;
+            // Clear the persistent indicator now that the stress test is done.
+            StressTestIndicator = string.Empty;
             RunContextFillStressTestCommand.NotifyCanExecuteChanged();
 
             // Clear the model's context after the stress test completes or is cancelled.
@@ -16779,11 +17282,7 @@ public partial class MainViewModel : ViewModelBase
         HarnessUpdateSource = FirstNonEmpty(_config.GetString("HarnessUpdateSource", HarnessUpdateSource), HarnessUpdateSource);
         LlamaCudaMinor = FirstNonEmpty(_config.GetString("LlamaCudaMinor", LlamaCudaMinor), LlamaCudaMinor);
         BasaltExecutablePath = FirstNonEmpty(_config.GetString("BasaltExecutablePath", BasaltExecutablePath), BasaltExecutablePath);
-        BasaltKvCache = FirstNonEmpty(_config.GetString("BasaltKvCache", BasaltKvCache), BasaltKvCache);
-        BasaltResidentExperts = _config.GetBool("BasaltResidentExperts", BasaltResidentExperts);
         BasaltExpertProfilePath = FirstNonEmpty(_config.GetString("BasaltExpertProfilePath", BasaltExpertProfilePath), BasaltExpertProfilePath);
-        BasaltSpec = _config.GetBool("BasaltSpec", BasaltSpec);
-        BasaltVision = _config.GetBool("BasaltVision", BasaltVision);
         BasaltUpdateSource = FirstNonEmpty(_config.GetString("BasaltUpdateSource", BasaltUpdateSource), BasaltUpdateSource);
 
         var port = _config.GetInt("OrchestratorPort", (int)OrchestratorPort);
@@ -17239,6 +17738,8 @@ public partial class MainViewModel : ViewModelBase
         string.Equals(LocalVariantSpecType, "draft-mtp", StringComparison.OrdinalIgnoreCase);
     partial void OnLocalVariantSpecDraftNMaxChanged(string value)
         => AcceptLocalComboChange("LocalSpecDraftNMax", value, restored => LocalVariantSpecDraftNMax = restored);
+    partial void OnLocalVariantNCpuMoEChanged(string value)
+        => AcceptLocalComboChange("LocalNCpuMoE", value, restored => LocalVariantNCpuMoE = restored);
     partial void OnLocalVariantReasoningBudgetChanged(string value)
         => AcceptLocalComboChange("LocalReasoningBudget", value, restored => LocalVariantReasoningBudget = restored);
     partial void OnLocalVariantTopKChanged(string value)
@@ -17294,7 +17795,8 @@ public partial class MainViewModel : ViewModelBase
                 extendContextIntoRam: false,
                 LocalVariantYarnMaxContext,
                 ComputeEffectiveKvBytesPerToken(),
-                kvCacheChoice: null);
+                kvCacheChoice: null,
+                currentDraftNMax: LocalVariantSpecDraftNMax);
             var vramKv = LocalPrioritySettingsCalculator.ClampKvCacheTypeAtOrAboveMinimum(
                 vramSettings.GetValueOrDefault("LocalKvCacheTypeK"));
             if (!string.IsNullOrWhiteSpace(vramKv)
@@ -17528,6 +18030,7 @@ public partial class MainViewModel : ViewModelBase
         ["LocalKvCacheTypeV"] = "lower KV precision fits roughly twice the Context in the same VRAM, with weaker recall of earlier turns",
         ["LocalSpecType"] = "draft-mtp roughly doubles generation speed on an MTP model without changing the output",
         ["LocalSpecDraftNMax"] = "draft length changes generation speed only, never the output",
+        ["LocalNCpuMoE"] = "offloading MoE experts to CPU frees VRAM for context but slows generation",
         ["LocalUbatchSize"] = "a larger Micro-batch reads prompts faster for a little more VRAM",
         ["LocalBatchSize"] = "Batch size bounds the Micro-batch; larger uses a little more VRAM",
         ["LocalReasoning"] = "thinking first gives deeper answers but a slower start",
@@ -17639,6 +18142,7 @@ public partial class MainViewModel : ViewModelBase
         Restore("LocalUbatchSize", LocalVariantUbatchSize, value => LocalVariantUbatchSize = value);
         Restore("LocalSpecType", LocalVariantSpecType, value => LocalVariantSpecType = value);
         Restore("LocalSpecDraftNMax", LocalVariantSpecDraftNMax, value => LocalVariantSpecDraftNMax = value);
+        Restore("LocalNCpuMoE", LocalVariantNCpuMoE, value => LocalVariantNCpuMoE = value);
         Restore("LocalReasoningBudget", LocalVariantReasoningBudget, value => LocalVariantReasoningBudget = value);
         Restore("LocalTopK", LocalVariantTopK, value => LocalVariantTopK = value);
         Restore("LocalTopP", LocalVariantTopP, value => LocalVariantTopP = value);
@@ -17990,8 +18494,21 @@ public partial class MainViewModel : ViewModelBase
     private void NoteLocalProfileConnectionFailure(string model, string variant, string reason)
     {
         var key = $"{(model ?? string.Empty).Trim()}::{ProfileConfigVariantName(variant)}";
+        // The red warning triangle on the Quick Select card is driven by the warning text
+        // written here, and it clears on a successful relaunch (ProfileEndpointValidationStamp
+        // .Apply removes the warning when validated:true). So the triangle shows for ANY
+        // failure — server-state or settings — and stays until a successful relaunch. That
+        // part is already correct.
+        //
+        // The validation STAMP, however, should only be cleared for genuine settings/damage
+        // problems (invalid argument, corrupt GGUF) — NOT for environment problems (a missing
+        // file the updater or user removed, like a MoE expert profile). The settings were
+        // proven good at save time; a missing file is not evidence they are wrong. So we keep
+        // the stamp for transient failures (VRAM/port/OOM) AND for missing-file/missing-profile
+        // failures (environment problems). Only genuine settings errors clear the stamp.
         var keepStamp = IsSavedProfileEndpointValidated("LocalProfiles", key)
-            && LocalLaunchStartupRetry.LooksTransientStartupFailure(reason);
+            && (LocalLaunchStartupRetry.LooksTransientStartupFailure(reason)
+                || LocalLaunchStartupRetry.LooksMissingRequiredFile(reason));
         SetProfileEndpointValidated(
             "LocalProfiles",
             key,
@@ -18569,11 +19086,7 @@ public partial class MainViewModel : ViewModelBase
         _config.SetString("FluxMuxUpdateSource", FluxMuxUpdateSource?.Trim() ?? string.Empty);
         _config.SetString("LlamaUpdateSource", LlamaUpdateSource?.Trim() ?? string.Empty);
         _config.SetString("BasaltExecutablePath", BasaltExecutablePath?.Trim() ?? string.Empty);
-        _config.SetString("BasaltKvCache", BasaltKvCache?.Trim() ?? "int8");
-        _config.SetBool("BasaltResidentExperts", BasaltResidentExperts);
         _config.SetString("BasaltExpertProfilePath", BasaltExpertProfilePath?.Trim() ?? string.Empty);
-        _config.SetBool("BasaltSpec", BasaltSpec);
-        _config.SetBool("BasaltVision", BasaltVision);
         _config.SetString("BasaltUpdateSource", BasaltUpdateSource?.Trim() ?? string.Empty);
         _config.SetString("HarnessUpdateSource", HarnessUpdateSource?.Trim() ?? string.Empty);
         _config.SetString("LlamaCudaMinor", LlamaCudaMinor?.Trim() ?? string.Empty);
@@ -19416,20 +19929,47 @@ public partial class MainViewModel : ViewModelBase
 
     private string BuildStandbyQuickSelectTelemetry(RouteSlotViewModel slot, RouteIndicatorState state)
     {
+        // Pick the engine name from the model path so a Basalt model is not reported as
+        // "llama-server". The .basalt → Basalt / .gguf → llama-server mapping matches the
+        // engine-identity logic used elsewhere (BuildActiveLocalStartingTelemetry,
+        // GetLocalServerTypeFromModel).
+        string engineName = GetLocalEngineName(slot.LocalModel);
         return state switch
         {
             RouteIndicatorState.Amber when slot.IsLocalRoute =>
-                "llama-server is starting — then standing by.",
+                $"{engineName} is starting — then standing by.",
             RouteIndicatorState.Amber =>
                 "Connecting cloud — then standing by.",
             RouteIndicatorState.Fault =>
                 "Route fault — run Health or Restart. This slot is still the launched standby.",
             RouteIndicatorState.Live when slot.IsLocalRoute =>
-                "llama-server is loaded and standing by.",
+                $"{engineName} is loaded and standing by.",
             RouteIndicatorState.Live when slot.IsCloudRoute =>
                 "Cloud is ready and standing by.",
             _ => string.Empty
         };
+    }
+
+    /// <summary>
+    /// Returns the user-facing engine name for a local model path: "Basalt" for .basalt files,
+    /// "llama-server" for .gguf files, or "local model" when the type cannot be determined.
+    /// Used by the standby/ready telemetry so a Basalt model is not misreported as llama-server.
+    /// </summary>
+    private static string GetLocalEngineName(string? model)
+    {
+        if (string.IsNullOrWhiteSpace(model))
+        {
+            return "local model";
+        }
+        if (model.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Basalt";
+        }
+        if (model.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+        {
+            return "llama-server";
+        }
+        return "local model";
     }
 
     private string BuildActiveQuickSelectTelemetry(
@@ -21771,6 +22311,12 @@ public partial class MainViewModel : ViewModelBase
         _localLaunchPhase = normalized;
         _localLaunchPhaseVersion++;
         RefreshCompositeStatusMessage();
+
+        // Feed the launch-chain phase to the Diagnostic Terminal so the user can see the
+        // current state of every component in the launch chain by default. This is async
+        // (AppendDiagnosticEntry posts to the UI thread and batches the flush), so it adds
+        // no delay to ordinary launches. Dedup above means one line per distinct stage.
+        AppendDiagnosticEntry("LAUNCH", normalized, "AI-FluxMux");
     }
 
     private static string NormalizeLaunchPhase(string phase)
@@ -23438,7 +23984,7 @@ public partial class MainViewModel : ViewModelBase
         JsonObject? sourceJson = profiles[sourceKey] as JsonObject;
         if (sourceJson is not null)
         {
-            foreach (var key in new[] { "BasaltMmapExperts", "BasaltExpertCache", "BasaltExpertProfilePath" })
+            foreach (var key in new[] { "BasaltMmapExperts", "BasaltExpertCache", "BasaltExpertProfilePath", "BasaltSpec" })
             {
                 if (sourceJson[key] is JsonNode sourceValue)
                 {
@@ -24327,6 +24873,7 @@ public partial class MainViewModel : ViewModelBase
         settings["LocalUbatchSize"] = LocalVariantUbatchSize;
         settings["LocalSpecType"] = FluxMuxRuntimeService.NormalizeLlamaSpecType(LocalVariantSpecType);
         settings["LocalSpecDraftNMax"] = LocalVariantSpecDraftNMax;
+        settings["LocalNCpuMoE"] = LocalVariantNCpuMoE;
         settings["LocalReasoningBudget"] = LocalVariantReasoningBudget;
         settings["LocalTopK"] = LocalVariantTopK;
         settings["LocalTopP"] = LocalVariantTopP;
@@ -24339,6 +24886,12 @@ public partial class MainViewModel : ViewModelBase
         settings["LocalRopeScale"] = LocalVariantRopeScale;
         settings["LocalExtendContextIntoRam"] = LocalVariantExtendContextIntoRam;
         settings["LocalYarnMaxContext"] = LocalVariantYarnMaxContext;
+        settings["BasaltMaxRunning"] = LocalVariantMaxRunning.ToString(CultureInfo.InvariantCulture);
+        settings["BasaltSpec"] = LocalVariantBasaltSpec.ToString();
+        settings["BasaltKvCache"] = LocalVariantBasaltKvCache;
+        settings["BasaltResidentExperts"] = LocalVariantBasaltResidentExperts.ToString();
+        settings["BasaltExpertProfilePath"] = LocalVariantBasaltExpertProfilePath;
+        settings["BasaltVision"] = LocalVariantBasaltVision.ToString();
         settings["LocalFit"] = LocalVariantFit;
         settings["LocalSwaFull"] = LocalVariantSwaFull;
         settings["LocalReasoning"] = LocalVariantReasoning;
@@ -24959,6 +25512,7 @@ public partial class MainViewModel : ViewModelBase
             LocalSpecTypeOptions,
             specFallback);
         LocalVariantSpecDraftNMax = CoerceLocalOption(settings["LocalSpecDraftNMax"]?.ToString(), LocalSpecDraftNMaxOptions, "Auto");
+        LocalVariantNCpuMoE = CoerceLocalOption(settings["LocalNCpuMoE"]?.ToString(), LocalNCpuMoEOptions, "0");
         LocalVariantReasoningBudget = CoerceReasoningBudget(settings["LocalReasoningBudget"]?.ToString());
         LocalVariantTopK = CoerceServerDefaultOption(settings["LocalTopK"]?.ToString(), LocalTopKOptions);
         LocalVariantTopP = CoerceServerDefaultOption(settings["LocalTopP"]?.ToString(), LocalTopPOptions);
@@ -24974,6 +25528,11 @@ public partial class MainViewModel : ViewModelBase
         LocalYarnUntickedByWizardNote = string.Empty;
         LocalVariantYarnMaxContext = CoerceLocalOption(settings["LocalYarnMaxContext"]?.ToString(), LocalYarnMaxContextOptions, "Auto");
         LocalVariantMaxRunning = ParseInt(settings["BasaltMaxRunning"]?.ToString(), 1);
+        LocalVariantBasaltSpec = ParseBool(settings["BasaltSpec"]?.ToString(), true);
+        LocalVariantBasaltKvCache = settings["BasaltKvCache"]?.ToString() ?? "int8";
+        LocalVariantBasaltResidentExperts = ParseBool(settings["BasaltResidentExperts"]?.ToString(), false);
+        LocalVariantBasaltExpertProfilePath = settings["BasaltExpertProfilePath"]?.ToString() ?? string.Empty;
+        LocalVariantBasaltVision = ParseBool(settings["BasaltVision"]?.ToString(), true);
         LocalVariantSwaFull = CoerceOnOff(settings["LocalSwaFull"]?.ToString(), advice.EnableSwaFull ? "Enabled" : "Disabled");
         LocalVariantReasoning = CoerceLocalOption(settings["LocalReasoning"]?.ToString(), LocalReasoningOptions, "Off");
         LocalVariantChatParser = CoerceLocalOption(settings["LocalChatParser"]?.ToString(), LocalChatParserOptions, "Jinja");
@@ -25034,6 +25593,7 @@ public partial class MainViewModel : ViewModelBase
         }
 
         _localAutoTuneRunning = true;
+        _autoTuneCts = new CancellationTokenSource();
         var savedSnapshot = CloneSavedLocalVariantSettings();
         // The form as it was before AutoTune, so the result can name each control it changed.
         var formBeforeAutoTune = CaptureLocalDetailedSettings();
@@ -25045,6 +25605,8 @@ public partial class MainViewModel : ViewModelBase
                 ? "AutoTune started on " + profileLabel + " (settings pass plus speed test). This may take several minutes."
                 : "AutoTune started on " + profileLabel + " (settings pass only).";
             ReportTuneProgress(startMessage);
+            // Set the persistent indicator that stays visible throughout the tuning process.
+            AutoTuneIndicator = "⏳ AutoTuning in progress, please wait… (press any key to abort)";
             LocalQuickAutoTuneInfoText = LocalExperimentalHardwareTuneEnabled
                 ? "⏳ AutoTune running: updating settings, then timing short replies. Progress is in the diagnostics window."
                 : "⏳ AutoTune running: updating settings from your priority list.";
@@ -25105,6 +25667,8 @@ public partial class MainViewModel : ViewModelBase
                 var completeMessage = "✅ AutoTune complete. " + changeText + " **Save profile** to keep the new launch settings, or **Revert changes** to discard.";
                 LocalQuickAutoTuneInfoText = completeMessage;
                 ReportTuneProgress(completeMessage);
+                // Clear the persistent indicator now that AutoTune is done.
+                AutoTuneIndicator = string.Empty;
                 // Track that AutoTune completed successfully and the user hasn't saved yet.
                 // Used to show appropriate status bar advice after saving AutoTune settings.
                 _autoTuneCompletedUnsaved = true;
@@ -25116,6 +25680,8 @@ public partial class MainViewModel : ViewModelBase
             }
 
             _localAutoTuneRunning = false;
+            _autoTuneCts?.Dispose();
+            _autoTuneCts = null;
             ReassertLocalVariantEditor(active);
             UpdateProfileFootprintIndicators();
         }
@@ -25178,9 +25744,12 @@ public partial class MainViewModel : ViewModelBase
         // model would be the LAST trial, not the winner.
         Dictionary<string, string>? lastLoaded = null;
         var notes = new List<string>();
+        // Capture the settings before the tune so we can report what changed at the end.
+        var settingsBefore = CaptureLocalDetailedSettings();
         ReportTuneProgress(
-            "Speed test starting on " + (SelectedLocalVariantItem?.DisplayName ?? SelectedLocalVariant) +
-            ": " + trials.Count + " timed trial(s). The model may reload. This may take several minutes.");
+            "AutoTuning in progress, please wait… (" + trials.Count + " timed trials on " +
+            (SelectedLocalVariantItem?.DisplayName ?? SelectedLocalVariant) +
+            "). The model may reload. This may take several minutes.");
         LocalQuickAutoTuneInfoText = "⏳ AutoTune running: timing short replies (" + trials.Count + " trials). Progress is in the diagnostics window.";
         await FlushUiAsync();
 
@@ -25263,6 +25832,8 @@ public partial class MainViewModel : ViewModelBase
             var remediation = BuildLocalTuneRemediation(["timed out"]);
             LocalQuickAutoTuneInfoText = "The speed test stopped because it took too long. Settings so far have been applied. " + remediation;
             ReportTuneProgress("Speed test stopped because it took too long. " + remediation);
+            // Clear the persistent indicator.
+            AutoTuneIndicator = string.Empty;
             return;
         }
 
@@ -25306,6 +25877,22 @@ public partial class MainViewModel : ViewModelBase
             // profile, so the winner is written there for the reload; ApplyLocalPriorityWizard
             // then puts the pre-AutoTune profile back, leaving the winner in the form, unsaved.
             var runningWinner = lastLoaded is not null && SameTuneSettings(winner, lastLoaded);
+
+            // Report what changed compared to the settings before the tune.
+            var settingsAfter = CaptureLocalDetailedSettings();
+            var changes = new List<string>();
+            foreach (var key in settingsBefore.Keys)
+            {
+                if (settingsAfter.TryGetValue(key, out var after) && settingsBefore.TryGetValue(key, out var before)
+                    && !string.Equals(before, after, StringComparison.OrdinalIgnoreCase))
+                {
+                    changes.Add(key + ": " + before + " → " + after);
+                }
+            }
+            var changeSummary = changes.Count > 0
+                ? " Changed: " + string.Join("; ", changes)
+                : " No settings changed (the usual settings were already the fastest).";
+
             if (!runningWinner && TryPersistCurrentLocalVariantSettings())
             {
                 ReportTuneProgress("Reloading the local model with the fastest mix (" + winnerLabel + ").");
@@ -25322,6 +25909,7 @@ public partial class MainViewModel : ViewModelBase
             }
 
             var summary = combinedSummary
+                + changeSummary
                 + (runningWinner
                     ? " The model is running that mix now."
                     : " The model could not be reloaded with that mix; click Launch after saving to run it.");
@@ -25441,8 +26029,88 @@ public partial class MainViewModel : ViewModelBase
         }
 
         // Each trial reloads the model (~15 s on a fast PC), so keep the run bounded: the usual
-        // settings, up to two Micro-batch sizes and up to two draft lengths.
-        return trials.Take(5).ToList();
+        // settings, up to two Micro-batch sizes and up to three draft lengths.
+        var result = trials.Take(6).ToList();
+
+        // MoE-specific trials for llama-server: expert offload (--n-cpu-moe).
+        // Only added for MoE models on llama-server (not Basalt, which uses mmap-experts/expert-cache).
+        if (!IsLocalVariantBasalt && CurrentLocalHardwareAdvice().IsMoE)
+        {
+            var currentNCpuMoE = ParseInt(baseline.GetValueOrDefault("LocalNCpuMoE"), 0);
+            var expertCount = CurrentLocalHardwareAdvice().ExpertCount;
+
+            // Trial a few values: 0 (all on GPU), 25% offload, 50% offload.
+            // Skip the current value.
+            var trialValues = new[] { 0, expertCount / 4, expertCount / 2 }
+                .Where(v => v != currentNCpuMoE && v >= 0 && v <= expertCount)
+                .Distinct()
+                .ToList();
+
+            foreach (var nCpuMoE in trialValues)
+            {
+                var extra = new Dictionary<string, string>(baseline, StringComparer.OrdinalIgnoreCase)
+                {
+                    ["LocalNCpuMoE"] = nCpuMoE.ToString(CultureInfo.InvariantCulture)
+                };
+                var label = nCpuMoE == 0
+                    ? "All experts on GPU"
+                    : $"Offload {nCpuMoE} experts to CPU";
+                result.Add(new(
+                    label,
+                    extra,
+                    $"Testing MoE expert offload: {label} (was {currentNCpuMoE}). Offloading frees VRAM for context but may slow generation."));
+            }
+        }
+
+        // Basalt-specific trials: KV cache type, expert cache, DSpark, and Vision.
+        // These are only added for Basalt profiles.
+        if (IsLocalVariantBasalt)
+        {
+            // KV cache type: int8, fp8, bf16. int8 is the default and usually fastest; fp8/bf16 may be better for quality.
+            var currentKv = baseline.GetValueOrDefault("BasaltKvCache") ?? "int8";
+            foreach (var kv in new[] { "int8", "fp8", "bf16" }.Where(v => !string.Equals(v, currentKv, StringComparison.OrdinalIgnoreCase)))
+            {
+                var extra = new Dictionary<string, string>(baseline, StringComparer.OrdinalIgnoreCase)
+                {
+                    ["BasaltKvCache"] = kv
+                };
+                result.Add(new(
+                    "KV cache " + kv,
+                    extra,
+                    "Testing Basalt KV cache type " + kv + " (was " + currentKv + "). int8 is usually fastest; fp8/bf16 may improve quality."));
+            }
+
+            // Expert cache: auto, 0 (off), or a specific size. Only relevant for MoE models.
+            var currentExpertCache = baseline.GetValueOrDefault("BasaltExpertCache") ?? "auto";
+            foreach (var cache in new[] { "auto", "0" }.Where(v => !string.Equals(v, currentExpertCache, StringComparison.OrdinalIgnoreCase)))
+            {
+                var extra = new Dictionary<string, string>(baseline, StringComparer.OrdinalIgnoreCase)
+                {
+                    ["BasaltExpertCache"] = cache
+                };
+                result.Add(new(
+                    "Expert cache " + cache,
+                    extra,
+                    "Testing Basalt expert cache " + cache + " (was " + currentExpertCache + "). auto lets Basalt decide; 0 disables caching."));
+            }
+
+            // DSpark drafter: on/off. Turning it off frees VRAM but drops speed significantly.
+            // The speculative dropdown (LocalVariantSpecType) is the source of truth for Basalt:
+            // "Auto" = on, "Disabled" = off.
+            var currentSpecType = baseline.GetValueOrDefault("LocalVariantSpecType") ?? "Auto";
+            var currentSpecOn = !string.Equals(currentSpecType, "Disabled", StringComparison.OrdinalIgnoreCase);
+            var specTrialValue = currentSpecOn ? "Disabled" : "Auto";
+            var specExtra = new Dictionary<string, string>(baseline, StringComparer.OrdinalIgnoreCase)
+            {
+                ["LocalVariantSpecType"] = specTrialValue
+            };
+            result.Add(new(
+                "DSpark " + (specTrialValue == "Auto" ? "on" : "off"),
+                specExtra,
+                "Testing DSpark drafter " + (specTrialValue == "Auto" ? "on" : "off") + " (was " + (currentSpecOn ? "on" : "off") + "). DSpark gives ~220-480 t/s vs ~40-60 without. Turning it off frees VRAM but drops speed."));
+        }
+
+        return result.Take(10).ToList(); // Allow more trials for Basalt (KV cache + expert cache + DSpark)
     }
 
     /// <summary>Micro-batch sizes to try: 512 and 1024, minus the current value.</summary>
@@ -25489,7 +26157,7 @@ public partial class MainViewModel : ViewModelBase
         var current = int.TryParse(currentDraft, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed > 0
             ? parsed
             : 2;
-        return new[] { 2, 3, 4 }
+        return new[] { 2, 3, 4, 5, 6 }
             .Where(value => value != current)
             .Select(value => value.ToString(CultureInfo.InvariantCulture))
             .ToList();
@@ -25533,6 +26201,11 @@ public partial class MainViewModel : ViewModelBase
             ["LocalExtendContextIntoRam"] = LocalVariantExtendContextIntoRam.ToString(),
             ["LocalYarnMaxContext"] = LocalVariantYarnMaxContext,
             ["BasaltMaxRunning"] = LocalVariantMaxRunning.ToString(CultureInfo.InvariantCulture),
+            ["BasaltSpec"] = LocalVariantBasaltSpec.ToString(),
+            ["BasaltKvCache"] = LocalVariantBasaltKvCache,
+            ["BasaltResidentExperts"] = LocalVariantBasaltResidentExperts.ToString(),
+            ["BasaltExpertProfilePath"] = LocalVariantBasaltExpertProfilePath,
+            ["BasaltVision"] = LocalVariantBasaltVision.ToString(),
             ["LocalFit"] = LocalVariantFit,
             ["LocalSwaFull"] = LocalVariantSwaFull,
             ["LocalReasoning"] = LocalVariantReasoning,
@@ -26663,6 +27336,7 @@ public partial class MainViewModel : ViewModelBase
             ["LocalUbatchSize"] = LocalVariantUbatchSize,
             ["LocalSpecType"] = LocalVariantSpecType,
             ["LocalSpecDraftNMax"] = LocalVariantSpecDraftNMax,
+            ["LocalNCpuMoE"] = LocalVariantNCpuMoE,
             ["LocalReasoningBudget"] = LocalVariantReasoningBudget,
             ["LocalTopK"] = LocalVariantTopK,
             ["LocalTopP"] = LocalVariantTopP,
@@ -26780,7 +27454,14 @@ public partial class MainViewModel : ViewModelBase
             LocalSpecTypeOptions,
             DetectedSpecType());
         LocalVariantSpecDraftNMax = settings.GetValueOrDefault("LocalSpecDraftNMax", LocalVariantSpecDraftNMax);
+        LocalVariantNCpuMoE = settings.GetValueOrDefault("LocalNCpuMoE", LocalVariantNCpuMoE);
         LocalVariantReasoningBudget = settings.GetValueOrDefault("LocalReasoningBudget", LocalVariantReasoningBudget);
+        // Basalt per-model settings (only present in the settings dict for Basalt profiles).
+        LocalVariantBasaltKvCache = settings.GetValueOrDefault("BasaltKvCache", LocalVariantBasaltKvCache);
+        LocalVariantBasaltSpec = ParseBool(settings.GetValueOrDefault("BasaltSpec", LocalVariantBasaltSpec.ToString()), LocalVariantBasaltSpec);
+        LocalVariantBasaltVision = ParseBool(settings.GetValueOrDefault("BasaltVision", LocalVariantBasaltVision.ToString()), LocalVariantBasaltVision);
+        LocalVariantBasaltResidentExperts = ParseBool(settings.GetValueOrDefault("BasaltResidentExperts", LocalVariantBasaltResidentExperts.ToString()), LocalVariantBasaltResidentExperts);
+        LocalVariantBasaltExpertProfilePath = settings.GetValueOrDefault("BasaltExpertProfilePath", LocalVariantBasaltExpertProfilePath);
         LocalVariantTopK = settings.GetValueOrDefault("LocalTopK", LocalVariantTopK);
         LocalVariantTopP = settings.GetValueOrDefault("LocalTopP", LocalVariantTopP);
         LocalVariantMinP = settings.GetValueOrDefault("LocalMinP", LocalVariantMinP);
@@ -27132,6 +27813,7 @@ public partial class MainViewModel : ViewModelBase
             ["LocalUbatchSize"] = LocalVariantUbatchSize,
             ["LocalSpecType"] = LocalVariantSpecType,
             ["LocalSpecDraftNMax"] = LocalVariantSpecDraftNMax,
+            ["LocalNCpuMoE"] = LocalVariantNCpuMoE,
             ["LocalReasoningBudget"] = LocalVariantReasoningBudget,
             ["LocalTopK"] = LocalVariantTopK,
             ["LocalTopP"] = LocalVariantTopP,
@@ -27144,6 +27826,12 @@ public partial class MainViewModel : ViewModelBase
             ["LocalRopeScale"] = LocalVariantRopeScale,
             ["LocalExtendContextIntoRam"] = LocalVariantExtendContextIntoRam,
             ["LocalYarnMaxContext"] = LocalVariantYarnMaxContext,
+            ["BasaltMaxRunning"] = LocalVariantMaxRunning.ToString(CultureInfo.InvariantCulture),
+            ["BasaltSpec"] = LocalVariantBasaltSpec.ToString(),
+            ["BasaltKvCache"] = LocalVariantBasaltKvCache,
+            ["BasaltResidentExperts"] = LocalVariantBasaltResidentExperts.ToString(),
+            ["BasaltExpertProfilePath"] = LocalVariantBasaltExpertProfilePath,
+            ["BasaltVision"] = LocalVariantBasaltVision.ToString(),
             ["LocalFit"] = LocalVariantFit,
             ["LocalSwaFull"] = LocalVariantSwaFull,
             ["LocalReasoning"] = LocalVariantReasoning,
@@ -27223,6 +27911,7 @@ public partial class MainViewModel : ViewModelBase
         ("LocalUbatchSize", "Micro-batch"),
         ("LocalMultiUserMode", "Multi-user"),
         ("LocalSpecDraftNMax", "Draft length"),
+        ("LocalNCpuMoE", "MoE experts on CPU"),
         ("LocalChatTemplate", "Template"),
         ("LocalChatParser", "Chat parser"),
         ("LocalReasoningBudget", "Thinking budget"),

@@ -221,6 +221,11 @@ internal static class Program
         var results = new List<BatchComponentResult>();
         var allOk = true;
 
+        // Suppress the per-step "Restart AI-FluxMux" button so it does not appear after the
+        // first component finishes. Each step's Finish() call is recorded but does not enable
+        // the button; PrintBatchReport clears this and calls Finish once, at the very end.
+        form?.SuppressFinish = true;
+
         foreach (var step in steps)
         {
             var result = new BatchComponentResult { Name = step.Name };
@@ -261,6 +266,13 @@ internal static class Program
     /// </summary>
     private static int PrintBatchReport(List<BatchComponentResult> results, bool allOk, UpdaterForm? form)
     {
+        // The batch is done. Re-enable the action button so the user sees "Restart AI-FluxMux"
+        // (or "Close") exactly once, now that every component has finished.
+        if (form is not null)
+        {
+            form.SuppressFinish = false;
+        }
+
         Console.WriteLine();
         Console.WriteLine("============================================================");
         Console.WriteLine("=== Batch update summary ===");
@@ -509,7 +521,8 @@ internal static class Program
             },
             backupIntoFolder: backupRoot,
             reportBytes: (done, total) => form?.SetProgress(done, total),
-            isFreshInstall: isFreshInstall).GetAwaiter().GetResult();
+            isFreshInstall: isFreshInstall,
+            installedBuild: installedBuild).GetAwaiter().GetResult();
 
         PrintLlamaReport(outcome, serverDir, backupRoot, match.RemoteBuild, installedBuild, form, isFreshInstall);
         return outcome.Succeeded ? 0 : 1;
@@ -950,7 +963,9 @@ internal static class Program
             CopyCudaRuntimeDllsForBasalt(serverDir);
             Log("CUDA DLL copy complete. Copying data/ folder (profiles, bench fixtures)...");
             CopyBasaltDataFolder(extractDir, serverDir, Log);
-            Log("data/ folder copy complete. Installing Python dependencies...");
+            Log("data/ folder copy complete. Checking for orphaned expert profiles...");
+            ReportOrphanBasaltProfiles(serverDir, Log);
+            Log("Installing Python dependencies...");
             InstallBasaltPythonDependencies(serverDir, http, Log);
             Log("Python dependencies install complete.");
 
@@ -1432,49 +1447,347 @@ internal static class Program
     /// data/bench/ with benchmark fixtures) from the extract dir to the Basalt server dir.
     /// This ensures that when a new MoE .basalt model is dropped in, its matching
     /// &lt;arch&gt;-&lt;layers&gt;x&lt;experts&gt;.prof is already present.
+    ///
+    /// The merge rule is generic and does not hardcode any file name:
+    ///   * A path the NEW release ships  -> the new file wins. This is what the updated
+    ///     server was built against (engine data, updated fixtures, a newer profile the
+    ///     release deliberately re-provisions), so it must not be clobbered by an old copy.
+    ///   * A path the NEW release does NOT ship -> the existing file is kept. This is user
+    ///     data the release knows nothing about (a model's expert profile, a locally
+    ///     generated fixture), and it must survive the update.
+    ///
+    /// This is what keeps a model's expert profile (e.g. qwen4exp-40x256.prof) from being
+    /// lost on an update — the bug where a MoE model stopped loading after a basalt update
+    /// because its .prof was gone — while still letting a release replace the engine files
+    /// it actually ships. Any future model's data/profiles/*.prof (or any other file under
+    /// data/) is protected the same way, with no per-model special-casing.
     /// </summary>
     private static void CopyBasaltDataFolder(string extractDir, string serverDir, Action<string> log)
     {
         try
         {
             string srcDataDir = Path.Combine(extractDir, "data");
+            string dstDataDir = Path.Combine(serverDir, "data");
+
+            // If the new zip ships no data/ folder, the existing one (with any model's expert
+            // profiles) must be left untouched. This is the common case: most basalt releases
+            // do not bundle data/, so the profiles that were already installed stay in place.
             if (!Directory.Exists(srcDataDir))
             {
-                log("  data/ folder not found in extract dir; skipping.");
+                if (Directory.Exists(dstDataDir))
+                {
+                    log("  data/ folder not found in the new release; keeping the existing data/ (profiles, bench fixtures) as-is.");
+                }
+                else
+                {
+                    log("  data/ folder not found in extract dir; skipping.");
+                }
                 return;
             }
 
-            string dstDataDir = Path.Combine(serverDir, "data");
-            Directory.CreateDirectory(dstDataDir);
+            // Back up the existing data/ before merging, so a failed merge can be rolled back
+            // and so the existing user data is never lost even if the new zip's data/ is
+            // incomplete. The backup lives in the temp extract dir and is cleaned up with it.
+            string existingBackup = null;
+            if (Directory.Exists(dstDataDir))
+            {
+                existingBackup = Path.Combine(extractDir, ".existing-data-backup");
+                if (Directory.Exists(existingBackup))
+                {
+                    Directory.Delete(existingBackup, recursive: true);
+                }
+                Directory.Move(dstDataDir, existingBackup);
+            }
 
+            // Install the new zip's data/ into the server dir. These are the release's own
+            // files; for any path they cover, this is the version the updated server needs.
+            Directory.CreateDirectory(dstDataDir);
             int copied = 0;
+            var shippedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string srcFile in Directory.GetFiles(srcDataDir, "*", SearchOption.AllDirectories))
             {
                 string relativePath = Path.GetRelativePath(srcDataDir, srcFile);
                 string dstFile = Path.Combine(dstDataDir, relativePath);
                 string dstDir = Path.GetDirectoryName(dstFile) ?? dstDataDir;
                 Directory.CreateDirectory(dstDir);
+                File.Copy(srcFile, dstFile, overwrite: true);
+                shippedPaths.Add(relativePath);
+                copied++;
+            }
 
-                if (!File.Exists(dstFile) || File.GetLastWriteTimeUtc(srcFile) > File.GetLastWriteTimeUtc(dstFile))
+            // Restore user data the new release did NOT ship: any existing file whose path is
+            // absent from the release is kept as-is. Files the release DID ship are left at
+            // the new version (copied above) so the updated server runs against its own data.
+            int preserved = 0;
+            if (existingBackup is not null)
+            {
+                foreach (string existingFile in Directory.GetFiles(existingBackup, "*", SearchOption.AllDirectories))
                 {
-                    File.Copy(srcFile, dstFile, overwrite: true);
-                    copied++;
+                    string relativePath = Path.GetRelativePath(existingBackup, existingFile);
+                    if (shippedPaths.Contains(relativePath))
+                    {
+                        // The release shipped this path; its version wins. Do not overwrite.
+                        continue;
+                    }
+                    string dstFile = Path.Combine(dstDataDir, relativePath);
+                    string dstDir = Path.GetDirectoryName(dstFile) ?? dstDataDir;
+                    Directory.CreateDirectory(dstDir);
+                    File.Copy(existingFile, dstFile, overwrite: true);
+                    preserved++;
                 }
+                Directory.Delete(existingBackup, recursive: true);
             }
 
-            if (copied > 0)
-            {
-                log("  Copied " + copied + " file(s) from data/ to the Basalt folder.");
-            }
-            else
-            {
-                log("  data/ folder already up to date in the Basalt folder.");
-            }
+            log("  data/ folder updated in the Basalt folder (" + copied + " file(s) from the release; "
+                + preserved + " existing file(s) the release did not ship were preserved).");
         }
         catch (Exception ex)
         {
             log("  Could not copy data/ folder: " + ex.Message);
         }
+    }
+
+    /// <summary>
+    /// Reads the model's architecture (e.g. "qwen4exp", "qwen35", "inkling2") from a .basalt
+    /// file's embedded metadata. The .basalt container has a 64-byte header (magic "BASALTMF",
+    /// version, nSections at offset 12) followed by a 128-byte-per-entry section table; the
+    /// "meta" section holds JSON with a "gguf_kv" object containing "general.architecture".
+    /// Returns an empty string when the file can't be read or the key is missing. This is a
+    /// self-contained copy of the app's BasaltEngineService.ReadBasaltArchitecture logic (the
+    /// updater cannot reference the app's Services namespace).
+    /// </summary>
+    private static string ReadBasaltArchitecture(string modelPath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath))
+            {
+                return string.Empty;
+            }
+
+            using var fs = new FileStream(modelPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var header = new byte[64];
+            if (fs.Read(header, 0, 64) != 64)
+            {
+                return string.Empty;
+            }
+
+            if (header[0] != (byte)'B' || header[1] != (byte)'A' || header[2] != (byte)'S' ||
+                header[3] != (byte)'A' || header[4] != (byte)'L' || header[5] != (byte)'T' ||
+                header[6] != (byte)'M' || header[7] != (byte)'F')
+            {
+                return string.Empty;
+            }
+
+            int nSections = BitConverter.ToInt32(header, 12);
+            if (nSections <= 0 || nSections > 511)
+            {
+                return string.Empty;
+            }
+
+            const int entrySize = 128;
+            int tableBytes = nSections * entrySize;
+            if (tableBytes > 64 * 1024)
+            {
+                return string.Empty;
+            }
+
+            var table = new byte[tableBytes];
+            int read = 0;
+            fs.Seek(64, SeekOrigin.Begin);
+            while (read < tableBytes)
+            {
+                int n = fs.Read(table, read, tableBytes - read);
+                if (n <= 0)
+                {
+                    break;
+                }
+                read += n;
+            }
+
+            long metaOffset = -1;
+            int metaBytes = -1;
+            for (int i = 0; i < nSections; i++)
+            {
+                int entryStart = i * entrySize;
+                int nameEnd = entryStart;
+                while (nameEnd < entryStart + 64 && table[nameEnd] != 0)
+                {
+                    nameEnd++;
+                }
+                string name = System.Text.Encoding.UTF8.GetString(table, entryStart, nameEnd - entryStart);
+                if (name == "meta")
+                {
+                    metaOffset = BitConverter.ToInt64(table, entryStart + 64);
+                    metaBytes = (int)BitConverter.ToInt64(table, entryStart + 72);
+                    break;
+                }
+            }
+
+            if (metaOffset < 0 || metaBytes <= 0)
+            {
+                return string.Empty;
+            }
+
+            var metaBuf = new byte[metaBytes];
+            fs.Seek(metaOffset, SeekOrigin.Begin);
+            int metaRead = 0;
+            while (metaRead < metaBytes)
+            {
+                int n = fs.Read(metaBuf, metaRead, metaBytes - metaRead);
+                if (n <= 0)
+                {
+                    break;
+                }
+                metaRead += n;
+            }
+
+            string metaJson = System.Text.Encoding.UTF8.GetString(metaBuf, 0, metaRead);
+            int idx = metaJson.IndexOf("\"general.architecture\"", StringComparison.Ordinal);
+            if (idx < 0)
+            {
+                return string.Empty;
+            }
+            string rest = metaJson.Substring(idx);
+            int colon = rest.IndexOf(':', StringComparison.Ordinal);
+            if (colon < 0)
+            {
+                return string.Empty;
+            }
+            string after = rest.Substring(colon + 1).TrimStart();
+            if (!after.StartsWith("\"", StringComparison.Ordinal))
+            {
+                return string.Empty;
+            }
+            int end = after.IndexOf('"', 1);
+            if (end < 0)
+            {
+                return string.Empty;
+            }
+            return after.Substring(1, end - 1).Trim();
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// Reports (does NOT delete) any Basalt expert-profile files under data/profiles/ that no
+    /// installed model needs. A profile is considered orphaned when its file name does not
+    /// begin with the architecture of any .basalt model present in the models folder — the
+    /// profile file name is conventionally "&lt;architecture&gt;-&lt;shape&gt;.prof" (e.g.
+    /// qwen4exp-40x256.prof for a model whose architecture is "qwen4exp"). This is a
+    /// non-destructive report only: it lists the orphaned files so the user can prune them by
+    /// hand, and never deletes anything. It is generic — no model names are hardcoded — so it
+    /// works for any current or future model.
+    /// </summary>
+    private static void ReportOrphanBasaltProfiles(string serverDir, Action<string> log)
+    {
+        try
+        {
+            string profilesDir = Path.Combine(serverDir, "data", "profiles");
+            if (!Directory.Exists(profilesDir))
+            {
+                return; // nothing to report
+            }
+
+            var profiles = Directory.GetFiles(profilesDir, "*.prof");
+            if (profiles.Length == 0)
+            {
+                return;
+            }
+
+            // Collect the architectures of every installed .basalt model.
+            var architectures = new List<string>();
+            string? modelsDir = FindBasaltModelsDirectory();
+            if (modelsDir is not null && Directory.Exists(modelsDir))
+            {
+                foreach (string model in Directory.GetFiles(modelsDir, "*.basalt"))
+                {
+                    string arch = ReadBasaltArchitecture(model);
+                    if (!string.IsNullOrWhiteSpace(arch))
+                    {
+                        architectures.Add(arch);
+                    }
+                }
+            }
+
+            // If we could not read any model architecture, do not report orphans — we cannot
+            // tell what is needed, and a false "orphan" report would be misleading.
+            if (architectures.Count == 0)
+            {
+                return;
+            }
+
+            var orphans = new List<string>();
+            foreach (string profile in profiles)
+            {
+                string fileName = Path.GetFileNameWithoutExtension(profile);
+                bool needed = false;
+                foreach (string arch in architectures)
+                {
+                    // The profile name begins with the architecture, followed by "-" (the
+                    // shape suffix) or nothing. Case-insensitive to match the engine's lookup.
+                    if (fileName.Equals(arch, StringComparison.OrdinalIgnoreCase) ||
+                        fileName.StartsWith(arch + "-", StringComparison.OrdinalIgnoreCase))
+                    {
+                        needed = true;
+                        break;
+                    }
+                }
+                if (!needed)
+                {
+                    orphans.Add(profile);
+                }
+            }
+
+            if (orphans.Count == 0)
+            {
+                log("  All " + profiles.Length + " expert profile(s) match an installed model.");
+                return;
+            }
+
+            log("  " + orphans.Count + " expert profile(s) do not match any installed model (safe to delete manually):");
+            foreach (string orphan in orphans)
+            {
+                log("    " + orphan);
+            }
+            log("  (No files were deleted. Remove them by hand if you no longer use those models.)");
+        }
+        catch (Exception ex)
+        {
+            log("  Could not check for orphaned profiles: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Resolves the standard Basalt models folder (<AI_Workbench>\Models\Basalt) the same way
+    /// the other directory helpers do: from the drive root of the updater's own location.
+    /// Returns null when it cannot be determined.
+    /// </summary>
+    private static string? FindBasaltModelsDirectory()
+    {
+        try
+        {
+            string? workbenchRoot = Path.GetPathRoot(AppContext.BaseDirectory);
+            if (!string.IsNullOrWhiteSpace(workbenchRoot))
+            {
+                string aiWorkbench = Path.Combine(workbenchRoot, "AI_Workbench");
+                if (Directory.Exists(aiWorkbench))
+                {
+                    string models = Path.Combine(aiWorkbench, "Models", "Basalt");
+                    if (Directory.Exists(models))
+                    {
+                        return models;
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+        return null;
     }
 
     private static string? FindLlamaServerDirectory()

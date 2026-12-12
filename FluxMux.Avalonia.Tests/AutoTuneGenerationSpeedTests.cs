@@ -15,12 +15,13 @@ namespace FluxMux.Avalonia.Tests;
 public sealed class AutoTuneGenerationSpeedTests
 {
     [Theory]
-    [InlineData(null, new[] { "3", "4" })]
-    [InlineData("Auto", new[] { "3", "4" })]
-    [InlineData("2", new[] { "3", "4" })]
-    [InlineData("3", new[] { "2", "4" })]
-    [InlineData("4", new[] { "2", "3" })]
-    [InlineData("6", new[] { "2", "3", "4" })]
+    [InlineData(null, new[] { "3", "4", "5", "6" })]
+    [InlineData("Auto", new[] { "3", "4", "5", "6" })]
+    [InlineData("2", new[] { "3", "4", "5", "6" })]
+    [InlineData("3", new[] { "2", "4", "5", "6" })]
+    [InlineData("4", new[] { "2", "3", "5", "6" })]
+    [InlineData("5", new[] { "2", "3", "4", "6" })]
+    [InlineData("6", new[] { "2", "3", "4", "5" })]
     public void Draft_length_trials_skip_the_current_value(string? current, string[] expected)
     {
         Assert.Equal(expected, MainViewModel.DraftLengthTrialValues(current));

@@ -1108,7 +1108,14 @@ public sealed class FluxMuxGatewayRoutingTests
         // be routed to cloud on its own.
         var payload = ChatPayload(new string('n', 14000));
 
-        Assert.True(FluxMuxGatewayRouting.PromptFillsLocalContextForCompact(state, payload));
+        // Diagnostic: check what the function actually sees
+        var hotContext = 4096; // We know this from the test setup
+        var promptFill = LocalRequestOverlayRouting.EstimatePromptTokens(payload, LocalRequestOverlayRouting.FillingCharsPerToken);
+        var promptStd = LocalRequestOverlayRouting.EstimatePromptTokens(payload);
+        
+        Assert.True(promptFill > hotContext, $"Expected promptFill ({promptFill}) > hotContext ({hotContext})");
+        Assert.True(FluxMuxGatewayRouting.PromptFillsLocalContextForCompact(state, payload), 
+            $"PromptFillsLocalContextForCompact returned false. promptFill={promptFill}, hotContext={hotContext}, promptStd={promptStd}");
         Assert.False(FluxMuxGatewayRouting.PromptFillsLocalContext(state, payload));
         var route = FluxMuxGatewayRouting.DecideRoute(state, payload);
         Assert.Equal(FluxMuxGatewayRouting.Local, route.Kind);

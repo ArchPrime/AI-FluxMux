@@ -69,15 +69,119 @@ public static class LocalPromptTokenCounter
             return new TokenCountResult(llamaCount.Value, FromAccurateEndpoint: true);
         }
 
-        // Fall back to Basalt's /tokenize endpoint (llama.cpp-compatible). This works for any
-        // engine that exposes /tokenize, including Basalt/Inkling-2.
-        var basaltCount = await TryBasaltTokenizeAsync(localPort, payload, cancellationToken).ConfigureAwait(false);
-        if (basaltCount is not null)
-        {
-            return new TokenCountResult(basaltCount.Value, FromAccurateEndpoint: false);
-        }
-
+        // Basalt does not expose an accurate token-counting endpoint. Its /tokenize endpoint
+        // only counts raw text content, not the full structured payload (chat template overhead,
+        // special tokens, role markers, etc.), so it under-counts by ~4x. Instead of using it,
+        // return null so the caller falls back to the chars/4 estimate, which counts the full
+        // payload structure. For dense tokenizers (e.g. Qwen) the chars/4 estimate is within
+        // ~0.5K of the real count in practice — far closer than a naive chars/4 assumption — so
+        // it is a safe fallback for the gauge and the overflow check.
         return null;
+    }
+
+    /// <summary>
+    /// Reads the live context usage from Basalt's /slots endpoint. Basalt tracks exact token
+    /// counts through its server-side tokenizer — ctx_used is the exact number of tokens the
+    /// slot is holding (prompt + cached prefix + generated). This is the ground-truth count
+    /// that matches what Cline reports, because both are counting the same tokenizer's output.
+    /// Returns (totalTokens, slotCount) when available, or (0, 0) when unavailable or idle.
+    /// </summary>
+    public static async Task<(int TotalTokens, int SlotCount)> ReadBasaltSlotContextAsync(
+        int localPort,
+        CancellationToken cancellationToken = default,
+        Action<string>? log = null)
+    {
+        if (localPort <= 0) return (0, 0);
+
+        try
+        {
+            using var response = await Http.GetAsync(
+                $"http://127.0.0.1:{localPort}/slots",
+                cancellationToken).ConfigureAwait(false);
+
+            if (!response.IsSuccessStatusCode)
+            {
+                log?.Invoke($"[ReadBasaltSlotContextAsync] HTTP {response.StatusCode} from /slots");
+                return (0, 0);
+            }
+
+            var raw = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var parsed = JsonNode.Parse(raw);
+            
+            // /slots returns an array of slot objects; sum ctx_used across all active slots
+            int totalCtxUsed = 0;
+            int activeSlotCount = 0;
+            
+            if (parsed is JsonArray arr && arr.Count > 0)
+            {
+                foreach (var node in arr)
+                {
+                    if (node is not JsonObject s) continue;
+                    
+                    // Check if this slot is actively processing or has significant context
+                    bool isProcessing = s["is_processing"]?.GetValue<bool>() ?? false;
+                    bool hasContext = false;
+                    int ctx = 0;
+                    
+                    // Basalt uses "ctx_used", llama-server uses "n_prompt_tokens"
+                    if (s["ctx_used"] is JsonValue cv && int.TryParse(cv.ToString(), out var parsedCtx) && parsedCtx > 0)
+                    {
+                        hasContext = true;
+                        ctx = parsedCtx;
+                    }
+                    else if (s["n_prompt_tokens"] is JsonValue npt && int.TryParse(npt.ToString(), out var promptTokens) && promptTokens > 0)
+                    {
+                        hasContext = true;
+                        ctx = promptTokens;
+                    }
+                    
+                    if (isProcessing || hasContext)
+                    {
+                        if (hasContext)
+                        {
+                            totalCtxUsed += ctx;
+                            activeSlotCount++;
+                        }
+                    }
+                }
+            }
+            else if (parsed is JsonObject obj)
+            {
+                // Fallback: if it's already an object (some versions might return single object)
+                if (obj["ctx_used"] is JsonValue value
+                    && int.TryParse(value.ToString(), out var ctxUsed)
+                    && ctxUsed > 0)
+                {
+                    totalCtxUsed = ctxUsed;
+                    activeSlotCount = 1;
+                }
+            }
+            
+            if (totalCtxUsed > 0)
+            {
+                if (activeSlotCount > 1)
+                {
+                    log?.Invoke($"[ReadBasaltSlotContextAsync] Read total ctx_used={totalCtxUsed} from {activeSlotCount} active slots");
+                }
+                else
+                {
+                    log?.Invoke($"[ReadBasaltSlotContextAsync] Read ctx_used={totalCtxUsed} from /slots");
+                }
+                return (totalCtxUsed, activeSlotCount);
+            }
+
+            log?.Invoke($"[ReadBasaltSlotContextAsync] Could not parse ctx_used from /slots response");
+            return (0, 0);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"[ReadBasaltSlotContextAsync] Exception: {ex.Message}");
+            return (0, 0);
+        }
     }
     /// <summary>
     /// Tries llama-server's POST /v1/chat/completions/input_tokens endpoint. Returns null when the

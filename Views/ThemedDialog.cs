@@ -20,11 +20,11 @@ public static class ThemedDialog
         => Show(title, message, showCancel: false, okLabel);
 
     /// <summary>
-    /// Shows the local-launch recovery dialog. The base actions are "Retry as-is" and
-    /// "Pick a smaller model"; "Use a smaller context" is shown when
-    /// <paramref name="showSmallerContext"/> is true, "Stop and clean up" when
-    /// <paramref name="showStop"/> is true, and "Wait longer" when
-    /// <paramref name="showWaitLonger"/> is true.
+    /// Shows the local-launch recovery dialog. The buttons are laid out as a vertical escalation
+    /// stack grouped into three tiers: "Try these first" (Retry as-is, Wait longer, Use a smaller
+    /// context), "If that doesn't work" (Pick a smaller model, Open logs), and "Last resort"
+    /// (Stop and clean up, Force stop, Free the port, Reset server state). Each button is shown
+    /// only when the corresponding flag is true, so the dialog adapts to the failure kind.
     /// Returns the chosen action, or <see cref="Views.LocalLaunchRecoveryAction.None"/> if the
     /// dialog could not be shown (no main window).
     /// </summary>
@@ -35,10 +35,14 @@ public static class ThemedDialog
         bool showSmallerContext = true,
         bool showStop = false,
         string stopLabel = "Stop and clean up",
-        bool showWaitLonger = false)
+        bool showWaitLonger = false,
+        bool showForceStop = true,
+        bool showFreePort = false,
+        bool showResetState = true,
+        bool showOpenLogs = true)
     {
         var dialog = new Views.LocalLaunchRecoveryDialog();
-        dialog.Configure(title, message, smallerContextLabel, showSmallerContext, showStop, stopLabel, showWaitLonger);
+        dialog.Configure(title, message, smallerContextLabel, showSmallerContext, showStop, stopLabel, showWaitLonger, showForceStop, showFreePort, showResetState, showOpenLogs);
         dialog.RequestedThemeVariant = Application.Current?.RequestedThemeVariant ?? ThemeVariant.Light;
 
         var owner = (Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.MainWindow;
