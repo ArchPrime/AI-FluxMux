@@ -652,14 +652,6 @@ public sealed class FluxMuxRuntimeService
 	public event Action? ChatCompletedNotice;
 
 	/// <summary>
-	/// Raised when a chat request is cancelled before the step counter increments. The UI uses
-	/// this to plot a "cancelled" marker in the telemetry graph so the true sequence is shown:
-	/// 38 → 39(cancelled) → 40. A cancelled step is data — it means the model hung, timed out,
-	/// or was superseded.
-	/// </summary>
-	public event Action<int>? CancelledStepNotice;
-
-	/// <summary>
 	/// True when the current real request has produced its first visible content token.
 	/// The UI uses this to avoid treating an early SSE/header first-byte notice as the
 	/// start of generation.
@@ -1125,7 +1117,6 @@ public sealed class FluxMuxRuntimeService
 		};
 		host.ReportThinkingStarted = elapsedMs => ThinkingStartedNotice?.Invoke(elapsedMs);
 		host.ReportChatCompleted = () => ChatCompletedNotice?.Invoke();
-		host.ReportCancelledStep = stepNumber => CancelledStepNotice?.Invoke(stepNumber);
 		host.HasVisibleContentForCurrentRequest = () => _gatewayHost?.HasVisibleContentForCurrentRequest?.Invoke() ?? false;
 		host.PortRules = _portForwardingRules;
 		TryCaptureAndRedactExistingRuntimeState();
@@ -5472,7 +5463,7 @@ public sealed class FluxMuxRuntimeService
 				if (!modelLoadWaitActive)
 				{
 					modelLoadWaitActive = true;
-					progressReporter?.Invoke("Loading model");
+					progressReporter?.Invoke(engineName + " loading model");
 				}
 
 				// Wait for the model to be actually ready (not just the daemon port is up).
@@ -7089,7 +7080,7 @@ public sealed class FluxMuxRuntimeService
 			_unmanagedLocalEndpointPort = -1;
 			StartRamWatchdog();
 			WriteLocalRuntimeState(modelPath, localBackendPort, process.Id, "launching", "Managed llama-server process started on the daemon port.");
-			progressReporter?.Invoke("Loading model");
+			progressReporter?.Invoke(engineName + " loading model");
 			return null;
 		}
 		catch (Exception ex)

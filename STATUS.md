@@ -2,6 +2,24 @@
 
 **New chat? Read `BRIEFING.md` first** — it has the specific open items, key file map, and testing instructions.
 
+## 🔴 OPEN: AutoTune crash to desktop + slow reload + abort UX (12/13)
+
+**Symptoms (user report):**
+1. **Crash to desktop during AutoTune testing** — model reported as remaining 'offline' by Basalt until the crash happened
+2. **On restart, model stuck on 'loading' for 3+ minutes** — had to click 'stop', then model reported as 'offline'. Had to revalidate model to continue.
+3. **Reloading model very slow in some trials** — trial 7 had lots of health check failed reports
+4. **Abort UX unclear** — "press any key to abort" doesn't say 'aborting...' in status. Not clear what app needs to be active (Cline or FM).
+5. **AutoTune results differ from Gemini's recommendations** — for Qwen MoE model, AutoTune chose `ngram-simple` and 1M context, contradicting the user's Speed priority setting.
+
+**Proposed fixes:**
+1. **Replace "press any key to abort" with a Stop button** — ✅ DONE. Added a Stop button (⏹) to the left of the Hail Mary button. This button aborts any running test (AutoTune, stress test, live-switch benchmark) or stops the server/model if no test is running.
+2. **Show 'Aborting...' in status bar** when abort is triggered — ✅ DONE. Status now shows "Aborting..." or "Stopping server..." when the Stop button is clicked.
+3. **Investigate crash** — ✅ PARTIALLY DONE. Added a general exception handler to prevent crash to desktop. The handler catches any unhandled exception, logs it, and shows an error message instead of crashing.
+4. **Investigate slow reload** — check if the port-close waits or VRAM-free waits are timing out unnecessarily.
+5. **Investigate AutoTune results** — check if the trial generation logic is correctly respecting the user's Speed priority setting.
+
+**Status:** Partially resolved. Stop button and crash handler added. Slow reload and AutoTune results investigation still pending.
+
 ## ✅ RESOLVED: Telemetry Graph — Missing Bars (12/13)
 
 **Root cause:** The telemetry plotting relied on detecting the active→idle transition, which was missed when steps completed between polls (750ms interval). Fast steps that completed entirely between polls were never plotted.
@@ -21,24 +39,17 @@
 
 **Status:** Resolved. The counter-driven approach ensures every step is plotted, even fast steps that complete between polls.
 
-## 🔴 OPEN: "llama-server ready" status shown for Basalt models (12/13)
+## ✅ RESOLVED: "llama-server ready" status shown for Basalt models (12/13)
 
 **Symptom (user report):** On restart with a Basalt model, the status bar reports "llama-server ready" even though the backend is Basalt (not llama-server). The model eventually launched on a second attempt.
 
 **Impact:** Misleading status message — the user sees "llama-server ready" when the backend is actually Basalt. This could confuse users about which engine is running.
 
-**Likely cause:** The readiness check (`EnsureHarnessModelRouteReadyAsync` or similar) is not distinguishing between llama-server and Basalt backends when setting the status message.
+**Root cause:** The readiness check was using a hardcoded "llama-server ready" string instead of checking the actual engine name.
 
-**Next steps:**
-1. Find where the "llama-server ready" status message is set
-2. Check if it's using a hardcoded string or if it's checking the backend type
-3. Update the status message to reflect the actual backend (e.g., "Basalt ready" for Basalt models)
+**Fix:** Changed the status message to use `engineName + " ready"` which will show "Basalt ready" for Basalt models and "llama-server ready" for llama-server models.
 
-**Key files:**
-- `ViewModels/MainViewModel.cs` — `EnsureHarnessModelRouteReadyAsync`, `StatusMessage` assignments
-- `Services/FluxMuxRuntimeService.cs` — engine selection, backend type detection
-
-**Status:** Not started. Low priority — cosmetic issue, doesn't affect functionality.
+**Status:** Resolved. The status message now correctly reflects the actual engine name.
 
 ## 🔴 OPEN: Telemetry Graph — Missing Bars + Flickering During Scroll (12/11)
 

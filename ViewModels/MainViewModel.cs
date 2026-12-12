@@ -750,15 +750,6 @@ public partial class MainViewModel : ViewModelBase
                 ResetPrefillIndicatorToIdle();
             });
         };
-        _runtimeService.CancelledStepNotice += stepNumber =>
-        {
-            SafeUiInvoke(() =>
-            {
-                // A step was cancelled before the counter incremented. Plot a "cancelled" marker
-                // in the telemetry graph so the true sequence is shown: 38 → 39(cancelled) → 40.
-                PlotCancelledStep(stepNumber);
-            });
-        };
         _runtimeService.PrefillFirstByteNotice += elapsedMs =>
         {
             SafeUiInvoke(() =>
@@ -1091,6 +1082,11 @@ public partial class MainViewModel : ViewModelBase
 
     /// <summary>KV cache choices for Basalt.</summary>
     public IReadOnlyList<string> BasaltKvChoices { get; } = new[] { "int8", "fp8", "bf16" };
+
+    /// <summary>
+    /// PLE/N-Gram table I/O mode choices for Basalt.
+    /// </summary>
+    public IReadOnlyList<string> BasaltPleIoChoices { get; } = new[] { "ram", "nvme" };
 
     [ObservableProperty]
     public partial InstalledLocalServerOption? SelectedInstalledLocalServer { get; set; }
@@ -2975,6 +2971,65 @@ public partial class MainViewModel : ViewModelBase
         ServerTypeFlags.AppliesTo(LocalVariantMaxRunningAppliesTo, ParseCurrentServerType());
 
     /// <summary>
+    /// Basalt prefill chunk size (Basalt only). Controls how much context is processed in one
+    /// prefill batch. Default is 0 (auto), which lets Basalt size chunks dynamically based on
+    /// free VRAM. A fixed value (e.g. 4096) can improve throughput on some models by reducing
+    /// overhead, but may cause OOM on tight cards.
+    /// </summary>
+    [ObservableProperty]
+    public partial int LocalVariantBasaltPrefillChunk { get; set; } = 0;
+
+    /// <summary>
+    /// Whether the prefill chunk control is enabled for the selected local model.
+    /// Only applies to Basalt models.
+    /// </summary>
+    public bool IsLocalVariantBasaltPrefillChunkEnabled =>
+        ServerTypeFlags.AppliesTo(ServerType.Basalt, ParseCurrentServerType());
+
+    /// <summary>
+    /// Basalt PLE/N-Gram table I/O mode (Basalt only). Controls where the ~11.5 GB Per-Layer
+    /// Embedding lookup table lives. "ram" keeps it in fast DDR5 system RAM (+10-25% overall);
+    /// "nvme" streams from SSD (slower). Default is "ram" for best speed.
+    /// Per-model setting.
+    /// </summary>
+    [ObservableProperty]
+    public partial string LocalVariantBasaltPleIo { get; set; } = "ram";
+
+    public ServerType LocalVariantBasaltPleIoAppliesTo => ServerType.Basalt;
+
+    public bool IsLocalVariantBasaltPleIoEnabled =>
+        ServerTypeFlags.AppliesTo(LocalVariantBasaltPleIoAppliesTo, ParseCurrentServerType());
+
+    /// <summary>
+    /// Basalt VRAM reserve in MiB (Basalt only). Controls how much VRAM to leave free for the
+    /// OS and other apps. Setting this higher (e.g. 800) lets Basalt pack more MoE experts into
+    /// VRAM without spilling into Windows shared GPU memory. Default is 0 (engine default).
+    /// Per-model setting.
+    /// </summary>
+    [ObservableProperty]
+    public partial int LocalVariantBasaltVramReserveMib { get; set; } = 0;
+
+    public ServerType LocalVariantBasaltVramReserveMibAppliesTo => ServerType.Basalt;
+
+    public bool IsLocalVariantBasaltVramReserveMibEnabled =>
+        ServerTypeFlags.AppliesTo(LocalVariantBasaltVramReserveMibAppliesTo, ParseCurrentServerType());
+
+    /// <summary>
+    /// Basalt relaxed drafting (Basalt only). Extra ~20% decode boost on non-greedy sampling.
+    /// When enabled, the drafter uses a relaxed acceptance threshold, generating more tokens
+    /// per forward pass at the cost of slightly lower quality on edge cases.
+    /// Default is 0 (off). Set to 0.5 for a typical boost.
+    /// Per-model setting.
+    /// </summary>
+    [ObservableProperty]
+    public partial double LocalVariantBasaltRelaxedDrafting { get; set; } = 0.0;
+
+    public ServerType LocalVariantBasaltRelaxedDraftingAppliesTo => ServerType.Basalt;
+
+    public bool IsLocalVariantBasaltRelaxedDraftingEnabled =>
+        ServerTypeFlags.AppliesTo(LocalVariantBasaltRelaxedDraftingAppliesTo, ParseCurrentServerType());
+
+    /// <summary>
     /// DSpark drafter (Basalt only). On by default — this is what gives Basalt its speed boost.
     /// Turning it off frees a little VRAM but drops generation speed significantly.
     /// Per-profile so users can A/B test it for each model without affecting others.
@@ -4856,17 +4911,16 @@ public partial class MainViewModel : ViewModelBase
         }
 
         // Diagnostic: log the step counter and snapshot state.
-        var wasActive = _lastStepTelemetryActive;
-        var isActive = snapshot?.Active ?? false;
-        if (wasActive != isActive || (snapshot is not null && !isActive))
-        {
-            var tokens = snapshot?.CompletionTokens ?? 0;
-            var tps = snapshot?.TokensPerSecond ?? 0;
-            var updatedUtc = snapshot?.UpdatedUtc.ToString("HH:mm:ss.fff") ?? "null";
-            DiagLog($"TelemetryPoll active={isActive} wasActive={wasActive} step={currentStep} lastPlotted={_lastPlottedStepNumber} tokens={tokens} tps={tps:0.#} updated={updatedUtc}");
-        }
-
-        _lastStepTelemetryActive = snapshot?.Active ?? false;
+        // (Disabled — DiagLog is a no-op. Kept for future debugging.)
+        // var wasActive = _lastStepTelemetryActive;
+        // var isActive = snapshot?.Active ?? false;
+        // if (wasActive != isActive || (snapshot is not null && !isActive))
+        // {
+        //     var tokens = snapshot?.CompletionTokens ?? 0;
+        //     var tps = snapshot?.TokensPerSecond ?? 0;
+        //     var updatedUtc = snapshot?.UpdatedUtc.ToString("HH:mm:ss.fff") ?? "null";
+        //     DiagLog($"TelemetryPoll active={isActive} wasActive={wasActive} step={currentStep} lastPlotted={_lastPlottedStepNumber} tokens={tokens} tps={tps:0.#} updated={updatedUtc}");
+        // }
     }
 
     private void RefreshLastRouteExplanation()
@@ -6851,8 +6905,6 @@ public partial class MainViewModel : ViewModelBase
     // no new UI is needed; the stress test and the turn view are mutually exclusive because the
     // stress test's SetSeries() call re-titles and clears the axes.
     private bool _stepTelemetryArmed;
-    private bool _lastStepTelemetryActive;
-    private DateTimeOffset _lastPlottedStepUtc = DateTimeOffset.MinValue;
     private int _lastPlottedStepNumber = 0;
     private const int StepTelemetryWindow = 20;
 
@@ -6929,34 +6981,6 @@ public partial class MainViewModel : ViewModelBase
             return true;
         }
         return false;
-    }
-
-    /// <summary>
-    /// Plots a "cancelled" marker for a step that was cancelled before the counter incremented.
-    /// This ensures the graph shows the true sequence: 38 → 39(cancelled) → 40. A cancelled step
-    /// is data — it means the model hung, timed out, or was superseded.
-    /// </summary>
-    private void PlotCancelledStep(int stepNumber)
-    {
-        if (!GenerationSpeedTelemetryEnabled)
-        {
-            return;
-        }
-
-        // Don't add telemetry data points if the stress test is running — the stress test
-        // has taken over the graphs, and adding telemetry points would cause residual text.
-        if (!StressTestRunning)
-        {
-            // Plot a cancelled marker at Y=0 with a "cancelled" label. We use isFailure: false
-            // so it renders as a regular point at the bottom of the chart (not a red X at the top).
-            // The label clearly indicates it was cancelled.
-            TelemetryGraph.AddPoint(stepNumber, 0, $"step {stepNumber}: cancelled", isFailure: false);
-            TelemetryGraphThroughput.AddPoint(stepNumber, 0, $"step {stepNumber}: cancelled", isFailure: false);
-
-            // Keep a rolling window so the graphs stay readable over a long session.
-            TrimStepTelemetryWindow(TelemetryGraph);
-            TrimStepTelemetryWindow(TelemetryGraphThroughput);
-        }
     }
 
     private static void TrimStepTelemetryWindow(TelemetryGraphViewModel graph)
@@ -8351,8 +8375,7 @@ public partial class MainViewModel : ViewModelBase
 
         if (message.Contains("llama-server", StringComparison.OrdinalIgnoreCase)
             || message.Contains(".gguf", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("Last llama-server output", StringComparison.OrdinalIgnoreCase)
-            || message.StartsWith("Loading ", StringComparison.OrdinalIgnoreCase))
+            || message.Contains("Last llama-server output", StringComparison.OrdinalIgnoreCase))
         {
             return "llama-server";
         }
@@ -12796,8 +12819,6 @@ public partial class MainViewModel : ViewModelBase
             _lastPlottedStepNumber = 0;
             // Reset the telemetry arming flag so the new model's axes are re-titled.
             _stepTelemetryArmed = false;
-            _lastStepTelemetryActive = false;
-            _lastPlottedStepUtc = DateTimeOffset.MinValue;
         });
 
         // Post-launch context-fit check: now that the new model is live, query its real
@@ -13426,6 +13447,7 @@ public partial class MainViewModel : ViewModelBase
                 localVision.ProjectorPath,
                 localVision.MaxImageEdge,
                 progressReporter: UpdateBenchmarkProgress,
+                cancellationToken: _benchmarkCts.Token,
                 profileA: new SwitchBenchmarkRouteSelection(profileA.RouteType, profileA.Provider, profileA.Model, profileA.Variant, profileA.DisplayName),
                 profileB: new SwitchBenchmarkRouteSelection(profileB.RouteType, profileB.Provider, profileB.Model, profileB.Variant, profileB.DisplayName));
 
@@ -14438,8 +14460,21 @@ public partial class MainViewModel : ViewModelBase
     /// The stress test button is disabled (greyed out) when no model is loaded.
     /// </summary>
     /// <summary>
+    /// Command to abort the active test (stress test, AutoTune, or live-switch benchmark).
+    /// Bound to the Stop button in the diagnostics toolbar.
+    /// </summary>
+    public RelayCommand AbortActiveTestCommand => new(() => AbortActiveTest(), () => IsAnyTestRunning);
+
+    /// <summary>
+    /// Returns true if any test is currently running (stress test, AutoTune, or live-switch benchmark)
+    /// or if a server/model is running. Used to enable/disable the Stop button.
+    /// </summary>
+    public bool IsAnyTestRunning => StressTestRunning || _localAutoTuneRunning || (_benchmarkCts is { IsCancellationRequested: false }) || !string.IsNullOrWhiteSpace(_runningLocalModel);
+
+    /// <summary>
     /// Aborts the active test (stress test, AutoTune, or live-switch benchmark) if one is running.
-    /// Called by the "press any key to abort" key handler.
+    /// If no test is running, stops the server/model.
+    /// Called by the Stop button or the "press any key to abort" key handler.
     /// </summary>
     public void AbortActiveTest()
     {
@@ -14447,24 +14482,30 @@ public partial class MainViewModel : ViewModelBase
         if (StressTestRunning)
         {
             _stressTestCts?.Cancel();
-            AppendDiagnosticEntry("Stress", "aborted: key pressed");
+            AppendDiagnosticEntry("Stress", "aborted: stop button pressed");
             aborted = true;
         }
         if (_localAutoTuneRunning)
         {
             _autoTuneCts?.Cancel();
-            AppendDiagnosticEntry("AutoTune", "aborted: key pressed");
+            AppendDiagnosticEntry("AutoTune", "aborted: stop button pressed");
             aborted = true;
         }
         if (_benchmarkCts is { IsCancellationRequested: false })
         {
             _benchmarkCts.Cancel();
-            AppendDiagnosticEntry("Benchmark", "aborted: key pressed");
+            AppendDiagnosticEntry("Benchmark", "aborted: stop button pressed");
             aborted = true;
         }
         if (aborted)
         {
-            StatusMessage = "Test aborted.";
+            StatusMessage = "Aborting...";
+        }
+        else if (!string.IsNullOrWhiteSpace(_runningLocalModel))
+        {
+            // No test running — stop the server/model.
+            StatusMessage = "Stopping server...";
+            _ = StopLocalAsync();
         }
     }
 
@@ -24971,6 +25012,10 @@ public partial class MainViewModel : ViewModelBase
         settings["LocalExtendContextIntoRam"] = LocalVariantExtendContextIntoRam;
         settings["LocalYarnMaxContext"] = LocalVariantYarnMaxContext;
         settings["BasaltMaxRunning"] = LocalVariantMaxRunning.ToString(CultureInfo.InvariantCulture);
+        settings["BasaltPrefillChunk"] = LocalVariantBasaltPrefillChunk.ToString(CultureInfo.InvariantCulture);
+        settings["BasaltPleIo"] = LocalVariantBasaltPleIo;
+        settings["BasaltVramReserveMib"] = LocalVariantBasaltVramReserveMib.ToString(CultureInfo.InvariantCulture);
+        settings["BasaltRelaxedDrafting"] = LocalVariantBasaltRelaxedDrafting.ToString(CultureInfo.InvariantCulture);
         settings["BasaltSpec"] = LocalVariantBasaltSpec.ToString();
         settings["BasaltKvCache"] = LocalVariantBasaltKvCache;
         settings["BasaltResidentExperts"] = LocalVariantBasaltResidentExperts.ToString();
@@ -25612,6 +25657,10 @@ public partial class MainViewModel : ViewModelBase
         LocalYarnUntickedByWizardNote = string.Empty;
         LocalVariantYarnMaxContext = CoerceLocalOption(settings["LocalYarnMaxContext"]?.ToString(), LocalYarnMaxContextOptions, "Auto");
         LocalVariantMaxRunning = ParseInt(settings["BasaltMaxRunning"]?.ToString(), 1);
+        LocalVariantBasaltPrefillChunk = ParseInt(settings["BasaltPrefillChunk"]?.ToString(), 0);
+        LocalVariantBasaltPleIo = settings["BasaltPleIo"]?.ToString() ?? "ram";
+        LocalVariantBasaltVramReserveMib = ParseInt(settings["BasaltVramReserveMib"]?.ToString(), 0);
+        LocalVariantBasaltRelaxedDrafting = ParseDouble(settings["BasaltRelaxedDrafting"]?.ToString(), 0.0);
         LocalVariantBasaltSpec = ParseBool(settings["BasaltSpec"]?.ToString(), true);
         LocalVariantBasaltKvCache = settings["BasaltKvCache"]?.ToString() ?? "int8";
         LocalVariantBasaltResidentExperts = ParseBool(settings["BasaltResidentExperts"]?.ToString(), false);
@@ -25842,6 +25891,10 @@ public partial class MainViewModel : ViewModelBase
             var trialNumber = 0;
             foreach (var trial in trials)
             {
+                // Check for cancellation at the top of each trial so the user can abort
+                // immediately after the current trial finishes, rather than waiting for
+                // the next deep await inside the trial.
+                cancellationToken.ThrowIfCancellationRequested();
                 trialNumber++;
                 ReportTuneProgress("Trial " + trialNumber + " of " + trials.Count + ": " + trial.Label + ". " + trial.SettingUnderTest);
                 LocalQuickAutoTuneInfoText =
@@ -25917,6 +25970,15 @@ public partial class MainViewModel : ViewModelBase
             LocalQuickAutoTuneInfoText = "The speed test stopped because it took too long. Settings so far have been applied. " + remediation;
             ReportTuneProgress("Speed test stopped because it took too long. " + remediation);
             // Clear the persistent indicator.
+            AutoTuneIndicator = string.Empty;
+            return;
+        }
+        catch (Exception ex)
+        {
+            // Catch any unhandled exception to prevent crash to desktop.
+            AppendDiagnosticEntry("AutoTune", "crashed: " + ex.Message);
+            LocalQuickAutoTuneInfoText = "AutoTune crashed: " + ex.Message + ". Settings so far have been applied.";
+            ReportTuneProgress("AutoTune crashed: " + ex.Message);
             AutoTuneIndicator = string.Empty;
             return;
         }
@@ -26192,6 +26254,54 @@ public partial class MainViewModel : ViewModelBase
                 "DSpark " + (specTrialValue == "Auto" ? "on" : "off"),
                 specExtra,
                 "Testing DSpark drafter " + (specTrialValue == "Auto" ? "on" : "off") + " (was " + (currentSpecOn ? "on" : "off") + "). DSpark gives ~220-480 t/s vs ~40-60 without. Turning it off frees VRAM but drops speed."));
+
+            // PLE I/O: ram vs nvme. ram keeps the lookup table in fast DDR5 system RAM (+10-25% overall).
+            var currentPleIo = baseline.GetValueOrDefault("BasaltPleIo") ?? "ram";
+            var pleTrialValue = currentPleIo.Equals("ram", StringComparison.OrdinalIgnoreCase) ? "nvme" : "ram";
+            var pleExtra = new Dictionary<string, string>(baseline, StringComparer.OrdinalIgnoreCase)
+            {
+                ["BasaltPleIo"] = pleTrialValue
+            };
+            result.Add(new(
+                "PLE I/O " + pleTrialValue,
+                pleExtra,
+                "Testing Basalt PLE I/O " + pleTrialValue + " (was " + currentPleIo + "). ram keeps the lookup table in fast DDR5 system RAM (+10-25% overall); nvme streams from SSD (slower)."));
+
+            // Relaxed drafting: 0 (off) vs 0.5 (typical boost). Extra ~20% decode boost on non-greedy sampling.
+            var currentRelaxedDrafting = ParseDouble(baseline.GetValueOrDefault("BasaltRelaxedDrafting"), 0.0);
+            var relaxedTrialValue = currentRelaxedDrafting > 0.0 ? 0.0 : 0.5;
+            var relaxedExtra = new Dictionary<string, string>(baseline, StringComparer.OrdinalIgnoreCase)
+            {
+                ["BasaltRelaxedDrafting"] = relaxedTrialValue.ToString(CultureInfo.InvariantCulture)
+            };
+            result.Add(new(
+                "Relaxed drafting " + (relaxedTrialValue > 0.0 ? "on (0.5)" : "off"),
+                relaxedExtra,
+                "Testing relaxed drafting " + (relaxedTrialValue > 0.0 ? "on (0.5)" : "off") + " (was " + currentRelaxedDrafting.ToString(CultureInfo.InvariantCulture) + "). Extra ~20% decode boost on non-greedy sampling."));
+
+            // Prefill chunk: 0 (auto) vs 4096 (fixed). A fixed value can improve throughput on some models.
+            var currentPrefillChunk = ParseInt(baseline.GetValueOrDefault("BasaltPrefillChunk"), 0);
+            var prefillTrialValue = currentPrefillChunk > 0 ? 0 : 4096;
+            var prefillExtra = new Dictionary<string, string>(baseline, StringComparer.OrdinalIgnoreCase)
+            {
+                ["BasaltPrefillChunk"] = prefillTrialValue.ToString(CultureInfo.InvariantCulture)
+            };
+            result.Add(new(
+                "Prefill chunk " + (prefillTrialValue > 0 ? "4096" : "auto"),
+                prefillExtra,
+                "Testing prefill chunk " + (prefillTrialValue > 0 ? "4096" : "auto") + " (was " + currentPrefillChunk.ToString(CultureInfo.InvariantCulture) + "). Fixed value can improve throughput on some models by reducing overhead."));
+
+            // VRAM reserve: 0 (engine default) vs 1024 MiB. Setting this higher lets Basalt pack more MoE experts into VRAM.
+            var currentVramReserve = ParseInt(baseline.GetValueOrDefault("BasaltVramReserveMib"), 0);
+            var vramTrialValue = currentVramReserve > 0 ? 0 : 1024;
+            var vramExtra = new Dictionary<string, string>(baseline, StringComparer.OrdinalIgnoreCase)
+            {
+                ["BasaltVramReserveMib"] = vramTrialValue.ToString(CultureInfo.InvariantCulture)
+            };
+            result.Add(new(
+                "VRAM reserve " + (vramTrialValue > 0 ? "1024 MiB" : "auto"),
+                vramExtra,
+                "Testing VRAM reserve " + (vramTrialValue > 0 ? "1024 MiB" : "auto") + " (was " + currentVramReserve.ToString(CultureInfo.InvariantCulture) + " MiB). Setting this higher lets Basalt pack more MoE experts into VRAM without spilling into Windows shared GPU memory."));
         }
 
         return result.Take(10).ToList(); // Allow more trials for Basalt (KV cache + expert cache + DSpark)
@@ -26285,6 +26395,10 @@ public partial class MainViewModel : ViewModelBase
             ["LocalExtendContextIntoRam"] = LocalVariantExtendContextIntoRam.ToString(),
             ["LocalYarnMaxContext"] = LocalVariantYarnMaxContext,
             ["BasaltMaxRunning"] = LocalVariantMaxRunning.ToString(CultureInfo.InvariantCulture),
+            ["BasaltPrefillChunk"] = LocalVariantBasaltPrefillChunk.ToString(CultureInfo.InvariantCulture),
+            ["BasaltPleIo"] = LocalVariantBasaltPleIo,
+            ["BasaltVramReserveMib"] = LocalVariantBasaltVramReserveMib.ToString(CultureInfo.InvariantCulture),
+            ["BasaltRelaxedDrafting"] = LocalVariantBasaltRelaxedDrafting.ToString(CultureInfo.InvariantCulture),
             ["BasaltSpec"] = LocalVariantBasaltSpec.ToString(),
             ["BasaltKvCache"] = LocalVariantBasaltKvCache,
             ["BasaltResidentExperts"] = LocalVariantBasaltResidentExperts.ToString(),
@@ -27546,6 +27660,10 @@ public partial class MainViewModel : ViewModelBase
         LocalVariantBasaltVision = ParseBool(settings.GetValueOrDefault("BasaltVision", LocalVariantBasaltVision.ToString()), LocalVariantBasaltVision);
         LocalVariantBasaltResidentExperts = ParseBool(settings.GetValueOrDefault("BasaltResidentExperts", LocalVariantBasaltResidentExperts.ToString()), LocalVariantBasaltResidentExperts);
         LocalVariantBasaltExpertProfilePath = settings.GetValueOrDefault("BasaltExpertProfilePath", LocalVariantBasaltExpertProfilePath);
+        LocalVariantBasaltPrefillChunk = ParseInt(settings.GetValueOrDefault("BasaltPrefillChunk", LocalVariantBasaltPrefillChunk.ToString()), LocalVariantBasaltPrefillChunk);
+        LocalVariantBasaltPleIo = settings.GetValueOrDefault("BasaltPleIo", LocalVariantBasaltPleIo);
+        LocalVariantBasaltVramReserveMib = ParseInt(settings.GetValueOrDefault("BasaltVramReserveMib", LocalVariantBasaltVramReserveMib.ToString()), LocalVariantBasaltVramReserveMib);
+        LocalVariantBasaltRelaxedDrafting = ParseDouble(settings.GetValueOrDefault("BasaltRelaxedDrafting", LocalVariantBasaltRelaxedDrafting.ToString(CultureInfo.InvariantCulture)), LocalVariantBasaltRelaxedDrafting);
         LocalVariantTopK = settings.GetValueOrDefault("LocalTopK", LocalVariantTopK);
         LocalVariantTopP = settings.GetValueOrDefault("LocalTopP", LocalVariantTopP);
         LocalVariantMinP = settings.GetValueOrDefault("LocalMinP", LocalVariantMinP);
@@ -27911,6 +28029,10 @@ public partial class MainViewModel : ViewModelBase
             ["LocalExtendContextIntoRam"] = LocalVariantExtendContextIntoRam,
             ["LocalYarnMaxContext"] = LocalVariantYarnMaxContext,
             ["BasaltMaxRunning"] = LocalVariantMaxRunning.ToString(CultureInfo.InvariantCulture),
+            ["BasaltPrefillChunk"] = LocalVariantBasaltPrefillChunk.ToString(CultureInfo.InvariantCulture),
+            ["BasaltPleIo"] = LocalVariantBasaltPleIo,
+            ["BasaltVramReserveMib"] = LocalVariantBasaltVramReserveMib.ToString(CultureInfo.InvariantCulture),
+            ["BasaltRelaxedDrafting"] = LocalVariantBasaltRelaxedDrafting.ToString(CultureInfo.InvariantCulture),
             ["BasaltSpec"] = LocalVariantBasaltSpec.ToString(),
             ["BasaltKvCache"] = LocalVariantBasaltKvCache,
             ["BasaltResidentExperts"] = LocalVariantBasaltResidentExperts.ToString(),

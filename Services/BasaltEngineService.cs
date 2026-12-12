@@ -630,6 +630,12 @@ namespace FluxMux.Avalonia.Services
 			// size (e.g. 32) can fail with "only N fit" if the available VRAM is too small.
 			int expertCache = ReadInt(profile, "BasaltExpertCache", fallback: 0);
 
+			// prefill chunk size: controls how much context is processed in one prefill batch.
+			// Default is "auto" (0), which lets Basalt size chunks dynamically based on free VRAM.
+			// A fixed value (e.g. 4096) can improve throughput on some models by reducing overhead,
+			// but may cause OOM on tight cards. Only include when explicitly set (> 0).
+			int prefillChunk = ReadInt(profile, "BasaltPrefillChunk", fallback: 0);
+
 			// YaRN context extension: the profile's "Extend context into RAM" checkbox sets
 			// LocalRopeScaling="yarn" and LocalRopeScale=<factor>. For llama-server these are
 			// passed as --rope-scaling/--rope-scale CLI args; for Basalt they go into the model
@@ -711,6 +717,40 @@ namespace FluxMux.Avalonia.Services
 					["port"] = port
 				}
 			};
+			// Add prefill chunk size if explicitly set (> 0). Default is "auto" (dynamic sizing).
+			if (prefillChunk > 0)
+			{
+				var engineConfig = (JsonObject)config["engine"]!;
+				engineConfig["prefill"] = prefillChunk;
+			}
+			// PLE/N-Gram table I/O mode: "ram" keeps the lookup table in fast DDR5 system RAM
+			// (+10-25% overall speed); "nvme" streams from SSD (slower). Default is "ram".
+			string pleIo = ReadString(profile, "BasaltPleIo");
+			if (string.IsNullOrWhiteSpace(pleIo))
+			{
+				pleIo = "ram"; // Default to ram for best speed
+			}
+			var engineConfigForPle = (JsonObject)config["engine"]!;
+			engineConfigForPle["ple-io"] = pleIo;
+			// VRAM reserve in MiB: how much VRAM to leave free for the OS and other apps.
+			// Setting this higher (e.g. 800) lets Basalt pack more MoE experts into VRAM
+			// without spilling into Windows shared GPU memory. Default is 0 (engine default).
+			int vramReserveMib = ReadInt(profile, "BasaltVramReserveMib", fallback: 0);
+			if (vramReserveMib > 0)
+			{
+				var engineConfigForVram = (JsonObject)config["engine"]!;
+				engineConfigForVram["vram-reserve-mib"] = vramReserveMib;
+			}
+			// Relaxed drafting: extra ~20% decode boost on non-greedy sampling. When enabled,
+			// the drafter uses a relaxed acceptance threshold, generating more tokens per
+			// forward pass at the cost of slightly lower quality on edge cases.
+			// Default is 0 (off). Set to 0.5 for a typical boost.
+			double relaxedDrafting = ReadDouble(profile, "BasaltRelaxedDrafting", fallback: 0.0);
+			if (relaxedDrafting > 0.0)
+			{
+				var engineConfigForDraft = (JsonObject)config["engine"]!;
+				engineConfigForDraft["relaxed-drafting"] = relaxedDrafting;
+			}
 			// Pass the expert profile path to the engine when mmap-experts or resident-experts
 			// is on and a profile is specified. Without this, the engine looks in data/profiles/
 			// (relative to its working dir) and fails if it's not there.

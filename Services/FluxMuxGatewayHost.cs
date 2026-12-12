@@ -426,14 +426,6 @@ public sealed class FluxMuxGatewayHost : IDisposable
     public Action? ReportChatCompleted { get; set; }
 
     /// <summary>
-    /// Raised when a chat request is cancelled before the step counter increments. The UI uses
-    /// this to plot a "cancelled" marker in the telemetry graph so the true sequence is shown:
-    /// 38 → 39(cancelled) → 40. A cancelled step is data — it means the model hung, timed out,
-    /// or was superseded.
-    /// </summary>
-    public Action<int>? ReportCancelledStep { get; set; }
-
-    /// <summary>
     /// Set by the gateway when the current request has produced its first VISIBLE content
     /// token. The UI uses this to distinguish a genuine generation transition from an
     /// early SSE/header first-byte notice, which must not switch the bar to "Generating…".
