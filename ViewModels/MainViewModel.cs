@@ -237,6 +237,12 @@ public partial class MainViewModel : ViewModelBase
 {
     public event Action<CloudVariantTreeItemViewModel, bool>? ProfileExpanderRevealRequested;
 
+    // Callbacks to start pulse timers when indicators become visible.
+    // Set by the view (MainWindow) during initialization.
+    public Action? StartAutoTunePulseCallback { get; set; }
+    public Action? StartLiveSwitchPulseCallback { get; set; }
+    public Action? StartStressTestPulseCallback { get; set; }
+
     // Cloud and local expanders both host this view-model as InlineEditor. Only one
     // row may be expanded, or Avalonia moves that visual into the other tree.
     internal bool SuppressProfileExpanderReveal =>
@@ -2423,6 +2429,9 @@ public partial class MainViewModel : ViewModelBase
         if (!value)
         {
             GenerationSpeedText = string.Empty;
+            // Reset the step counter tracking so that when telemetry is re-enabled,
+            // the next step will be plotted from the current counter value.
+            _lastPlottedStepNumber = 0;
         }
         else
         {
@@ -4809,18 +4818,55 @@ public partial class MainViewModel : ViewModelBase
 
         OnPropertyChanged(nameof(ShowGenerationSpeedText));
 
-        // Plot one point on the live telemetry graphs when a turn completes (active -> idle
-        // transition). The snapshot's UpdatedUtc marks when the turn finished; plot it once.
-        if (snapshot is not null
-            && !snapshot.Active
-            && _lastTurnTelemetryActive
-            && snapshot.UpdatedUtc != _lastPlottedTurnUtc)
+        // Plot one point on the live telemetry graphs when the step counter advances.
+        // This is counter-driven, not transition-driven, so fast steps that complete
+        // between polls are still plotted.
+        var currentStep = FluxMuxGatewayHost.SharedStepCounter;
+
+        if (currentStep > _lastPlottedStepNumber && _lastPlottedStepNumber > 0)
         {
-            _lastPlottedTurnUtc = snapshot.UpdatedUtc;
-            PlotStepTelemetry(snapshot);
+            // The counter advanced — a step completed. Capture the step number NOW, before
+            // reading the snapshot, because the counter may advance again before we finish.
+            var stepToPlot = currentStep;
+            // Use the snapshot already read above (line 4802) for consistency between the
+            // display text and the plotted bar. Reading it again could return different data
+            // if a step completed between the two reads.
+            if (snapshot is not null)
+            {
+                var plotted = PlotStepTelemetry(snapshot, stepToPlot);
+                if (!plotted)
+                {
+                    DiagLog($"  Step {stepToPlot} advanced but plot returned false (stress test running)");
+                }
+                _lastPlottedStepNumber = currentStep;
+            }
+            else
+            {
+                // No snapshot available — the step completed but we don't have data for it.
+                // Still advance the counter so we don't keep trying to plot this step.
+                DiagLog($"  Step {stepToPlot} advanced but no snapshot available");
+                _lastPlottedStepNumber = currentStep;
+            }
+        }
+        else if (_lastPlottedStepNumber == 0 && currentStep > 0)
+        {
+            // First poll: initialize to currentStep so we don't flood with points for
+            // steps that completed before the app started.
+            _lastPlottedStepNumber = currentStep;
         }
 
-        _lastTurnTelemetryActive = snapshot?.Active ?? false;
+        // Diagnostic: log the step counter and snapshot state.
+        var wasActive = _lastStepTelemetryActive;
+        var isActive = snapshot?.Active ?? false;
+        if (wasActive != isActive || (snapshot is not null && !isActive))
+        {
+            var tokens = snapshot?.CompletionTokens ?? 0;
+            var tps = snapshot?.TokensPerSecond ?? 0;
+            var updatedUtc = snapshot?.UpdatedUtc.ToString("HH:mm:ss.fff") ?? "null";
+            DiagLog($"TelemetryPoll active={isActive} wasActive={wasActive} step={currentStep} lastPlotted={_lastPlottedStepNumber} tokens={tokens} tps={tps:0.#} updated={updatedUtc}");
+        }
+
+        _lastStepTelemetryActive = snapshot?.Active ?? false;
     }
 
     private void RefreshLastRouteExplanation()
@@ -6805,8 +6851,9 @@ public partial class MainViewModel : ViewModelBase
     // no new UI is needed; the stress test and the turn view are mutually exclusive because the
     // stress test's SetSeries() call re-titles and clears the axes.
     private bool _stepTelemetryArmed;
-    private bool _lastTurnTelemetryActive;
-    private DateTimeOffset _lastPlottedTurnUtc = DateTimeOffset.MinValue;
+    private bool _lastStepTelemetryActive;
+    private DateTimeOffset _lastPlottedStepUtc = DateTimeOffset.MinValue;
+    private int _lastPlottedStepNumber = 0;
     private const int StepTelemetryWindow = 20;
 
     /// <summary>
@@ -6814,30 +6861,32 @@ public partial class MainViewModel : ViewModelBase
     /// <see cref="RefreshGenerationSpeedTelemetry"/> when a step finishes. Gated on the
     /// "Reply speed" telemetry switch, so it is off by default and adds no overhead until the
     /// operator turns it on.
+    /// Returns true if a point was actually plotted, false if skipped (zero tokens, disabled, etc).
     /// </summary>
-    private void PlotStepTelemetry(Services.GenerationSpeedSnapshot snapshot)
+    /// <param name="snapshot">The snapshot data for the completed step.</param>
+    /// <param name="stepNumber">The step number to plot. Captured at the time the counter advanced,
+    /// to avoid race conditions where the counter advances before we finish plotting.</param>
+    private bool PlotStepTelemetry(Services.GenerationSpeedSnapshot snapshot, int stepNumber)
     {
         if (!GenerationSpeedTelemetryEnabled)
         {
-            return;
+            return false;
         }
 
         // Only plot a meaningful point when the turn actually produced tokens.
+        // If tokens are zero, the step completed but produced no output — still plot it
+        // at Y=0 so the bar and label are visible, but mark it as a failure.
         if (snapshot.CompletionTokens <= 0 && snapshot.TokensPerSecond <= 0)
         {
-            return;
+            DiagLog($"PlotStepTelemetry ZERO-TOKENS: step={stepNumber}");
+            // Plot at Y=0 (top of graph) as a failure marker so the step is visible.
+            TelemetryGraph.AddPoint(stepNumber, 0, $"step {stepNumber}: no data", isFailure: true);
+            TelemetryGraphThroughput.AddPoint(stepNumber, 0, $"step {stepNumber}: no data", isFailure: true);
+            return true;
         }
 
-        // Use SharedTurnCounter directly to match the terminal's [step N] log line. The terminal
-        // logs [step N] where N = SharedTurnCounter (see FluxMuxGatewayHost.cs). This ensures the
-        // graph step numbers match the terminal step numbers.
-        //
-        // Note: SharedTurnCounter only advances for real user steps (not probes, not requests that
-        // went through the 503-retry-wait). If a step is aborted (by the safety check, user
-        // cancellation, or error), the counter does NOT advance and no point is plotted. The graph
-        // shows only real steps with contiguous numbering — there are no "gaps" to fill because
-        // aborted steps never get a step number in the first place.
-        var x = FluxMuxGatewayHost.SharedTurnCounter;
+        // Use the step number passed in, not SharedStepCounter, to avoid race conditions.
+        var x = stepNumber;
 
         // Re-title the axes for the step view the first time it is used in this session, so the
         // stress-test axis titles ("Context (tok)") are replaced by "Step". SetSeries clears the
@@ -6867,6 +6916,7 @@ public partial class MainViewModel : ViewModelBase
         // has taken over the graphs, and adding telemetry points would cause residual text.
         if (!StressTestRunning)
         {
+            DiagLog($"PlotStepTelemetry OK: step={x} tokens={snapshot.CompletionTokens} tps={snapshot.TokensPerSecond:0.#} ttft={snapshot.TtftSeconds:0.##}s");
             TelemetryGraph.AddPoint(x, snapshot.TtftSeconds,
                 $"step {x}: {snapshot.TtftSeconds:0.##}s");
             TelemetryGraphThroughput.AddPoint(x, snapshot.TokensPerSecond,
@@ -6876,7 +6926,9 @@ public partial class MainViewModel : ViewModelBase
             // holds points in a public collection; trim the oldest so only the last N steps show.
             TrimStepTelemetryWindow(TelemetryGraph);
             TrimStepTelemetryWindow(TelemetryGraphThroughput);
+            return true;
         }
+        return false;
     }
 
     /// <summary>
@@ -8079,6 +8131,30 @@ public partial class MainViewModel : ViewModelBase
 
     private void AppendDiagnosticEntry(string category, string message, string? entity = null)
         => AppendDiagnosticEntry(category, message, entity, DiagnosticRefreshPriorityBackground);
+
+    /// <summary>
+    /// Writes a diagnostic line to the telemetry graph diagnostic log file.
+    /// Used for debugging telemetry timing issues.
+    /// </summary>
+    private static void DiagLog(string message)
+    {
+        // Diagnostic logging disabled — synchronous file I/O was causing measurable speed
+        // degradation. Re-enable by setting to true for debugging.
+        const bool enabled = false;
+        if (!enabled) return;
+        try
+        {
+            var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AI_Workbench", "Logs");
+            Directory.CreateDirectory(logDir);
+            var logFile = Path.Combine(logDir, "telemetry_graph_diag.log");
+            var line = $"[{DateTime.Now:HH:mm:ss.fff}] {message}";
+            File.AppendAllText(logFile, line + Environment.NewLine);
+        }
+        catch
+        {
+            // Best-effort: don't break the app if logging fails.
+        }
+    }
 
     private void AppendDiagnosticEntry(string category, string message, string? entity, DispatcherPriority refreshPriority)
     {
@@ -12714,6 +12790,14 @@ public partial class MainViewModel : ViewModelBase
         {
             TelemetryGraph.Clear();
             TelemetryGraphThroughput.Clear();
+            // Reset the step counter tracking so the new model's steps start from 1.
+            // Without this, _lastPlottedStepNumber stays at the old model's counter value,
+            // and the new model's steps won't be plotted until the counter catches up.
+            _lastPlottedStepNumber = 0;
+            // Reset the telemetry arming flag so the new model's axes are re-titled.
+            _stepTelemetryArmed = false;
+            _lastStepTelemetryActive = false;
+            _lastPlottedStepUtc = DateTimeOffset.MinValue;
         });
 
         // Post-launch context-fit check: now that the new model is live, query its real
@@ -29606,5 +29690,30 @@ public partial class MainViewModel : ViewModelBase
             && !name.Contains("gateway", StringComparison.OrdinalIgnoreCase)
             && !name.Equals("openai", StringComparison.OrdinalIgnoreCase)
             && !name.Equals("anthropic", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Start pulse timers when indicators become visible.
+    partial void OnAutoTuneIndicatorChanged(string value)
+    {
+        if (!string.IsNullOrEmpty(value))
+        {
+            StartAutoTunePulseCallback?.Invoke();
+        }
+    }
+
+    partial void OnLiveSwitchIndicatorChanged(string value)
+    {
+        if (!string.IsNullOrEmpty(value))
+        {
+            StartLiveSwitchPulseCallback?.Invoke();
+        }
+    }
+
+    partial void OnStressTestIndicatorChanged(string value)
+    {
+        if (!string.IsNullOrEmpty(value))
+        {
+            StartStressTestPulseCallback?.Invoke();
+        }
     }
 }

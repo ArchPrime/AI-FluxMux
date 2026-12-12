@@ -55,6 +55,33 @@ public partial class MainWindow : Window
     private DispatcherTimer? _stressTestPulseTimer;
     private double _stressTestPulsePhase;
 
+    // Cached control references to avoid repeated FindControl tree traversals.
+    // These are populated once during initialization and reused on every timer tick.
+    private global::Avalonia.Controls.Shapes.Path? _cachedTtftTestingBarPath;
+    private global::Avalonia.Controls.Shapes.Path? _cachedThroughputTestingBarPath;
+    private global::Avalonia.Controls.TextBlock? _cachedGenerationPhaseText;
+    private global::Avalonia.Controls.TextBlock? _cachedPrefillStatusText;
+    private global::Avalonia.Controls.TextBlock? _cachedAutoTuneIndicatorText;
+    private global::Avalonia.Controls.TextBlock? _cachedLiveSwitchIndicatorText;
+    private global::Avalonia.Controls.TextBlock? _cachedStressTestIndicatorText;
+    private global::Avalonia.Controls.Canvas? _cachedTtftXAxisCanvas;
+    private global::Avalonia.Controls.Canvas? _cachedThroughputXAxisCanvas;
+    private global::Avalonia.Controls.TextBlock[]? _cachedTtftXLabels;
+    private global::Avalonia.Controls.TextBlock[]? _cachedThroughputXLabels;
+    private global::Avalonia.Controls.Canvas? _cachedTtftYAxisCanvas;
+    private global::Avalonia.Controls.Border? _cachedTtftPlotBorder;
+    private global::Avalonia.Controls.TextBlock[]? _cachedTtftYLabels;
+    private global::Avalonia.Controls.Shapes.Rectangle[]? _cachedTtftYTicks;
+    private global::Avalonia.Controls.Canvas? _cachedThroughputYAxisCanvas;
+    private global::Avalonia.Controls.Border? _cachedThroughputPlotBorder;
+    private global::Avalonia.Controls.TextBlock[]? _cachedThroughputYLabels;
+    private global::Avalonia.Controls.Shapes.Rectangle[]? _cachedThroughputYTicks;
+    private global::Avalonia.Controls.Canvas? _cachedTtftBarValueCanvas;
+    private global::Avalonia.Controls.Canvas? _cachedThroughputBarValueCanvas;
+    private global::Avalonia.Controls.TextBlock[]? _cachedTtftBarValues;
+    private global::Avalonia.Controls.TextBlock[]? _cachedThroughputBarValues;
+    private bool _controlsCached;
+
     static MainWindow()
     {
         // Class handlers fire before instance handlers, so these stop scroll-into-view
@@ -257,19 +284,30 @@ public partial class MainWindow : Window
             Interval = TimeSpan.FromMilliseconds(50)
         };
         _autoTunePulseTimer.Tick += OnAutoTunePulseTick;
-        _autoTunePulseTimer.Start();
+        // Timer is started/stopped on demand when the indicator becomes visible/invisible.
         _liveSwitchPulseTimer = new DispatcherTimer
         {
             Interval = TimeSpan.FromMilliseconds(50)
         };
         _liveSwitchPulseTimer.Tick += OnLiveSwitchPulseTick;
-        _liveSwitchPulseTimer.Start();
+        // Timer is started/stopped on demand when the indicator becomes visible/invisible.
         _stressTestPulseTimer = new DispatcherTimer
         {
             Interval = TimeSpan.FromMilliseconds(50)
         };
         _stressTestPulseTimer.Tick += OnStressTestPulseTick;
-        _stressTestPulseTimer.Start();
+        // Timer is started/stopped on demand when the indicator becomes visible/invisible.
+
+        // Cache control references to avoid repeated FindControl tree traversals on every tick.
+        CacheControlReferences();
+
+        // Wire up callbacks so the ViewModel can start the timers when indicators become visible.
+        if (DataContext is MainViewModel viewModel)
+        {
+            viewModel.StartAutoTunePulseCallback = StartAutoTunePulse;
+            viewModel.StartLiveSwitchPulseCallback = StartLiveSwitchPulse;
+            viewModel.StartStressTestPulseCallback = StartStressTestPulse;
+        }
     }
 
     private void ApplySavedGeometry(MainViewModel vm)
@@ -292,6 +330,95 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// Caches control references to avoid repeated FindControl tree traversals on every timer tick.
+    /// Called once during initialization.
+    /// </summary>
+    private void CacheControlReferences()
+    {
+        if (_controlsCached) return;
+        
+        _cachedTtftTestingBarPath = this.FindControl<global::Avalonia.Controls.Shapes.Path>("TtftTestingBarPath");
+        _cachedThroughputTestingBarPath = this.FindControl<global::Avalonia.Controls.Shapes.Path>("ThroughputTestingBarPath");
+        _cachedGenerationPhaseText = this.FindControl<global::Avalonia.Controls.TextBlock>("GenerationPhaseTextBlock");
+        _cachedPrefillStatusText = this.FindControl<global::Avalonia.Controls.TextBlock>("PrefillStatusTextBlock");
+        _cachedAutoTuneIndicatorText = this.FindControl<global::Avalonia.Controls.TextBlock>("AutoTuneIndicatorText");
+        _cachedLiveSwitchIndicatorText = this.FindControl<global::Avalonia.Controls.TextBlock>("LiveSwitchIndicatorText");
+        _cachedStressTestIndicatorText = this.FindControl<global::Avalonia.Controls.TextBlock>("StressTestIndicatorText");
+        
+        _cachedTtftXAxisCanvas = this.FindControl<global::Avalonia.Controls.Canvas>("TtftXAxisLabelCanvas");
+        _cachedThroughputXAxisCanvas = this.FindControl<global::Avalonia.Controls.Canvas>("ThroughputXAxisLabelCanvas");
+        
+        _cachedTtftYAxisCanvas = this.FindControl<global::Avalonia.Controls.Canvas>("TtftYAxisLabelCanvas");
+        _cachedTtftPlotBorder = this.FindControl<global::Avalonia.Controls.Border>("TtftPlotBorder");
+        _cachedThroughputYAxisCanvas = this.FindControl<global::Avalonia.Controls.Canvas>("ThroughputYAxisLabelCanvas");
+        _cachedThroughputPlotBorder = this.FindControl<global::Avalonia.Controls.Border>("ThroughputPlotBorder");
+        
+        _cachedTtftBarValueCanvas = this.FindControl<global::Avalonia.Controls.Canvas>("TtftBarValueLabelCanvas");
+        _cachedThroughputBarValueCanvas = this.FindControl<global::Avalonia.Controls.Canvas>("ThroughputBarValueLabelCanvas");
+        
+        _controlsCached = true;
+        
+        // Cache label arrays (these are large, so cache them separately)
+        _cachedTtftXLabels = new[] {
+            this.FindControl<TextBlock>("TtftXLabel1"), this.FindControl<TextBlock>("TtftXLabel2"),
+            this.FindControl<TextBlock>("TtftXLabel3"), this.FindControl<TextBlock>("TtftXLabel4"),
+            this.FindControl<TextBlock>("TtftXLabel5"), this.FindControl<TextBlock>("TtftXLabel6"),
+            this.FindControl<TextBlock>("TtftXLabel7"), this.FindControl<TextBlock>("TtftXLabel8"),
+            this.FindControl<TextBlock>("TtftXLabel9"), this.FindControl<TextBlock>("TtftXLabel10"),
+            this.FindControl<TextBlock>("TtftXLabel11"), this.FindControl<TextBlock>("TtftXLabel12"),
+            this.FindControl<TextBlock>("TtftXLabel13"), this.FindControl<TextBlock>("TtftXLabel14"),
+            this.FindControl<TextBlock>("TtftXLabel15"), this.FindControl<TextBlock>("TtftXLabel16"),
+        };
+        _cachedThroughputXLabels = new[] {
+            this.FindControl<TextBlock>("ThroughputXLabel1"), this.FindControl<TextBlock>("ThroughputXLabel2"),
+            this.FindControl<TextBlock>("ThroughputXLabel3"), this.FindControl<TextBlock>("ThroughputXLabel4"),
+            this.FindControl<TextBlock>("ThroughputXLabel5"), this.FindControl<TextBlock>("ThroughputXLabel6"),
+            this.FindControl<TextBlock>("ThroughputXLabel7"), this.FindControl<TextBlock>("ThroughputXLabel8"),
+            this.FindControl<TextBlock>("ThroughputXLabel9"), this.FindControl<TextBlock>("ThroughputXLabel10"),
+            this.FindControl<TextBlock>("ThroughputXLabel11"), this.FindControl<TextBlock>("ThroughputXLabel12"),
+            this.FindControl<TextBlock>("ThroughputXLabel13"), this.FindControl<TextBlock>("ThroughputXLabel14"),
+            this.FindControl<TextBlock>("ThroughputXLabel15"), this.FindControl<TextBlock>("ThroughputXLabel16"),
+        };
+        
+        _cachedTtftYLabels = new[] {
+            this.FindControl<TextBlock>("TtftYLabelMax"), this.FindControl<TextBlock>("TtftYLabel75"),
+            this.FindControl<TextBlock>("TtftYLabel50"), this.FindControl<TextBlock>("TtftYLabel25"),
+            this.FindControl<TextBlock>("TtftYLabelMin"),
+        };
+        _cachedTtftYTicks = new[] {
+            this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("TtftYTick0"),
+            this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("TtftYTick1"),
+            this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("TtftYTick2"),
+            this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("TtftYTick3"),
+            this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("TtftYTick4"),
+        };
+        
+        _cachedThroughputYLabels = new[] {
+            this.FindControl<TextBlock>("ThroughputYLabelMax"), this.FindControl<TextBlock>("ThroughputYLabel75"),
+            this.FindControl<TextBlock>("ThroughputYLabel50"), this.FindControl<TextBlock>("ThroughputYLabel25"),
+            this.FindControl<TextBlock>("ThroughputYLabelMin"),
+        };
+        _cachedThroughputYTicks = new[] {
+            this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("ThroughputYTick0"),
+            this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("ThroughputYTick1"),
+            this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("ThroughputYTick2"),
+            this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("ThroughputYTick3"),
+            this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("ThroughputYTick4"),
+        };
+        
+        _cachedTtftBarValues = new[] {
+            this.FindControl<TextBlock>("TtftBarValue1"), this.FindControl<TextBlock>("TtftBarValue2"),
+            this.FindControl<TextBlock>("TtftBarValue3"), this.FindControl<TextBlock>("TtftBarValue4"),
+            this.FindControl<TextBlock>("TtftBarValue5"), this.FindControl<TextBlock>("TtftBarValue6"),
+        };
+        _cachedThroughputBarValues = new[] {
+            this.FindControl<TextBlock>("ThroughputBarValue1"), this.FindControl<TextBlock>("ThroughputBarValue2"),
+            this.FindControl<TextBlock>("ThroughputBarValue3"), this.FindControl<TextBlock>("ThroughputBarValue4"),
+            this.FindControl<TextBlock>("ThroughputBarValue5"), this.FindControl<TextBlock>("ThroughputBarValue6"),
+        };
+    }
+
     private void OnStressBarPulseTick(object? sender, EventArgs e)
     {
         _stressBarPulsePhase += 0.05;
@@ -300,15 +427,13 @@ public partial class MainWindow : Window
             _stressBarPulsePhase -= Math.PI * 2.0;
         }
         var opacity = 0.3 + 0.15 * Math.Sin(_stressBarPulsePhase);
-        var path = this.FindControl<global::Avalonia.Controls.Shapes.Path>("TtftTestingBarPath");
-        if (path is { IsVisible: true })
+        if (_cachedTtftTestingBarPath is { IsVisible: true })
         {
-            path.Opacity = opacity;
+            _cachedTtftTestingBarPath.Opacity = opacity;
         }
-        var path2 = this.FindControl<global::Avalonia.Controls.Shapes.Path>("ThroughputTestingBarPath");
-        if (path2 is { IsVisible: true })
+        if (_cachedThroughputTestingBarPath is { IsVisible: true })
         {
-            path2.Opacity = opacity;
+            _cachedThroughputTestingBarPath.Opacity = opacity;
         }
         // Drive the scroll animation FIRST so the bars, bar value labels, and X-axis labels
         // are all positioned based on the same (newest) scroll offset. Previously the labels
@@ -328,22 +453,26 @@ public partial class MainWindow : Window
             _generationTextPulsePhase -= Math.PI * 2.0;
         }
         var opacity = 0.3 + 0.7 * (0.5 + 0.5 * Math.Sin(_generationTextPulsePhase));
-        var text = this.FindControl<global::Avalonia.Controls.TextBlock>("GenerationPhaseTextBlock");
-        if (text is { IsVisible: true })
+        if (_cachedGenerationPhaseText is { IsVisible: true })
         {
-            text.Opacity = opacity;
+            _cachedGenerationPhaseText.Opacity = opacity;
         }
         // Pulse the "Prefilling context…" label with the same rhythm, so the prefill phase
         // shows the same live-activity feedback as the generation phase.
-        var prefillText = this.FindControl<global::Avalonia.Controls.TextBlock>("PrefillStatusTextBlock");
-        if (prefillText is { IsVisible: true })
+        if (_cachedPrefillStatusText is { IsVisible: true })
         {
-            prefillText.Opacity = opacity;
+            _cachedPrefillStatusText.Opacity = opacity;
         }
     }
 
     private void OnAutoTunePulseTick(object? sender, EventArgs e)
     {
+        if (_cachedAutoTuneIndicatorText is not { IsVisible: true })
+        {
+            // Indicator is hidden — stop the timer to avoid unnecessary dispatcher work.
+            _autoTunePulseTimer?.Stop();
+            return;
+        }
         _autoTunePulsePhase += 0.08;
         if (_autoTunePulsePhase > Math.PI * 2.0)
         {
@@ -351,43 +480,67 @@ public partial class MainWindow : Window
         }
         // Pulse between 0.5 and 1.0 opacity for a subtle but noticeable effect.
         var opacity = 0.5 + 0.5 * (0.5 + 0.5 * Math.Sin(_autoTunePulsePhase));
-        var indicator = this.FindControl<global::Avalonia.Controls.TextBlock>("AutoTuneIndicatorText");
-        if (indicator is { IsVisible: true })
-        {
-            indicator.Opacity = opacity;
-        }
+        _cachedAutoTuneIndicatorText.Opacity = opacity;
     }
 
     private void OnLiveSwitchPulseTick(object? sender, EventArgs e)
     {
+        if (_cachedLiveSwitchIndicatorText is not { IsVisible: true })
+        {
+            _liveSwitchPulseTimer?.Stop();
+            return;
+        }
         _liveSwitchPulsePhase += 0.08;
         if (_liveSwitchPulsePhase > Math.PI * 2.0)
         {
             _liveSwitchPulsePhase -= Math.PI * 2.0;
         }
-        // Pulse between 0.5 and 1.0 opacity for a subtle but noticeable effect.
         var opacity = 0.5 + 0.5 * (0.5 + 0.5 * Math.Sin(_liveSwitchPulsePhase));
-        var indicator = this.FindControl<global::Avalonia.Controls.TextBlock>("LiveSwitchIndicatorText");
-        if (indicator is { IsVisible: true })
-        {
-            indicator.Opacity = opacity;
-        }
+        _cachedLiveSwitchIndicatorText.Opacity = opacity;
     }
 
     private void OnStressTestPulseTick(object? sender, EventArgs e)
     {
+        if (_cachedStressTestIndicatorText is not { IsVisible: true })
+        {
+            _stressTestPulseTimer?.Stop();
+            return;
+        }
         _stressTestPulsePhase += 0.08;
         if (_stressTestPulsePhase > Math.PI * 2.0)
         {
             _stressTestPulsePhase -= Math.PI * 2.0;
         }
-        // Pulse between 0.5 and 1.0 opacity for a subtle but noticeable effect.
         var opacity = 0.5 + 0.5 * (0.5 + 0.5 * Math.Sin(_stressTestPulsePhase));
-        var indicator = this.FindControl<global::Avalonia.Controls.TextBlock>("StressTestIndicatorText");
-        if (indicator is { IsVisible: true })
-        {
-            indicator.Opacity = opacity;
-        }
+        _cachedStressTestIndicatorText.Opacity = opacity;
+    }
+
+    /// <summary>
+    /// Restarts the AutoTune pulse timer when the indicator becomes visible.
+    /// Called from the ViewModel when AutoTuneIndicator is set to a non-empty string.
+    /// </summary>
+    public void StartAutoTunePulse()
+    {
+        _autoTunePulsePhase = 0;
+        _autoTunePulseTimer?.Start();
+    }
+
+    /// <summary>
+    /// Restarts the LiveSwitch pulse timer when the indicator becomes visible.
+    /// </summary>
+    public void StartLiveSwitchPulse()
+    {
+        _liveSwitchPulsePhase = 0;
+        _liveSwitchPulseTimer?.Start();
+    }
+
+    /// <summary>
+    /// Restarts the StressTest pulse timer when the indicator becomes visible.
+    /// </summary>
+    public void StartStressTestPulse()
+    {
+        _stressTestPulsePhase = 0;
+        _stressTestPulseTimer?.Start();
     }
 
     private void StartHailMaryPulse()
@@ -524,47 +677,19 @@ public partial class MainWindow : Window
         }
 
         PositionYAxisLabelSet(
-            this.FindControl<Canvas>("TtftYAxisLabelCanvas"),
-            this.FindControl<global::Avalonia.Controls.Border>("TtftPlotBorder"),
-            new[]
-            {
-                this.FindControl<TextBlock>("TtftYLabelMax"),
-                this.FindControl<TextBlock>("TtftYLabel75"),
-                this.FindControl<TextBlock>("TtftYLabel50"),
-                this.FindControl<TextBlock>("TtftYLabel25"),
-                this.FindControl<TextBlock>("TtftYLabelMin"),
-            },
+            _cachedTtftYAxisCanvas,
+            _cachedTtftPlotBorder,
+            _cachedTtftYLabels ?? Array.Empty<TextBlock>(),
             new[] { vm.TelemetryGraph.YAxisMax, vm.TelemetryGraph.YAxis75, vm.TelemetryGraph.YAxis50, vm.TelemetryGraph.YAxis25, vm.TelemetryGraph.YAxisMin },
-            new[]
-            {
-                this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("TtftYTick0"),
-                this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("TtftYTick1"),
-                this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("TtftYTick2"),
-                this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("TtftYTick3"),
-                this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("TtftYTick4"),
-            },
+            _cachedTtftYTicks ?? Array.Empty<global::Avalonia.Controls.Shapes.Rectangle>(),
             vm.TelemetryGraph.IsPlotVisible);
 
         PositionYAxisLabelSet(
-            this.FindControl<Canvas>("ThroughputYAxisLabelCanvas"),
-            this.FindControl<global::Avalonia.Controls.Border>("ThroughputPlotBorder"),
-            new[]
-            {
-                this.FindControl<TextBlock>("ThroughputYLabelMax"),
-                this.FindControl<TextBlock>("ThroughputYLabel75"),
-                this.FindControl<TextBlock>("ThroughputYLabel50"),
-                this.FindControl<TextBlock>("ThroughputYLabel25"),
-                this.FindControl<TextBlock>("ThroughputYLabelMin"),
-            },
+            _cachedThroughputYAxisCanvas,
+            _cachedThroughputPlotBorder,
+            _cachedThroughputYLabels ?? Array.Empty<TextBlock>(),
             new[] { vm.TelemetryGraphThroughput.YAxisMax, vm.TelemetryGraphThroughput.YAxis75, vm.TelemetryGraphThroughput.YAxis50, vm.TelemetryGraphThroughput.YAxis25, vm.TelemetryGraphThroughput.YAxisMin },
-            new[]
-            {
-                this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("ThroughputYTick0"),
-                this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("ThroughputYTick1"),
-                this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("ThroughputYTick2"),
-                this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("ThroughputYTick3"),
-                this.FindControl<global::Avalonia.Controls.Shapes.Rectangle>("ThroughputYTick4"),
-            },
+            _cachedThroughputYTicks ?? Array.Empty<global::Avalonia.Controls.Shapes.Rectangle>(),
             vm.TelemetryGraphThroughput.IsPlotVisible);
     }
 
@@ -678,49 +803,13 @@ public partial class MainWindow : Window
         }
 
         PositionAxisLabelSet(
-            this.FindControl<Canvas>("TtftXAxisLabelCanvas"),
-            new[]
-            {
-                this.FindControl<TextBlock>("TtftXLabel1"),
-                this.FindControl<TextBlock>("TtftXLabel2"),
-                this.FindControl<TextBlock>("TtftXLabel3"),
-                this.FindControl<TextBlock>("TtftXLabel4"),
-                this.FindControl<TextBlock>("TtftXLabel5"),
-                this.FindControl<TextBlock>("TtftXLabel6"),
-                this.FindControl<TextBlock>("TtftXLabel7"),
-                this.FindControl<TextBlock>("TtftXLabel8"),
-                this.FindControl<TextBlock>("TtftXLabel9"),
-                this.FindControl<TextBlock>("TtftXLabel10"),
-                this.FindControl<TextBlock>("TtftXLabel11"),
-                this.FindControl<TextBlock>("TtftXLabel12"),
-                this.FindControl<TextBlock>("TtftXLabel13"),
-                this.FindControl<TextBlock>("TtftXLabel14"),
-                this.FindControl<TextBlock>("TtftXLabel15"),
-                this.FindControl<TextBlock>("TtftXLabel16"),
-            },
+            _cachedTtftXAxisCanvas,
+            _cachedTtftXLabels ?? Array.Empty<TextBlock>(),
             vm.TelemetryGraph.XAxisLabels);
 
         PositionAxisLabelSet(
-            this.FindControl<Canvas>("ThroughputXAxisLabelCanvas"),
-            new[]
-            {
-                this.FindControl<TextBlock>("ThroughputXLabel1"),
-                this.FindControl<TextBlock>("ThroughputXLabel2"),
-                this.FindControl<TextBlock>("ThroughputXLabel3"),
-                this.FindControl<TextBlock>("ThroughputXLabel4"),
-                this.FindControl<TextBlock>("ThroughputXLabel5"),
-                this.FindControl<TextBlock>("ThroughputXLabel6"),
-                this.FindControl<TextBlock>("ThroughputXLabel7"),
-                this.FindControl<TextBlock>("ThroughputXLabel8"),
-                this.FindControl<TextBlock>("ThroughputXLabel9"),
-                this.FindControl<TextBlock>("ThroughputXLabel10"),
-                this.FindControl<TextBlock>("ThroughputXLabel11"),
-                this.FindControl<TextBlock>("ThroughputXLabel12"),
-                this.FindControl<TextBlock>("ThroughputXLabel13"),
-                this.FindControl<TextBlock>("ThroughputXLabel14"),
-                this.FindControl<TextBlock>("ThroughputXLabel15"),
-                this.FindControl<TextBlock>("ThroughputXLabel16"),
-            },
+            _cachedThroughputXAxisCanvas,
+            _cachedThroughputXLabels ?? Array.Empty<TextBlock>(),
             vm.TelemetryGraphThroughput.XAxisLabels);
     }
 
@@ -795,29 +884,13 @@ public partial class MainWindow : Window
         }
 
         PositionBarValueLabelSet(
-            this.FindControl<Canvas>("TtftBarValueLabelCanvas"),
-            new[]
-            {
-                this.FindControl<TextBlock>("TtftBarValue1"),
-                this.FindControl<TextBlock>("TtftBarValue2"),
-                this.FindControl<TextBlock>("TtftBarValue3"),
-                this.FindControl<TextBlock>("TtftBarValue4"),
-                this.FindControl<TextBlock>("TtftBarValue5"),
-                this.FindControl<TextBlock>("TtftBarValue6"),
-            },
+            _cachedTtftBarValueCanvas,
+            _cachedTtftBarValues ?? Array.Empty<TextBlock>(),
             vm.TelemetryGraph);
 
         PositionBarValueLabelSet(
-            this.FindControl<Canvas>("ThroughputBarValueLabelCanvas"),
-            new[]
-            {
-                this.FindControl<TextBlock>("ThroughputBarValue1"),
-                this.FindControl<TextBlock>("ThroughputBarValue2"),
-                this.FindControl<TextBlock>("ThroughputBarValue3"),
-                this.FindControl<TextBlock>("ThroughputBarValue4"),
-                this.FindControl<TextBlock>("ThroughputBarValue5"),
-                this.FindControl<TextBlock>("ThroughputBarValue6"),
-            },
+            _cachedThroughputBarValueCanvas,
+            _cachedThroughputBarValues ?? Array.Empty<TextBlock>(),
             vm.TelemetryGraphThroughput);
     }
 

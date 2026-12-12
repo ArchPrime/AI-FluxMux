@@ -2618,12 +2618,12 @@
                                                         </Viewbox>
                                                         <!-- Bar value labels: overlay Canvas (same cell as the Viewbox) using                                             the same font as axis labels. Positioned by code-behind in pixel space. -->
                                                         <Canvas x:Name="TtftBarValueLabelCanvas" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" IsHitTestVisible="False" ClipToBounds="True">
-                                                            <TextBlock x:Name="TtftBarValue1" Text="{Binding TelemetryGraph.BarValueText1}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#D0D5DD" />
-                                                            <TextBlock x:Name="TtftBarValue2" Text="{Binding TelemetryGraph.BarValueText2}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#D0D5DD" />
-                                                            <TextBlock x:Name="TtftBarValue3" Text="{Binding TelemetryGraph.BarValueText3}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#D0D5DD" />
-                                                            <TextBlock x:Name="TtftBarValue4" Text="{Binding TelemetryGraph.BarValueText4}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#D0D5DD" />
-                                                            <TextBlock x:Name="TtftBarValue5" Text="{Binding TelemetryGraph.BarValueText5}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#D0D5DD" />
-                                                            <TextBlock x:Name="TtftBarValue6" Text="{Binding TelemetryGraph.BarValueText6}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#D0D5DD" />
+                                                            <TextBlock x:Name="TtftBarValue1" Text="{Binding TelemetryGraph.BarValueText1}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#FBBF24" />
+                                                            <TextBlock x:Name="TtftBarValue2" Text="{Binding TelemetryGraph.BarValueText2}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#FBBF24" />
+                                                            <TextBlock x:Name="TtftBarValue3" Text="{Binding TelemetryGraph.BarValueText3}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#FBBF24" />
+                                                            <TextBlock x:Name="TtftBarValue4" Text="{Binding TelemetryGraph.BarValueText4}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#FBBF24" />
+                                                            <TextBlock x:Name="TtftBarValue5" Text="{Binding TelemetryGraph.BarValueText5}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#FBBF24" />
+                                                            <TextBlock x:Name="TtftBarValue6" Text="{Binding TelemetryGraph.BarValueText6}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#FBBF24" />
                                                         </Canvas>
                                                     </Grid>
                                                 </Border>
@@ -2723,12 +2723,12 @@
                                                         </Viewbox>
                                                         <!-- Bar value labels: overlay Canvas using same font as axis labels -->
                                                         <Canvas x:Name="ThroughputBarValueLabelCanvas" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" IsHitTestVisible="False" ClipToBounds="True">
-                                                            <TextBlock x:Name="ThroughputBarValue1" Text="{Binding TelemetryGraphThroughput.BarValueText1}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#D0D5DD" />
-                                                            <TextBlock x:Name="ThroughputBarValue2" Text="{Binding TelemetryGraphThroughput.BarValueText2}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#D0D5DD" />
-                                                            <TextBlock x:Name="ThroughputBarValue3" Text="{Binding TelemetryGraphThroughput.BarValueText3}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#D0D5DD" />
-                                                            <TextBlock x:Name="ThroughputBarValue4" Text="{Binding TelemetryGraphThroughput.BarValueText4}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#D0D5DD" />
-                                                            <TextBlock x:Name="ThroughputBarValue5" Text="{Binding TelemetryGraphThroughput.BarValueText5}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#D0D5DD" />
-                                                            <TextBlock x:Name="ThroughputBarValue6" Text="{Binding TelemetryGraphThroughput.BarValueText6}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#D0D5DD" />
+                                                            <TextBlock x:Name="ThroughputBarValue1" Text="{Binding TelemetryGraphThroughput.BarValueText1}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#FBBF24" />
+                                                            <TextBlock x:Name="ThroughputBarValue2" Text="{Binding TelemetryGraphThroughput.BarValueText2}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#FBBF24" />
+                                                            <TextBlock x:Name="ThroughputBarValue3" Text="{Binding TelemetryGraphThroughput.BarValueText3}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#FBBF24" />
+                                                            <TextBlock x:Name="ThroughputBarValue4" Text="{Binding TelemetryGraphThroughput.BarValueText4}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#FBBF24" />
+                                                            <TextBlock x:Name="ThroughputBarValue5" Text="{Binding TelemetryGraphThroughput.BarValueText5}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#FBBF24" />
+                                                            <TextBlock x:Name="ThroughputBarValue6" Text="{Binding TelemetryGraphThroughput.BarValueText6}" FontSize="{DynamicResource FluxFontSizeTiny}" Opacity="0.85" Foreground="#FBBF24" />
                                                         </Canvas>
                                                     </Grid>
                                                 </Border>

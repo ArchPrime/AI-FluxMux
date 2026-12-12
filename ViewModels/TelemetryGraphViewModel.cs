@@ -460,6 +460,7 @@ public partial class TelemetryGraphViewModel : ViewModelBase
             return;
         }
         _scrollOffset = clamped;
+        DiagLog($"ScrollTo offset={clamped:F3} points={Points.Count} scrollWindow={_scrollWindow}");
         UpdateGraphStrings();
     }
 
@@ -639,9 +640,9 @@ public partial class TelemetryGraphViewModel : ViewModelBase
         if (nx > 100) nx = 100;
 
         // Push the boundary to the right edge of the bar centered on this fill level (bars are
-        // 7 units wide, so half-width is 3.5) so the line/hatch start just past the bar instead
+        // 5 units wide, so half-width is 2.5) so the line/hatch start just past the bar instead
         // of crossing it.
-        const double barHalfWidth = 3.5;
+        const double barHalfWidth = 2.5;
         var lineX = Math.Min(100.0, nx + barHalfWidth);
 
         // The dotted vertical line is at the boundary X; the hatched fill extends from there
@@ -809,6 +810,10 @@ public partial class TelemetryGraphViewModel : ViewModelBase
 
     private static void DiagLog(string message)
     {
+        // Diagnostic logging disabled — synchronous file I/O on the UI thread was causing
+        // measurable speed degradation. Re-enable by setting to true for debugging.
+        const bool enabled = false;
+        if (!enabled) return;
         try
         {
             var path = Path.Combine(
@@ -882,7 +887,7 @@ public partial class TelemetryGraphViewModel : ViewModelBase
         }
 
         UpdateGraphStrings();
-        DiagLog($"AddPoint x={x} y={y} label='{label}' failure={isFailure} totalPoints={Points.Count}");
+        DiagLog($"AddPoint x={x} y={y} label='{label}' failure={isFailure} totalPoints={Points.Count} scrollMode={_scrollMode} scrollOffset={_scrollOffset:F3}");
     }
 
     /// <summary>
@@ -1187,16 +1192,17 @@ public partial class TelemetryGraphViewModel : ViewModelBase
                 // Offset by half a bar width to the right so the leftmost bar's full width is
                 // visible (its left edge sits at 0 instead of -3.5). The rightmost position is
                 // usually empty, so clipping the newest bar on the right is acceptable.
-                const double barWidthOffset = 3.5; // half of the 7.0-unit bar width
+                const double barWidthOffset = 2.5; // half of the 5.0-unit bar width (matches BuildBarPath)
                 var newest = _maxX; // the most recent turn index
                 var slot = 100.0 / _scrollWindow;
                 nx = 100.0 - (newest - p.X + _scrollOffset) * slot + barWidthOffset;
-                // Skip bars that are entirely off-screen. The bar width is 7.0 units, so a bar
-                // centered at nx is visible when nx-3.5 < 100 AND nx+3.5 > 0, i.e. nx > -3.5 AND
-                // nx < 103.5. (12 Jan: the previous threshold of -2.5/102.5 assumed a 5.0-unit
+                // Skip bars that are entirely off-screen. The bar width is 5.0 units, so a bar
+                // centered at nx is visible when nx-2.5 < 100 AND nx+2.5 > 0, i.e. nx > -2.5 AND
+                // nx < 102.5. (12 Jan: the previous threshold of -3.5/103.5 assumed a 7.0-unit
                 // bar width, which caused bars to disappear and reappear as they scrolled.)
-                if (nx < -3.5 || nx > 103.5)
+                if (nx < -2.5 || nx > 102.5)
                 {
+                    DiagLog($"  SKIP bar p.X={p.X} nx={nx:F2} (off-screen) scrollOffset={_scrollOffset:F3} newest={newest}");
                     continue;
                 }
             }
@@ -1250,6 +1256,8 @@ public partial class TelemetryGraphViewModel : ViewModelBase
                 successPoints.Append(coord);
                 successList.Add(new Point(nx, screenY));
                 successRawY.Add(p.Y); // store the raw data Y value for the label
+                if (_scrollMode)
+                    DiagLog($"  PLOT bar p.X={p.X} nx={nx:F2} screenY={screenY:F2} scrollOffset={_scrollOffset:F3}");
             }
         }
 
@@ -1320,7 +1328,7 @@ public partial class TelemetryGraphViewModel : ViewModelBase
                 bool visible = false;
                 for (int si = 0; si < successList.Count; si++)
                 {
-                    if (Math.Abs(successList[si].X - (100.0 - (_maxX - pt.X + _scrollOffset) * (100.0 / _scrollWindow) + 3.5)) < 0.01)
+                    if (Math.Abs(successList[si].X - (100.0 - (_maxX - pt.X + _scrollOffset) * (100.0 / _scrollWindow) + 2.5)) < 0.01)
                     {
                         screenX = successList[si].X;
                         screenY = successList[si].Y;
@@ -1394,6 +1402,12 @@ public partial class TelemetryGraphViewModel : ViewModelBase
         BarValueX5 = xValues[4];
         BarValueX6 = xValues[5];
 
+        // Diagnostic: dump the actual bar path and label values to see what's being rendered.
+        DiagLog($"  BarPathData='{barPath}'");
+        DiagLog($"  BarValueText=[{textValues[0]}|{textValues[1]}|{textValues[2]}|{textValues[3]}|{textValues[4]}|{textValues[5]}]");
+        DiagLog($"  BarValueX=[{xValues[0]:0.#}|{xValues[1]:0.#}|{xValues[2]:0.#}|{xValues[3]:0.#}|{xValues[4]:0.#}|{xValues[5]:0.#}]");
+        DiagLog($"  BarValueY=[{yValues[0]:0.#}|{yValues[1]:0.#}|{yValues[2]:0.#}|{yValues[3]:0.#}|{yValues[4]:0.#}|{yValues[5]:0.#}]");
+
         // Update the axis labels based on the actual data range.
         UpdateAxisLabels();
 
@@ -1452,7 +1466,7 @@ public partial class TelemetryGraphViewModel : ViewModelBase
                 {
                     continue;
                 }
-                var screenX = 100.0 - (newest - turnIndex + _scrollOffset) * slot + 3.5; // +3.5 = half bar width offset (matches bar positioning)
+                var screenX = 100.0 - (newest - turnIndex + _scrollOffset) * slot + 2.5; // +2.5 = half bar width offset (matches bar positioning)
                 // Skip labels that have scrolled fully off the left edge (or not yet entered).
                 if (screenX < -5.0 || screenX > 105.0)
                 {
@@ -1476,6 +1490,9 @@ public partial class TelemetryGraphViewModel : ViewModelBase
                     SetXAxisLabelProp(i, string.Empty, 0.0);
                 }
             }
+            // Diagnostic: dump the X-axis labels to see what's being rendered.
+            var xAxisLog = string.Join("|", XAxisLabels.Select(l => $"{l.Text}@{l.Position:0.#}"));
+            DiagLog($"  XAxisLabels=[{xAxisLog}] count={XAxisLabels.Count}");
             UpdateYAxisDataRangeLabels();
             return;
         }

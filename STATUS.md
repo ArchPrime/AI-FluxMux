@@ -2,6 +2,44 @@
 
 **New chat? Read `BRIEFING.md` first** — it has the specific open items, key file map, and testing instructions.
 
+## ✅ RESOLVED: Telemetry Graph — Missing Bars (12/13)
+
+**Root cause:** The telemetry plotting relied on detecting the active→idle transition, which was missed when steps completed between polls (750ms interval). Fast steps that completed entirely between polls were never plotted.
+
+**Fix:** Changed from transition-driven to **counter-driven** plotting:
+1. Plot whenever `SharedStepCounter` advances, not just when the active→idle transition is detected
+2. Use `ReadLastCompletedSnapshot()` to get the data for the step that just finished, even if the next step has already started
+3. Zero-token steps are now plotted as failure markers (red dashed line at Y=0) instead of being silently skipped
+
+**Result:** No bars are missing. The graph renders smoothly with all steps visible.
+
+**Additional fixes:**
+- Bar width consistency: changed clipping/positioning from 3.5 to 2.5 to match the actual 5.0-unit bar width
+- Bar value labels: changed from gray (`#D0D5DD`) to amber (`#FBBF24`)
+- Variable renaming: "turn" → "step" throughout
+- Diagnostic logging: added comprehensive logging to track plotting, scrolling, and step gaps
+
+**Status:** Resolved. The counter-driven approach ensures every step is plotted, even fast steps that complete between polls.
+
+## 🔴 OPEN: "llama-server ready" status shown for Basalt models (12/13)
+
+**Symptom (user report):** On restart with a Basalt model, the status bar reports "llama-server ready" even though the backend is Basalt (not llama-server). The model eventually launched on a second attempt.
+
+**Impact:** Misleading status message — the user sees "llama-server ready" when the backend is actually Basalt. This could confuse users about which engine is running.
+
+**Likely cause:** The readiness check (`EnsureHarnessModelRouteReadyAsync` or similar) is not distinguishing between llama-server and Basalt backends when setting the status message.
+
+**Next steps:**
+1. Find where the "llama-server ready" status message is set
+2. Check if it's using a hardcoded string or if it's checking the backend type
+3. Update the status message to reflect the actual backend (e.g., "Basalt ready" for Basalt models)
+
+**Key files:**
+- `ViewModels/MainViewModel.cs` — `EnsureHarnessModelRouteReadyAsync`, `StatusMessage` assignments
+- `Services/FluxMuxRuntimeService.cs` — engine selection, backend type detection
+
+**Status:** Not started. Low priority — cosmetic issue, doesn't affect functionality.
+
 ## 🔴 OPEN: Telemetry Graph — Missing Bars + Flickering During Scroll (12/11)
 
 **Symptom (user report):**

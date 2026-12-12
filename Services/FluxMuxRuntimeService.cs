@@ -4939,7 +4939,7 @@ public sealed class FluxMuxRuntimeService
 			return new RuntimeActionResult
 			{
 				IsSuccess = true,
-				Status = LocalLaunchStatus.BackendReady,
+				Status = engineName + " ready",
 				Details = "Launch already in progress; waiting for it to complete."
 			};
 		}
@@ -5052,7 +5052,7 @@ public sealed class FluxMuxRuntimeService
 				return new RuntimeActionResult
 				{
 					IsSuccess = true,
-					Status = LocalLaunchStatus.BackendReady,
+					Status = engineName + " ready",
 					Details = $"{engineName} is already running, but a short check on Port (the public AI-FluxMux address) did not succeed. " + FirstNonEmpty(reuseProbe.Details, "Port check failed.")
 				};
 			}
@@ -5585,7 +5585,7 @@ public sealed class FluxMuxRuntimeService
 							return new RuntimeActionResult
 							{
 								IsSuccess = true,
-								Status = LocalLaunchStatus.BackendReady,
+								Status = engineName + " ready",
 								Details = engineName + " is running on the daemon port, but the public endpoint has been failing for over 30 seconds. The model may be ready, but the gateway's public endpoint is not responding. Try using Check Connection Health to verify, or restart the gateway."
 							};
 						}
@@ -5625,7 +5625,7 @@ public sealed class FluxMuxRuntimeService
 					return new RuntimeActionResult
 					{
 						IsSuccess = true,
-						Status = LocalLaunchStatus.BackendReady,
+						Status = engineName + " ready",
 						Details = engineName + " is running on the daemon port, but a short reply through Port (the public AI-FluxMux address) did not succeed. " + probeDetails
 					};
 				}
@@ -5806,21 +5806,29 @@ public sealed class FluxMuxRuntimeService
 		string modelPath = ResolveModelPath(selectedLocalModel, modelDirectory);
 		bool useBasalt = BasaltEngineService.ResolveEngine(modelPath);
 		string engineName = useBasalt ? "Basalt" : "llama-server";
+		var restartStopwatch = System.Diagnostics.Stopwatch.StartNew();
 		progressReporter?.Invoke("AI-FluxMux is stopping " + engineName);
 		await StopLocalAsync();
+		LogLaunchMonitor($"[restart-timing] StopLocalAsync took {restartStopwatch.ElapsedMilliseconds}ms");
 		// Wait for BOTH the backend port (port+1) and the public port (port) to close.
 		// The old process might still be holding the public port in TIME_WAIT or still dying.
 		// If we launch the new model before the port is free, it will fail to bind.
 		if (port > 0 && port <= 65535)
 		{
+			long before = restartStopwatch.ElapsedMilliseconds;
 			await WaitForPortToCloseAsync(port, cancellationToken, 15000);
+			LogLaunchMonitor($"[restart-timing] WaitForPortToClose(public port {port}) took {restartStopwatch.ElapsedMilliseconds - before}ms");
 		}
 		if (backendPort > 0 && backendPort <= 65535)
 		{
+			long before = restartStopwatch.ElapsedMilliseconds;
 			await WaitForPortToCloseAsync(backendPort, cancellationToken, 15000);
+			LogLaunchMonitor($"[restart-timing] WaitForPortToClose(backend port {backendPort}) took {restartStopwatch.ElapsedMilliseconds - before}ms");
 			if (await IsLlamaEndpointReadyAsync(backendPort, cancellationToken) && TryStopLocalEndpointOwnerByPort(backendPort, out int _, out string _))
 			{
+				before = restartStopwatch.ElapsedMilliseconds;
 				await WaitForPortToCloseAsync(backendPort, cancellationToken, 15000);
+				LogLaunchMonitor($"[restart-timing] WaitForPortToClose(backend port {backendPort}, retry) took {restartStopwatch.ElapsedMilliseconds - before}ms");
 			}
 			if (await IsLlamaEndpointReadyAsync(backendPort, cancellationToken) || IsTcpPortOpen("127.0.0.1", backendPort))
 			{
@@ -5833,7 +5841,9 @@ public sealed class FluxMuxRuntimeService
 			}
 		}
 		progressReporter?.Invoke("AI-FluxMux is starting " + engineName);
+		LogLaunchMonitor($"[restart-timing] Pre-launch total: {restartStopwatch.ElapsedMilliseconds}ms");
 		RuntimeActionResult launch = await LaunchLocalAsync(selectedLocalModel, selectedVariant, modelDirectory, port, localVisionEnabled, localVisionProjectorPath, localVisionMaxImageEdge, cancellationToken, progressReporter);
+		LogLaunchMonitor($"[restart-timing] LaunchLocalAsync took {restartStopwatch.ElapsedMilliseconds}ms total");
 		if (!launch.IsSuccess)
 		{
 			return launch;

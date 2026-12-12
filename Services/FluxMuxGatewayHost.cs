@@ -34,7 +34,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
     private readonly string _lastRouteExplanationPath;
     private readonly string _promptTokenRatioPath;
     private readonly HttpClient _http;
-    public static int SharedTurnCounter = 0;
+    public static int SharedStepCounter = 0;
 
     /// <summary>
     /// The Client app that sent the latest chat request, when its system prompt says
@@ -637,7 +637,7 @@ public sealed class FluxMuxGatewayHost : IDisposable
         _generationSpeed?.Reset();
         // Reset the shared turn counter so the graph's X-axis starts from 1 again
         // instead of continuing from the previous model's turn count.
-        Interlocked.Exchange(ref SharedTurnCounter, 0);
+        Interlocked.Exchange(ref SharedStepCounter, 0);
     }
 
     private async Task AcceptLoopAsync(HttpListener listener, CancellationToken cancellationToken)
@@ -704,7 +704,12 @@ public sealed class FluxMuxGatewayHost : IDisposable
             if (method.Equals("GET", StringComparison.OrdinalIgnoreCase)
                 && IsModelsListPath(path))
             {
-                await SendJsonAsync(context.Response, 200, ListModels(LoadState())).ConfigureAwait(false);
+                var state = LoadState();
+                var models = ListModels(state);
+                // Diagnostic: log the context window being returned to clients.
+                var localContext = state["local_context"]?.ToString() ?? "0";
+                Log($"[ModelsList] Returning local_context={localContext} to client");
+                await SendJsonAsync(context.Response, 200, models).ConfigureAwait(false);
                 return;
             }
 
@@ -2188,20 +2193,19 @@ public sealed class FluxMuxGatewayHost : IDisposable
             int startSupersedeGeneration = CurrentSupersedeGeneration;
             // The per-turn timeout still governs the upstream send + 503-retry waits.
             var handlerToken2 = timeoutCts.Token;
-            // Increment the step counter for every real user turn (not probes, not requests that
-            // went through the 503-retry-wait). The counter must advance even when the token
-            // measurement is unavailable (e.g. Basalt has no accurate endpoint), otherwise all
-            // graph points get X=0 and stack on top of each other.
+            // Increment the step counter AFTER the step completes, not before. This ensures
+            // the counter only advances when the step's data is available in the snapshot.
+            // The increment is done in the finally block (see below).
+            // Capture the step number for logging purposes (the counter will be incremented later).
+            int stepNumberForLog = 0;
             if (!wentThroughLoadingWait)
             {
-                // Requests can be handled concurrently; a plain ++ could give two turns one number.
-                Interlocked.Increment(ref SharedTurnCounter);
-
+                stepNumberForLog = SharedStepCounter + 1; // The step that will be plotted
                 // Only log the [step] line when we have a real token measurement — during launch
                 // (503 retries) the measurement is null, and logging "n/a tokens" is just noise.
                 if (measuredPromptTokens is not null)
                 {
-                    Log("[step " + SharedTurnCounter + "] " + routeKind + " · " + (DateTime.Now - turnStart).TotalMilliseconds.ToString("0", CultureInfo.InvariantCulture) + " ms");
+                    Log("[step " + stepNumberForLog + "] " + routeKind + " · " + (DateTime.Now - turnStart).TotalMilliseconds.ToString("0", CultureInfo.InvariantCulture) + " ms");
 
                     // DIAG (temporary): one line that ties together the measured prompt size, which
                     // context transforms fired this turn, and whether the client reinflates the context.
@@ -2211,11 +2215,16 @@ public sealed class FluxMuxGatewayHost : IDisposable
                     if (routeKind.Equals("local", StringComparison.OrdinalIgnoreCase))
                     {
                         var reinflate = GetUserClientReinflatesContext?.Invoke() == true;
-                        Log("[prefill-diag] turn=" + SharedTurnCounter
+                        Log("[prefill-diag] step=" + stepNumberForLog
                             + " promptTokens=" + measuredPromptTokens
                             + " reinflate=" + reinflate);
                     }
                 }
+            }
+            else
+            {
+                // Diagnostic: log when a request went through the loading wait and the counter was NOT incremented.
+                Log("[step-skipped] wentThroughLoadingWait=true routeKind=" + routeKind + " counter=" + SharedStepCounter);
             }
             HttpResponseMessage? response = null;
             var loadingRetries = 0;
@@ -2891,10 +2900,27 @@ public sealed class FluxMuxGatewayHost : IDisposable
         {
             // Skip generation speed tracking for probe requests (AutoTune, stress test, launch monitor).
             // Probes are synthetic test replies, not real user turns. Tracking them pollutes the
-            // telemetry graph with garbled/overlaid bars and increments SharedTurnCounter for non-user turns.
+            // telemetry graph with garbled/overlaid bars and increments SharedStepCounter for non-user steps.
             if (!isProbeRequest)
             {
-                _generationSpeed?.Complete();
+                try
+                {
+                    _generationSpeed?.Complete();
+                }
+                catch
+                {
+                    // If Complete() throws, we still need to increment the counter so the step
+                    // is not lost. The snapshot data may be incomplete, but the step number
+                    // should still advance.
+                }
+                // Increment the step counter AFTER the step completes. This ensures the
+                // counter only advances when the step's data is available in the snapshot.
+                // The counter must advance even when the token measurement is unavailable
+                // (e.g. Basalt has no accurate endpoint), otherwise all graph points get X=0.
+                if (!wentThroughLoadingWait)
+                {
+                    Interlocked.Increment(ref SharedStepCounter);
+                }
                 // The request is over regardless of whether it produced visible content.
                 // Clear any prefill/generation phase so a reasoning-only, empty, failed, or
                 // cancelled background request cannot leave "Generating…" on the bottom bar.

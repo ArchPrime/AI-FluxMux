@@ -173,6 +173,17 @@ public static class ClineContextSync
             || path.Equals("/v1", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Writes the context window to Cline's models.json file.
+    /// 
+    /// NOTE: The gateway already exposes the context window via /v1/models (context_length, max_model_len).
+    /// In an ideal world, Cline would query the gateway instead of FluxMux writing to its config file.
+    /// However, Cline does not currently support querying the gateway for context window, so we must
+    /// continue writing to Cline's config file as a fallback.
+    /// 
+    /// The gateway's /v1/models endpoint is the source of truth for the context window.
+    /// This code is a workaround for Cline's lack of gateway querying support.
+    /// </summary>
     public static ClineContextSyncResult MergeIntoModelsFile(ClineContextSyncOptions options)
         => MergeIntoModelsFile(
             options,

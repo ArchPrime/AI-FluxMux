@@ -322,16 +322,16 @@ public sealed class TelemetryGraphViewModelTests
         Assert.True(vm.HasUnfilledRegion);
         Assert.NotNull(vm.UnfilledRegionGeometry);
         // 75% fill maps to 75/110 (~68.2) of the X axis; the boundary is pushed to the right
-        // edge of the bar centered there (half-width 3.5), so the line/hatch start at ~71.7
+        // edge of the bar centered there (half-width 2.5), so the line/hatch start at ~70.7
         // instead of crossing the bar. The hatch spans from there to 100.
         var rect = (vm.UnfilledRegionGeometry as RectangleGeometry)!.Rect;
-        Assert.InRange(rect.X, 71.0, 72.5);
+        Assert.InRange(rect.X, 70.0, 71.5);
         Assert.Equal(100.0, rect.Width + rect.X, 1);
         // The dotted vertical line is at the same X position.
         // (UnfilledRegionLineGeometry is null in the test environment where Avalonia's
         // IPlatformRenderInterface is unavailable; the XAML Path control parses the string
         // itself on the UI thread. We check UnfilledRegionLineX instead.)
-        Assert.InRange(vm.UnfilledRegionLineX, 71.0, 72.5);
+        Assert.InRange(vm.UnfilledRegionLineX, 70.0, 71.5);
     }
 
     [Fact]
@@ -346,15 +346,15 @@ public sealed class TelemetryGraphViewModelTests
         vm.SetAxisRange(0, 409600, 0, 350);
 
         // Aborted at the 256K level (262144): the 192K bar (196608) is the last completed one.
-        // The 192K bar is centered at 196608/409600*100 = 48.0, half-width 3.5 → right edge 51.5.
-        // The 256K boundary maps to 262144/409600*100 = 64.0 → line at 67.5.
+        // The 192K bar is centered at 196608/409600*100 = 48.0, half-width 2.5 → right edge 50.5.
+        // The 256K boundary maps to 262144/409600*100 = 64.0 → line at 66.5.
         vm.SetUnfilledRegion(262144);
 
         Assert.True(vm.HasUnfilledRegion);
-        // The line must be well clear of the 192K bar's right edge (51.5).
-        Assert.True(vm.UnfilledRegionLineX > 51.5, $"Line at {vm.UnfilledRegionLineX} overlaps the 192K bar (right edge 51.5)");
+        // The line must be well clear of the 192K bar's right edge (50.5).
+        Assert.True(vm.UnfilledRegionLineX > 50.5, $"Line at {vm.UnfilledRegionLineX} overlaps the 192K bar (right edge 50.5)");
         // And it must be at the 256K boundary + half bar width.
-        Assert.InRange(vm.UnfilledRegionLineX, 67.0, 68.0);
+        Assert.InRange(vm.UnfilledRegionLineX, 66.0, 67.0);
     }
 
     [Fact]
@@ -682,13 +682,13 @@ public sealed class TelemetryGraphViewModelTests
         vm.AddPoint(2, 20.0, label: "step 2");
         vm.AddPoint(3, 30.0, label: "step 3");
 
-        // At offset 0 (the default after BeginScrollMode), the newest bar (step 3) is at X=103.5
-        // (100 + 3.5 offset for half bar width). slot = 100/6 = 16.667.
-        //   step 3 -> 100 - (3-3+0)*slot + 3.5 = 103.5
-        //   step 2 -> 100 - (3-2+0)*slot + 3.5 = 86.833
-        //   step 1 -> 100 - (3-1+0)*slot + 3.5 = 70.167
+        // At offset 0 (the default after BeginScrollMode), the newest bar (step 3) is at X=102.5
+        // (100 + 2.5 offset for half bar width). slot = 100/6 = 16.667.
+        //   step 3 -> 100 - (3-3+0)*slot + 2.5 = 102.5
+        //   step 2 -> 100 - (3-2+0)*slot + 2.5 = 85.833
+        //   step 1 -> 100 - (3-1+0)*slot + 2.5 = 69.167
         var slot = 100.0 / 6.0;
-        var offset = 3.5; // half bar width offset
+        var offset = 2.5; // half bar width offset (matches BuildBarPath barWidth=5.0)
         Assert.Equal(100.0 + offset, vm.BarValueX3, 2); // newest (step 3) at the right edge + offset
         Assert.Equal(100.0 - slot + offset, vm.BarValueX2, 2); // step 2 one slot left
         Assert.Equal(100.0 - 2 * slot + offset, vm.BarValueX1, 2); // step 1 two slots left
@@ -720,8 +720,8 @@ public sealed class TelemetryGraphViewModelTests
         Assert.Equal("5", vm.XAxisLabels[1].Text);
         Assert.Equal("6", vm.XAxisLabels[2].Text);
 
-        // The newest bar (step 6) is at X=103.5 (100 + 3.5 offset) at offset 0; its label matches.
-        var offset = 3.5; // half bar width offset
+        // The newest bar (step 6) is at X=102.5 (100 + 2.5 offset) at offset 0; its label matches.
+        var offset = 2.5; // half bar width offset (matches BuildBarPath barWidth=5.0)
         Assert.Equal(100.0 + offset, vm.BarValueX3, 2);
         Assert.Equal(100.0 + offset, vm.XAxisLabels[2].Position, 2);
         // The oldest visible (step 4) is two slots left; its label matches its bar.
