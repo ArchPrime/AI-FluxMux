@@ -48,12 +48,40 @@ public static class FluxMuxUpstreamErrorClassifier
                 string.Empty);
         }
 
+        // Launch/reload failures that don't fit the request-error patterns above.
         if (blob.Contains("out of memory") || blob.Contains("cuda_error_out_of_memory") || blob.Contains("failed to allocate") || blob.Contains("ggml_gallocr"))
         {
             return (
-                "The local model ran out of memory. Choose a smaller Context or a smaller model, then retry in a fresh chat.",
-                "insufficient_memory",
+                "The local model ran out of memory during launch. This may be transient (another app released VRAM, or the previous process hadn't exited yet). Try Launch again first. If it fails again, close VRAM-heavy apps (browsers, games), or lower Context.",
+                "launch_oom",
                 status is 0 or 500 or 502 ? 507 : status,
+                string.Empty);
+        }
+
+        if (blob.Contains("port") && (blob.Contains("still open") || blob.Contains("in use") || blob.Contains("address already in use")))
+        {
+            return (
+                "The model port is still open from a previous launch. Wait a moment for the old process to exit, or use the Stop button to kill it, then try Launch again.",
+                "port_conflict",
+                status is 0 or 500 or 502 ? 503 : status,
+                string.Empty);
+        }
+
+        if (blob.Contains("stuck") && blob.Contains("checking"))
+        {
+            return (
+                "The model is stuck in the checking phase. This usually means the old process didn't exit cleanly. Use the Stop button to kill the server, then try Launch again.",
+                "stuck_checking",
+                status is 0 or 500 or 502 ? 503 : status,
+                string.Empty);
+        }
+
+        if (blob.Contains("vram") && (blob.Contains("thrash") || blob.Contains("swapping") || blob.Contains("spilling")))
+        {
+            return (
+                "The model is spilling experts into system RAM. This is intended for MoE models — experts that don't fit in VRAM are cached in system RAM and loaded on demand. If speed has dropped noticeably, check the telemetry graphs for expert cache ratio and consider lowering Context to fit more experts in VRAM.",
+                "vram_spill",
+                status is 0 or 500 or 502 ? 503 : status,
                 string.Empty);
         }
 

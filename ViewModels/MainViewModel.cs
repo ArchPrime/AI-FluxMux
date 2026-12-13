@@ -1072,9 +1072,6 @@ public partial class MainViewModel : ViewModelBase
     public partial bool BasaltSpec { get; set; } = true;
 
     [ObservableProperty]
-    public partial bool BasaltVision { get; set; } = true;
-
-    [ObservableProperty]
     public partial string BasaltUpdateStatusText { get; set; } = string.Empty;
 
     [ObservableProperty]
@@ -2759,6 +2756,35 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
+    /// <summary>
+    /// When set, marks a key setting as a user constraint that the priority wizard should preserve.
+    /// Only one constraint can be active at a time (other than vision). When the user drags the
+    /// priority order or runs AutoTune, the constrained setting is preserved rather than regenerated.
+    /// Possible values: "Context", "MaxTokens", "BatchSize". Null means no constraint.
+    /// </summary>
+    [ObservableProperty]
+    public partial string? LocalVariantConstraintKey { get; set; }
+
+    /// <summary>
+    /// True when the Context field is marked as a user constraint.
+    /// This is a computed property that wraps LocalVariantConstraintKey.
+    /// </summary>
+    public bool IsContextConstraint
+    {
+        get => LocalVariantConstraintKey == "Context";
+        set
+        {
+            if (value && LocalVariantConstraintKey != "Context")
+            {
+                LocalVariantConstraintKey = "Context";
+            }
+            else if (!value && LocalVariantConstraintKey == "Context")
+            {
+                LocalVariantConstraintKey = null;
+            }
+        }
+    }
+
     private int SafeModelNativeContext()
     {
         try
@@ -3101,24 +3127,6 @@ public partial class MainViewModel : ViewModelBase
     /// </summary>
     public bool IsLocalVariantBasaltExpertProfilePathEnabled =>
         ServerTypeFlags.AppliesTo(LocalVariantBasaltExpertProfilePathAppliesTo, ParseCurrentServerType());
-
-    /// <summary>
-    /// Basalt vision (Basalt only). Enable dynamic vision (--vision dynamic).
-    /// Per-profile so users can test vision for specific models.
-    /// </summary>
-    [ObservableProperty]
-    public partial bool LocalVariantBasaltVision { get; set; } = true;
-
-    /// <summary>
-    /// Basalt vision (Basalt only).
-    /// </summary>
-    public ServerType LocalVariantBasaltVisionAppliesTo => ServerType.Basalt;
-
-    /// <summary>
-    /// Whether the Vision checkbox is enabled for the selected local model.
-    /// </summary>
-    public bool IsLocalVariantBasaltVisionEnabled =>
-        ServerTypeFlags.AppliesTo(LocalVariantBasaltVisionAppliesTo, ParseCurrentServerType());
 
     private ServerType ParseCurrentServerType()
     {
@@ -13267,6 +13275,9 @@ public partial class MainViewModel : ViewModelBase
         if ((local.IsSuccess || attention) && publicOk)
         {
             LocalRouteIndicatorState = attention ? RouteIndicatorState.Amber : RouteIndicatorState.Live;
+            _amberReason = attention
+                ? "a recent request did not fit the model Context. Raise Context or load a model profile with a larger Context."
+                : string.Empty;
             await PublishHealthReportWithHarnessWebAsync(
                 attention
                     ? "Health needs attention: a recent request did not fit llama-server Context. Raise Context or load a model profile with a larger Context."
@@ -13280,6 +13291,9 @@ public partial class MainViewModel : ViewModelBase
         if (local.IsSuccess || attention)
         {
             LocalRouteIndicatorState = RouteIndicatorState.Amber;
+            _amberReason = attention
+                ? "a recent request did not fit the model Context. Raise Context or load a model profile with a larger Context."
+                : "the AI-FluxMux public address did not reply, but the local model is running. This may be transient (the probe timed out while the server was busy).";
             var miss = LocalHealthGuidance.BuildPublicGatewayMiss(
                 local.Details,
                 (int)OrchestratorPort);
@@ -14463,7 +14477,7 @@ public partial class MainViewModel : ViewModelBase
     /// Command to abort the active test (stress test, AutoTune, or live-switch benchmark).
     /// Bound to the Stop button in the diagnostics toolbar.
     /// </summary>
-    public RelayCommand AbortActiveTestCommand => new(() => AbortActiveTest(), () => IsAnyTestRunning);
+    public RelayCommand AbortActiveTestCommand => new(() => AbortActiveTest());
 
     /// <summary>
     /// Returns true if any test is currently running (stress test, AutoTune, or live-switch benchmark)
@@ -14482,30 +14496,32 @@ public partial class MainViewModel : ViewModelBase
         if (StressTestRunning)
         {
             _stressTestCts?.Cancel();
-            AppendDiagnosticEntry("Stress", "aborted: stop button pressed");
+            AppendDiagnosticEntry("Stress", "🟥 aborted: stop button pressed");
             aborted = true;
         }
         if (_localAutoTuneRunning)
         {
             _autoTuneCts?.Cancel();
-            AppendDiagnosticEntry("AutoTune", "aborted: stop button pressed");
+            AppendDiagnosticEntry("AutoTune", "🟥 aborted: stop button pressed");
             aborted = true;
         }
         if (_benchmarkCts is { IsCancellationRequested: false })
         {
             _benchmarkCts.Cancel();
-            AppendDiagnosticEntry("Benchmark", "aborted: stop button pressed");
+            AppendDiagnosticEntry("Benchmark", "🟥 aborted: stop button pressed");
             aborted = true;
         }
         if (aborted)
         {
-            StatusMessage = "Aborting...";
+            StatusMessage = "🟥 Aborting...";
         }
-        else if (!string.IsNullOrWhiteSpace(_runningLocalModel))
+
+        // Always also stop the server/model if one is running — the user expects the
+        // Stop button to kill the process, not just cancel the test loop.
+        if (!string.IsNullOrWhiteSpace(_runningLocalModel) || _runtimeService.IsManagedLocalAlive())
         {
-            // No test running — stop the server/model.
             StatusMessage = "Stopping server...";
-            _ = StopLocalAsync();
+            _ = KillLocalModelNowAsync();
         }
     }
 
@@ -19447,12 +19463,14 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
-    private static string DescribeRouteIndicatorState(RouteIndicatorState state)
+    private static string DescribeRouteIndicatorState(RouteIndicatorState state, string reason = "")
     {
         return state switch
         {
             RouteIndicatorState.Live => "Green: the mounted profile is connected to the endpoint.",
-            RouteIndicatorState.Amber => "Amber: the server has mounted this profile and is standing by, but it is not connected to the endpoint yet.",
+            RouteIndicatorState.Amber => !string.IsNullOrWhiteSpace(reason)
+                ? "Amber: " + reason
+                : "Amber: the server has mounted this profile and is standing by, but it is not connected to the endpoint yet.",
             RouteIndicatorState.Fault => "Red: a fault is preventing operation (configuration, subscription, network, or endpoint failure).",
             _ => "Gray: no profile is mounted."
         };
@@ -19806,13 +19824,15 @@ public partial class MainViewModel : ViewModelBase
         _activeQuickSelectSlot = FindMountedLocalQuickSelectSlot();
     }
 
+    private string _amberReason = string.Empty;
+
     private void RefreshRouteSlotIndicators()
     {
         var state = ResolveActiveRouteIndicatorState();
         ActiveRouteStatusLabel = ResolveActiveRouteStatusLabel(state);
         ActiveRouteStatusBrush = ResolveRouteIndicatorBrush(state);
         ActiveRouteStatusOpacity = ResolveRouteIndicatorOpacity(state);
-        ActiveRouteStatusTooltip = ActiveRouteStatusLabel + " — " + DescribeRouteIndicatorState(state);
+        ActiveRouteStatusTooltip = ActiveRouteStatusLabel + " — " + DescribeRouteIndicatorState(state, _amberReason);
         IsModelActive = LocalRouteIndicatorState is RouteIndicatorState.Live or RouteIndicatorState.Amber
             || CloudRouteIndicatorState is RouteIndicatorState.Live or RouteIndicatorState.Amber;
         RefreshQuickSelectSlotActiveStates(state);
@@ -25020,7 +25040,6 @@ public partial class MainViewModel : ViewModelBase
         settings["BasaltKvCache"] = LocalVariantBasaltKvCache;
         settings["BasaltResidentExperts"] = LocalVariantBasaltResidentExperts.ToString();
         settings["BasaltExpertProfilePath"] = LocalVariantBasaltExpertProfilePath;
-        settings["BasaltVision"] = LocalVariantBasaltVision.ToString();
         settings["LocalFit"] = LocalVariantFit;
         settings["LocalSwaFull"] = LocalVariantSwaFull;
         settings["LocalReasoning"] = LocalVariantReasoning;
@@ -25665,7 +25684,6 @@ public partial class MainViewModel : ViewModelBase
         LocalVariantBasaltKvCache = settings["BasaltKvCache"]?.ToString() ?? "int8";
         LocalVariantBasaltResidentExperts = ParseBool(settings["BasaltResidentExperts"]?.ToString(), false);
         LocalVariantBasaltExpertProfilePath = settings["BasaltExpertProfilePath"]?.ToString() ?? string.Empty;
-        LocalVariantBasaltVision = ParseBool(settings["BasaltVision"]?.ToString(), true);
         LocalVariantSwaFull = CoerceOnOff(settings["LocalSwaFull"]?.ToString(), advice.EnableSwaFull ? "Enabled" : "Disabled");
         LocalVariantReasoning = CoerceLocalOption(settings["LocalReasoning"]?.ToString(), LocalReasoningOptions, "Off");
         LocalVariantChatParser = CoerceLocalOption(settings["LocalChatParser"]?.ToString(), LocalChatParserOptions, "Jinja");
@@ -25734,12 +25752,13 @@ public partial class MainViewModel : ViewModelBase
         try
         {
             var profileLabel = active?.DisplayName ?? FirstNonEmpty(SelectedLocalVariant, BaseVariantDisplayName);
-            var startMessage = LocalExperimentalHardwareTuneEnabled
-                ? "AutoTune started on " + profileLabel + " (settings pass plus speed test). This may take several minutes."
-                : "AutoTune started on " + profileLabel + " (settings pass only).";
-            ReportTuneProgress(startMessage);
-            // Set the persistent indicator that stays visible throughout the tuning process.
-            AutoTuneIndicator = "⏳ AutoTuning in progress, please wait… (press any key to abort)";
+            // Set the persistent indicator and put the same "please wait" line in the status
+            // bar: every trial overwrites StatusMessage (via ReportTuneProgress), so this is
+            // re-asserted at the head of each trial in RunLocalMeasuredAutoTuneAsync.
+            AutoTuneIndicator = "⏳ AutoTuning in progress, please wait… (use the ⏹ Stop button to abort)";
+            ReportTuneProgress(AutoTuneIndicator + " " + (LocalExperimentalHardwareTuneEnabled
+                ? "(settings pass plus speed test) on " + profileLabel + ". This may take several minutes."
+                : "(settings pass only) on " + profileLabel + "."));
             LocalQuickAutoTuneInfoText = LocalExperimentalHardwareTuneEnabled
                 ? "⏳ AutoTune running: updating settings, then timing short replies. Progress is in the diagnostics window."
                 : "⏳ AutoTune running: updating settings from your priority list.";
@@ -25836,6 +25855,25 @@ public partial class MainViewModel : ViewModelBase
     private void RunLocalQuickAutoTune()
     {
         var preset = BuildLocalPriorityPresetSelection(LocalPriorityOrder);
+        // If a constraint is active, preserve the constrained setting.
+        if (LocalVariantConstraintKey == "Context")
+        {
+            var constrainedContext = ((int)LocalVariantContext).ToString(CultureInfo.InvariantCulture);
+            preset.Settings["OverrideContext"] = constrainedContext;
+            AppendDiagnosticEntry("AutoTune", "Constraint active: preserving Context=" + constrainedContext);
+        }
+        // Preserve the current Basalt settings (the calculator doesn't know about them).
+        if (IsLocalVariantBasalt)
+        {
+            preset.Settings["BasaltPrefillChunk"] = LocalVariantBasaltPrefillChunk.ToString(CultureInfo.InvariantCulture);
+            preset.Settings["BasaltPleIo"] = LocalVariantBasaltPleIo;
+            preset.Settings["BasaltVramReserveMib"] = LocalVariantBasaltVramReserveMib.ToString(CultureInfo.InvariantCulture);
+            preset.Settings["BasaltRelaxedDrafting"] = LocalVariantBasaltRelaxedDrafting.ToString(CultureInfo.InvariantCulture);
+            preset.Settings["BasaltKvCache"] = LocalVariantBasaltKvCache;
+            preset.Settings["BasaltSpec"] = LocalVariantBasaltSpec.ToString();
+            preset.Settings["BasaltResidentExperts"] = LocalVariantBasaltResidentExperts.ToString();
+            preset.Settings["BasaltExpertProfilePath"] = LocalVariantBasaltExpertProfilePath;
+        }
         ApplyCanonicalLocalPrioritySettings(preset.Settings);
         LocalQuickAutoTuneInfoText = "Applied a few extra launch tweaks that still match your priority order. Max tokens, temperature, reasoning, and chat format you already set were left alone. **Save profile** to keep the launch settings, or **Revert changes** to discard.";
         LocalPriorityMinimalEffectNote = string.Empty;
@@ -25879,8 +25917,11 @@ public partial class MainViewModel : ViewModelBase
         var notes = new List<string>();
         // Capture the settings before the tune so we can report what changed at the end.
         var settingsBefore = CaptureLocalDetailedSettings();
+        // Put "AutoTuning in progress, please wait…" in the status bar now: every trial below
+        // writes its own progress line, and this re-asserts the wait message at the head of
+        // each trial so the status bar never goes quiet mid-tune.
         ReportTuneProgress(
-            "AutoTuning in progress, please wait… (" + trials.Count + " timed trials on " +
+            AutoTuneIndicator + " (" + trials.Count + " timed trials on " +
             (SelectedLocalVariantItem?.DisplayName ?? SelectedLocalVariant) +
             "). The model may reload. This may take several minutes.");
         LocalQuickAutoTuneInfoText = "⏳ AutoTune running: timing short replies (" + trials.Count + " trials). Progress is in the diagnostics window.";
@@ -25896,7 +25937,9 @@ public partial class MainViewModel : ViewModelBase
                 // the next deep await inside the trial.
                 cancellationToken.ThrowIfCancellationRequested();
                 trialNumber++;
-                ReportTuneProgress("Trial " + trialNumber + " of " + trials.Count + ": " + trial.Label + ". " + trial.SettingUnderTest);
+                // Re-assert "AutoTuning in progress, please wait…" at the head of each trial so
+                // the status bar always shows it while the tune runs (the trial line follows).
+                ReportTuneProgress(AutoTuneIndicator + " Trial " + trialNumber + " of " + trials.Count + ": " + trial.Label + ". " + trial.SettingUnderTest);
                 LocalQuickAutoTuneInfoText =
                     "⏳ AutoTune running — Trial " + trialNumber + " of " + trials.Count + ": " + trial.Label + ".";
                 await FlushUiAsync();
@@ -25919,7 +25962,7 @@ public partial class MainViewModel : ViewModelBase
 
                 lastLoaded = trial.Settings;
 
-                ReportTuneProgress("Trial " + trialNumber + ": reloading the local model.");
+                ReportTuneProgress(AutoTuneIndicator + " Trial " + trialNumber + ": reloading the local model.");
                 LocalQuickAutoTuneInfoText = "⏳ AutoTune running — Trial " + trialNumber + " of " + trials.Count + ": reloading the model. Progress is in the diagnostics window.";
                 await FlushUiAsync();
                 if (!await RestartLocalForMeasuredAutoTuneAsync(cancellationToken))
@@ -25933,7 +25976,7 @@ public partial class MainViewModel : ViewModelBase
                 // 16-token "ready" reply takes: that short reply is mostly start-up time and could
                 // not see speculative decoding or draft length at all (see
                 // FluxMuxRuntimeService.TimeLocalGenerationSpeedAsync).
-                ReportTuneProgress("Trial " + trialNumber + ": timing a " + FluxMuxRuntimeService.GenerationSpeedProbeTokens + "-token reply.");
+                ReportTuneProgress(AutoTuneIndicator + " Trial " + trialNumber + ": timing a " + FluxMuxRuntimeService.GenerationSpeedProbeTokens + "-token reply.");
                 LocalQuickAutoTuneInfoText = "Trial " + trialNumber + " of " + trials.Count + ": measuring generation speed.";
                 await FlushUiAsync();
                 var timing = await TimeLocalGenerationSpeedWithProgressAsync(
@@ -25950,7 +25993,7 @@ public partial class MainViewModel : ViewModelBase
 
                 // Prompt reading is what Micro-batch changes and what a long Client-app turn
                 // waits on; measured on every trial so each is compared like for like.
-                ReportTuneProgress("Trial " + trialNumber + ": timing prompt reading.");
+                ReportTuneProgress(AutoTuneIndicator + " Trial " + trialNumber + ": timing prompt reading.");
                 LocalQuickAutoTuneInfoText = "Trial " + trialNumber + " of " + trials.Count + ": measuring prompt reading.";
                 await FlushUiAsync();
                 var reading = await _runtimeService.TimeLocalPromptReadingAsync(
@@ -25968,7 +26011,7 @@ public partial class MainViewModel : ViewModelBase
         {
             var remediation = BuildLocalTuneRemediation(["timed out"]);
             LocalQuickAutoTuneInfoText = "The speed test stopped because it took too long. Settings so far have been applied. " + remediation;
-            ReportTuneProgress("Speed test stopped because it took too long. " + remediation);
+            ReportTuneProgress("🟥 Aborting... speed test stopped because it took too long. " + remediation);
             // Clear the persistent indicator.
             AutoTuneIndicator = string.Empty;
             return;
@@ -26076,6 +26119,11 @@ public partial class MainViewModel : ViewModelBase
     private List<LocalMeasuredTuneTrial> BuildLocalMeasuredAutoTuneTrials()
     {
         var baseline = CaptureLocalDetailedSettings();
+        // If a constraint is active, preserve the constrained setting in the baseline.
+        if (LocalVariantConstraintKey == "Context")
+        {
+            baseline["OverrideContext"] = ((int)LocalVariantContext).ToString(CultureInfo.InvariantCulture);
+        }
         var trials = new List<LocalMeasuredTuneTrial>
         {
             new(
@@ -26131,8 +26179,10 @@ public partial class MainViewModel : ViewModelBase
         // Speculative decoding is lossless (the model checks every guessed token), so these
         // trials are not gated on the Fidelity priority. A profile set to Disabled is the
         // operator's choice and is never switched on or off here.
+        // Only for llama-server: Basalt uses LocalVariantSpecType (Auto/Disabled) and its own
+        // embedded drafter (DSpark/MTP), not the llama-server spec type keys.
         var specChoice = baseline.GetValueOrDefault("LocalSpecType");
-        if (!string.Equals(specChoice, "Disabled", StringComparison.OrdinalIgnoreCase))
+        if (!IsLocalVariantBasalt && !string.Equals(specChoice, "Disabled", StringComparison.OrdinalIgnoreCase))
         {
             var currentSpec = FluxMuxRuntimeService.NormalizeLlamaSpecType(specChoice ?? DetectedSpecType());
             if (string.IsNullOrWhiteSpace(currentSpec)
@@ -26226,9 +26276,12 @@ public partial class MainViewModel : ViewModelBase
                     "Testing Basalt KV cache type " + kv + " (was " + currentKv + "). int8 is usually fastest; fp8/bf16 may improve quality."));
             }
 
-            // Expert cache: auto, 0 (off), or a specific size. Only relevant for MoE models.
+            // Expert cache: auto, 0 (off), or a specific size. Only relevant for MoE models
+            // (dense models have no experts to cache).
             var currentExpertCache = baseline.GetValueOrDefault("BasaltExpertCache") ?? "auto";
-            foreach (var cache in new[] { "auto", "0" }.Where(v => !string.Equals(v, currentExpertCache, StringComparison.OrdinalIgnoreCase)))
+            if (CurrentLocalHardwareAdvice().IsMoE)
+            {
+                foreach (var cache in new[] { "auto", "0" }.Where(v => !string.Equals(v, currentExpertCache, StringComparison.OrdinalIgnoreCase)))
             {
                 var extra = new Dictionary<string, string>(baseline, StringComparer.OrdinalIgnoreCase)
                 {
@@ -26238,6 +26291,7 @@ public partial class MainViewModel : ViewModelBase
                     "Expert cache " + cache,
                     extra,
                     "Testing Basalt expert cache " + cache + " (was " + currentExpertCache + "). auto lets Basalt decide; 0 disables caching."));
+                }
             }
 
             // DSpark drafter: on/off. Turning it off frees VRAM but drops speed significantly.
@@ -26255,17 +26309,21 @@ public partial class MainViewModel : ViewModelBase
                 specExtra,
                 "Testing DSpark drafter " + (specTrialValue == "Auto" ? "on" : "off") + " (was " + (currentSpecOn ? "on" : "off") + "). DSpark gives ~220-480 t/s vs ~40-60 without. Turning it off frees VRAM but drops speed."));
 
-            // PLE I/O: ram vs nvme. ram keeps the lookup table in fast DDR5 system RAM (+10-25% overall).
+            // PLE I/O: ram vs nvme. Only relevant for MoE models (Per-Layer Embedding is an
+            // MoE-specific feature). ram keeps the lookup table in fast DDR5 system RAM (+10-25%).
             var currentPleIo = baseline.GetValueOrDefault("BasaltPleIo") ?? "ram";
-            var pleTrialValue = currentPleIo.Equals("ram", StringComparison.OrdinalIgnoreCase) ? "nvme" : "ram";
-            var pleExtra = new Dictionary<string, string>(baseline, StringComparer.OrdinalIgnoreCase)
+            if (CurrentLocalHardwareAdvice().IsMoE)
             {
-                ["BasaltPleIo"] = pleTrialValue
-            };
-            result.Add(new(
-                "PLE I/O " + pleTrialValue,
-                pleExtra,
-                "Testing Basalt PLE I/O " + pleTrialValue + " (was " + currentPleIo + "). ram keeps the lookup table in fast DDR5 system RAM (+10-25% overall); nvme streams from SSD (slower)."));
+                var pleTrialValue = currentPleIo.Equals("ram", StringComparison.OrdinalIgnoreCase) ? "nvme" : "ram";
+                var pleExtra = new Dictionary<string, string>(baseline, StringComparer.OrdinalIgnoreCase)
+                {
+                    ["BasaltPleIo"] = pleTrialValue
+                };
+                result.Add(new(
+                    "PLE I/O " + pleTrialValue,
+                    pleExtra,
+                    "Testing Basalt PLE I/O " + pleTrialValue + " (was " + currentPleIo + "). ram keeps the lookup table in fast DDR5 system RAM (+10-25% overall); nvme streams from SSD (slower)."));
+            }
 
             // Relaxed drafting: 0 (off) vs 0.5 (typical boost). Extra ~20% decode boost on non-greedy sampling.
             var currentRelaxedDrafting = ParseDouble(baseline.GetValueOrDefault("BasaltRelaxedDrafting"), 0.0);
@@ -26403,7 +26461,7 @@ public partial class MainViewModel : ViewModelBase
             ["BasaltKvCache"] = LocalVariantBasaltKvCache,
             ["BasaltResidentExperts"] = LocalVariantBasaltResidentExperts.ToString(),
             ["BasaltExpertProfilePath"] = LocalVariantBasaltExpertProfilePath,
-            ["BasaltVision"] = LocalVariantBasaltVision.ToString(),
+            
             ["LocalFit"] = LocalVariantFit,
             ["LocalSwaFull"] = LocalVariantSwaFull,
             ["LocalReasoning"] = LocalVariantReasoning,
@@ -26711,6 +26769,12 @@ public partial class MainViewModel : ViewModelBase
     private void ApplyLocalPriorityOrderToDetailedSettings()
     {
         var preset = BuildLocalPriorityPresetSelection(LocalPriorityOrder);
+        // If a constraint is active, preserve the constrained setting from the preset.
+        if (LocalVariantConstraintKey == "Context")
+        {
+            var settings = preset.Settings;
+            settings["OverrideContext"] = ((int)LocalVariantContext).ToString(CultureInfo.InvariantCulture);
+        }
         ApplyCanonicalLocalPrioritySettings(preset.Settings);
         LocalQuickAutoTuneInfoText = "Updated detailed settings to match your new priority order.";
         LocalPriorityMinimalEffectNote = string.Empty;
@@ -26778,7 +26842,8 @@ public partial class MainViewModel : ViewModelBase
         LocalPrioritySettingsCalculator.PreserveHandTunedReplySettings(
             settings,
             current,
-            imagesOn ? CurrentLocalHardwareAdvice().ContextPriorityFirst : 0);
+            imagesOn ? CurrentLocalHardwareAdvice().ContextPriorityFirst : 0,
+            contextIsConstrained: LocalVariantConstraintKey == "Context");
         _isApplyingLocalPriorityWizard = true;
         try
         {
@@ -27657,7 +27722,6 @@ public partial class MainViewModel : ViewModelBase
         // Basalt per-model settings (only present in the settings dict for Basalt profiles).
         LocalVariantBasaltKvCache = settings.GetValueOrDefault("BasaltKvCache", LocalVariantBasaltKvCache);
         LocalVariantBasaltSpec = ParseBool(settings.GetValueOrDefault("BasaltSpec", LocalVariantBasaltSpec.ToString()), LocalVariantBasaltSpec);
-        LocalVariantBasaltVision = ParseBool(settings.GetValueOrDefault("BasaltVision", LocalVariantBasaltVision.ToString()), LocalVariantBasaltVision);
         LocalVariantBasaltResidentExperts = ParseBool(settings.GetValueOrDefault("BasaltResidentExperts", LocalVariantBasaltResidentExperts.ToString()), LocalVariantBasaltResidentExperts);
         LocalVariantBasaltExpertProfilePath = settings.GetValueOrDefault("BasaltExpertProfilePath", LocalVariantBasaltExpertProfilePath);
         LocalVariantBasaltPrefillChunk = ParseInt(settings.GetValueOrDefault("BasaltPrefillChunk", LocalVariantBasaltPrefillChunk.ToString()), LocalVariantBasaltPrefillChunk);
@@ -28037,7 +28101,7 @@ public partial class MainViewModel : ViewModelBase
             ["BasaltKvCache"] = LocalVariantBasaltKvCache,
             ["BasaltResidentExperts"] = LocalVariantBasaltResidentExperts.ToString(),
             ["BasaltExpertProfilePath"] = LocalVariantBasaltExpertProfilePath,
-            ["BasaltVision"] = LocalVariantBasaltVision.ToString(),
+            
             ["LocalFit"] = LocalVariantFit,
             ["LocalSwaFull"] = LocalVariantSwaFull,
             ["LocalReasoning"] = LocalVariantReasoning,

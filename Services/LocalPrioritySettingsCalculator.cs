@@ -1000,7 +1000,8 @@ public static class LocalPrioritySettingsCalculator
     public static void PreserveHandTunedReplySettings(
         IDictionary<string, string> settings,
         IReadOnlyDictionary<string, string> current,
-        int contextCeiling = 0)
+        int contextCeiling = 0,
+        bool contextIsConstrained = false)
     {
         if (current.TryGetValue("OverrideMaxTokens", out var currentMax)
             && settings.TryGetValue("OverrideMaxTokens", out var wizardMax)
@@ -1013,7 +1014,11 @@ public static class LocalPrioritySettingsCalculator
             && settings.TryGetValue("OverrideContext", out var wizardContext)
             && int.TryParse(wizardContext, NumberStyles.Integer, CultureInfo.InvariantCulture, out var wizardCtx))
         {
-            settings["OverrideContext"] = KeepHandTunedContext(wizardCtx, currentContext, contextCeiling);
+            // When the context is constrained, preserve the wizard's value (the constraint)
+            // instead of comparing with the current value and keeping the higher one.
+            settings["OverrideContext"] = contextIsConstrained
+                ? wizardContext
+                : KeepHandTunedContext(wizardCtx, currentContext, contextCeiling);
         }
 
         KeepIfPresent(settings, current, "LocalTemperature");

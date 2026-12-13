@@ -20,6 +20,48 @@
 
 **Status:** Partially resolved. Stop button and crash handler added. Slow reload and AutoTune results investigation still pending.
 
+## 🟡 OPEN: Actionable diagnostics — narrow the problem, advise on solutions (12/13)
+
+**User steer:** "Actionable information matters most. The user already experiences the problem when it occurs, so a message saying 'problem' adds little. Narrowing down the problem and advising on solutions is the real gap."
+
+**What already exists:**
+- `FluxMuxUpstreamErrorClassifier` (Services/FluxMuxUpstreamErrorClassifier.cs) — maps ~15 failure patterns to messages + advice (OOM → "choose smaller Context", timeout → "start fresh chat", etc.). Used only in FluxMuxGatewayHost.cs:6283 for gateway request errors.
+- `BuildLocalTuneRemediation` (MainViewModel.cs:24628) — 3 AutoTune-specific remediation strings.
+- LED (route indicator) is event-driven (green/amber/red set at launch/health events), not continuously polled — won't flip red if Basalt crashes mid-session.
+
+**The gap:**
+1. **Classifier doesn't cover launch/reload failures** — OOM during load, port conflict, stuck-in-checking, VRAM thrash are not classified. These are the failures the user hits during AutoTune.
+2. **No mid-session health polling** — if Basalt dies after a successful launch, FM doesn't notice until the next request.
+3. **No "why is it slow" diagnosis** — AutoTune reports trial results but not *why* a trial was slow (VRAM pressure? expert eviction? drafter stalls?).
+4. **Loading progress is a countdown estimate, not real** — Basalt's own web UI shows a % indicator; FM doesn't echo it. (Deferred until we can probe a live Basalt instance for the endpoint.)
+
+**Proposed next steps (smallest first):**
+1. Extend `FluxMuxUpstreamErrorClassifier` with launch/reload failure patterns (OOM-during-load, port-still-open, stuck-in-checking, VRAM-thrash) → actionable advice per pattern.
+2. Background health poll while local model is running → flip LED to red on mid-session crash + feed LED tooltip with state text.
+3. AutoTune trial diagnostics: when a trial is slow, log *why* (VRAM headroom, expert cache ratio, drafter accept rate) so the user can see the cause, not just the symptom.
+
+**Status:** Not started. This is the reframing of the server-state-reporting idea — the value is in classification + advice, not in detecting the problem.
+
+## 🟡 OPEN: AutoTune completion report enrichment (12/13)
+
+**User steer:** "Completion report is useful. If a variance with a published 'optimum' is encountered, that may be an opportunity for the local AI to push back, confirm or evolve the tuning heuristics."
+
+**What to do:**
+1. **Enrich the completion report** — when AutoTune finishes, report not just "what changed" but *why*: the winner's measured numbers (t/s, context used) and the runner-up margin. E.g. "Speed priority: chose KV bf16 + DSpark because measured 132 t/s vs 89 t/s for alternatives. Expert cache auto beat 0 by 8%."
+2. **Heuristic feedback loop** — when the AutoTune result differs from a published reference config (e.g. Gemini's RTX 5090 Qwen MoE optimum: `spec: 8`, `relaxed-drafting: 0.5`, `vram-reserve-mib: 1024`, `prefill: 4096`, `kv: int8`, `ple-io: ram`), log the variance and let the local AI (or the user) confirm/evolve the heuristics. This turns AutoTune from a black box into a self-correcting system.
+
+**Current state:** The completion report already exists (`ReportTuneProgress` at tune end, `LocalQuickAutoTuneInfoText` with "changed in the detailed settings" diff via `CaptureLocalDetailedSettings`). The enrichment is adding the *evidence* behind the choice.
+
+**Reference config (Gemini, RTX 5090 32GB + 64GB RAM, Qwen4-35B-A3B-NVFP4.basalt):**
+```json
+{
+  "engine": { "prefill": 4096, "vram-reserve-mib": 1024, "max-running": 1 },
+  "models": [{ "kv": "int8", "max-context": 262144, "spec": 8, "relaxed-drafting": 0.5, "ple-io": "ram" }]
+}
+```
+
+**Status:** Not started. The completion report diff already exists; the enrichment (winner + runner-up measurements + variance logging) is the new work.
+
 ## ✅ RESOLVED: Telemetry Graph — Missing Bars (12/13)
 
 **Root cause:** The telemetry plotting relied on detecting the active→idle transition, which was missed when steps completed between polls (750ms interval). Fast steps that completed entirely between polls were never plotted.

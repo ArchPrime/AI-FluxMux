@@ -172,7 +172,6 @@
             <Setter Property="Foreground" Value="White" />
             <Setter Property="BorderBrush" Value="#5B21B6" />
             <Setter Property="FontSize" Value="{DynamicResource FluxFontSizeCaption}" />
-            <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="Padding" Value="10,4" />
             <Setter Property="MinWidth" Value="72" />
         </Style>
