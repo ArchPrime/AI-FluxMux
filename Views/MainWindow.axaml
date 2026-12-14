@@ -2548,7 +2548,9 @@
                                     </Border>
                                 </Popup>
                             </Grid>
-                            <TextBlock FontSize="{DynamicResource FluxFontSizeCaption}" Opacity="0.78" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Text="{Binding LastRouteExplanationText}" IsVisible="{Binding ShowLastRouteExplanationText}" ToolTip.Tip="Settings for the loaded model profile that the name row does not show: Images, Reasoning, Context, GPU, temperature, and max tokens. Compact is for the last Client-app turn on this model." />
+                            <Border MinHeight="18">
+                                <TextBlock FontSize="{DynamicResource FluxFontSizeCaption}" Opacity="0.78" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Text="{Binding LastRouteExplanationText}" IsVisible="{Binding ShowLastRouteExplanationText}" ToolTip.Tip="Settings for the loaded model profile that the name row does not show: Images, Reasoning, Context, GPU, temperature, and max tokens. Compact is for the last Client-app turn on this model." />
+                            </Border>
                             <Border Background="#101828" BorderBrush="#344054" BorderThickness="1" CornerRadius="4" Padding="8,6">
                                 <Grid ColumnDefinitions="*,*,*,*,*" ColumnSpacing="10">
                                     <ContentControl Grid.Column="0" Content="{Binding GpuVramGauge}" ContentTemplate="{StaticResource LiveUtilizationGaugeTemplate}" />

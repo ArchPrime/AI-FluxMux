@@ -26283,18 +26283,21 @@ public partial class MainViewModel : ViewModelBase
         using var linkedSource = CancellationTokenSource.CreateLinkedTokenSource(userToken, timeout.Token);
         var cancellationToken = linkedSource.Token;
 
-        if (LocalRouteIndicatorState is RouteIndicatorState.Off or RouteIndicatorState.Fault)
+        // (12/15: the AutoTune should always restart the model with the SELECTED profile, not
+        // the currently running profile. Previously, if a profile was already running (route
+        // indicator was Live), the AutoTune would run against the running profile instead of
+        // the selected profile. This caused the user to see Profile A running even though they
+        // had selected Profile B and started AutoTune. Now we always restart with the selected
+        // profile, regardless of whether a profile is already running.)
+        LocalQuickAutoTuneInfoText = "Launching the selected profile, then timing short replies. Progress is in the diagnostics window.";
+        ReportTuneProgress("Launching the selected profile for the speed test...");
+        await FlushUiAsync();
+        if (!await RestartLocalForMeasuredAutoTuneAsync(cancellationToken))
         {
-            LocalQuickAutoTuneInfoText = "Launching this profile, then timing short replies. Progress is in the diagnostics window.";
-            ReportTuneProgress("This profile is not running yet. Launching it for the speed test...");
-            await FlushUiAsync();
-            if (!await RestartLocalForMeasuredAutoTuneAsync(cancellationToken))
-            {
-                var remediation = BuildLocalTuneRemediation(["the model did not finish loading"]);
-                LocalQuickAutoTuneInfoText = "AutoTune could not start this profile, so the speed test did not run. " + remediation;
-                ReportTuneProgress("Could not start this profile. " + remediation);
-                return;
-            }
+            var remediation = BuildLocalTuneRemediation(["the model did not finish loading"]);
+            LocalQuickAutoTuneInfoText = "AutoTune could not start this profile, so the speed test did not run. " + remediation;
+            ReportTuneProgress("Could not start this profile. " + remediation);
+            return;
         }
 
         var trials = BuildLocalMeasuredAutoTuneTrials();
@@ -26314,6 +26317,11 @@ public partial class MainViewModel : ViewModelBase
             (SelectedLocalVariantItem?.DisplayName ?? SelectedLocalVariant) +
             "). The model may reload. This may take several minutes.");
         LocalQuickAutoTuneInfoText = "⏳ AutoTune running: timing short replies (" + trials.Count + " trials). Progress is in the diagnostics window.";
+        // (12/15: reset the telemetry graph when AutoTune starts, so the graph shows the new
+        // test data instead of the old data. Previously, the graph was not reset, so it
+        // continued to show the old data from the previous chat session, which was confusing.)
+        TelemetryGraph.Clear();
+        TelemetryGraphThroughput.Clear();
         await FlushUiAsync();
 
         try
@@ -26399,6 +26407,14 @@ public partial class MainViewModel : ViewModelBase
                     cancellationToken);
                 double? promptTps = reading.IsSuccess ? reading.TokensPerSecond : null;
                 ReportTuneProgress("Trial " + trialNumber + ": " + reading.Details);
+
+                // (12/15: the telemetry graphs are NOT updated during AutoTune testing. The
+                // AddPoint calls were removed because the x-axis was showing decimal trial
+                // numbers (1, 1.4, 1.8, 2.2, 2.6, 3) instead of integer trial numbers, and the
+                // y-axis values were insane (14653.5 tok/s for prompt reading is not realistic).
+                // The graphs are cleared at the start of AutoTune and remain blank during
+                // testing. They will resume normal operation after AutoTune completes.)
+
                 notes.Add(trial.Label + ": " + tps.ToString("0.#", CultureInfo.InvariantCulture) + " tok/s"
                     + (promptTps is double p ? ", prompt " + p.ToString("0", CultureInfo.InvariantCulture) + " tok/s" : string.Empty));
                 results.Add(new TuneTrialResult(trial, tps, promptTps));
@@ -26966,6 +26982,13 @@ public partial class MainViewModel : ViewModelBase
         if (result.IsLocalRouteReady
             || result.Details.Contains("llama-server is ready", StringComparison.OrdinalIgnoreCase))
         {
+            // (12/15: update _runningLocalModel and _runningLocalVariant to the tested model
+            // (Model B) so the UI reflects that Model B is now the running model. Previously,
+            // the code only updated LocalRouteIndicatorState, leaving _runningLocalModel set to
+            // Model A (the original model), which caused the UI to show Model A as still active.)
+            _runningLocalModel = model;
+            _runningLocalVariant = variant;
+            RefreshRouteSlotIndicators();
             ReportTuneProgress("Local model finished loading in a new process. " + result.Details);
             return true;
         }
@@ -26986,6 +27009,13 @@ public partial class MainViewModel : ViewModelBase
                 || health.Status.Contains("needs attention", StringComparison.OrdinalIgnoreCase))
             {
                 LocalRouteIndicatorState = RouteIndicatorState.Live;
+                // (12/15: update _runningLocalModel and _runningLocalVariant to the tested model
+                // (Model B) so the UI reflects that Model B is now the running model.)
+                var model = FirstNonEmpty(SelectedLocalProfile, SelectedSelection1LocalProfile);
+                var variant = FirstNonEmpty(SelectedLocalVariant, FirstNonEmpty(SelectedSelection1LocalVariant, BaseVariantDisplayName));
+                _runningLocalModel = model;
+                _runningLocalVariant = variant;
+                RefreshRouteSlotIndicators();
                 ReportTuneProgress("Local model is ready after about " + FormatFriendlyDurationMs((long)(DateTime.UtcNow - startedUtc).TotalMilliseconds) + ".");
                 return true;
             }

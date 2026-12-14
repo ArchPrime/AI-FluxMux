@@ -628,7 +628,35 @@ namespace FluxMux.Avalonia.Services
 			// expert-cache: how many expert blobs to keep resident in VRAM. Use "auto" by default
 			// (expertCache == 0) so the engine sizes the tier to fit the available VRAM. A fixed
 			// size (e.g. 32) can fail with "only N fit" if the available VRAM is too small.
-			int expertCache = ReadInt(profile, "BasaltExpertCache", fallback: 0);
+			// (12/15: model-specific workaround for the "needs the profile-filled VRAM expert tier"
+		// bug. Some MoE builds (notably Qwen4-35B-A3B, arch "qwen4exp") fail in the default
+		// "auto" mode: the engine can't size the VRAM expert tier without a profile file, and
+		// demands one even on a large card where every expert fits in VRAM (Basalt issue #1256).
+		// Setting an explicit small value (32) lets the engine size the tier deterministically,
+		// bypassing the profile requirement. This is a WORKAROUND for an upstream engine bug —
+		// the engine really should not need the tier at all when all experts fit. We only apply
+		// it when the user has NOT set BasaltExpertCache explicitly, so a user's own choice
+		// (including "auto" or a custom size) always wins. The value is a small fixed slot count
+		// (~0.06 GiB), NOT scaled to card memory — a large value would re-introduce the
+		// "only N fit" failure and steal VRAM from the KV cache.)
+		int expertCache = ReadInt(profile, "BasaltExpertCache", fallback: -1);
+		if (expertCache < 0)
+		{
+			// User did not set BasaltExpertCache. Check if this is a model known to hit the bug.
+			string arch = ReadBasaltArchitecture(modelPath);
+			if (arch == "qwen4exp")
+			{
+				expertCache = 32;
+				System.Diagnostics.Debug.WriteLine(
+					"[Basalt] " + Path.GetFileName(modelPath) + " (arch=" + arch +
+					"): auto-applying expert-cache=32 as a workaround for the 'needs the profile-filled " +
+					"VRAM expert tier' bug (Basalt #1256). Set BasaltExpertCache in the profile to override.");
+			}
+			else
+			{
+				expertCache = 0; // "auto" — the normal default for other models.
+			}
+		}
 
 			// prefill chunk size: controls how much context is processed in one prefill batch.
 			// Default is "auto" (0), which lets Basalt size chunks dynamically based on free VRAM.
