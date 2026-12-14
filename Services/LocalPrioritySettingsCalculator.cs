@@ -684,7 +684,12 @@ public static class LocalPrioritySettingsCalculator
         int userTarget;
         if ((yarnMaxContext ?? string.Empty).Trim().ToUpperInvariant() == "AUTO")
         {
-            userTarget = LargestSafeYarnTarget(advice, nativeCeiling, effectiveKvBytesPerToken);
+            // When "Auto" is selected, do NOT auto-enable YaRN. The default profile should
+            // have YaRN OFF and a conservative hardware-supported context. YaRN should only
+            // be enabled when the user explicitly opts in by setting a specific YaRN max
+            // context value. This ensures the default profile is a reliable baseline that
+            // can then be performance-enhanced via copies.
+            return (false, 0);
         }
         else
         {
@@ -704,6 +709,18 @@ public static class LocalPrioritySettingsCalculator
         int vramWindow = Math.Max(nativeCeiling, advice.ContextPriorityFirst);
         if (extendedCeiling <= vramWindow)
         {
+            return (false, 0);
+        }
+
+        // MoE models often have a small ContextLength in their GGUF metadata but can run
+        // with much larger contexts without YaRN. Only enable YaRN for MoE models when
+        // the requested context is significantly larger than the native context (>= 2x),
+        // not just slightly larger.
+        if (advice.IsMoE && nativeCeiling > 0 && extendedCeiling > nativeCeiling && extendedCeiling < nativeCeiling * 2)
+        {
+            // For MoE models, treat the native context as "large enough" if the requested
+            // context is less than 2x the native context. This prevents YaRN from being
+            // auto-enabled for MoE models that can handle the requested context without it.
             return (false, 0);
         }
 

@@ -313,6 +313,13 @@ public partial class MainViewModel : ViewModelBase
     private string _localLaunchCountdownText = string.Empty;
     private string _localLaunchPhase = "Loading model";
     private int _localLaunchPhaseVersion;
+    // VRAM stall detection during the "Loading model" phase. Samples VRAM usage every
+    // ~5s; if it is flat (no meaningful climb) for ~30s while the model is still loading,
+    // the load is likely stuck (transient VRAM contention, a hung engine, or a driver
+    // stall) rather than a slow-but-progressing cold load. When detected, the user is
+    // offered a choice: wait longer, cycle the server off/on, or review settings.
+    private CancellationTokenSource? _vramStallMonitorCts;
+    private bool _vramStallDialogShown;
     private readonly List<string> _diagnosticEntries = [];
     private readonly object _diagnosticGate = new();
     private bool _diagnosticRefreshQueued;
@@ -333,7 +340,7 @@ public partial class MainViewModel : ViewModelBase
     private static readonly DispatcherPriority DiagnosticRefreshPriorityBackground = DispatcherPriority.Background;
     // A rebuild is also queued on a timer, so a line that arrived while the UI thread was busy
     // still lands instead of waiting for the next append to wake it up.
-    private static readonly TimeSpan DiagnosticRefreshInterval = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan DiagnosticRefreshInterval = TimeSpan.FromMilliseconds(500);
     private DispatcherTimer? _diagnosticRefreshTimer;
     private bool _isHydratingCloudVariantForm;
     private bool _isApplyingCloudPriorityWizard;
@@ -748,6 +755,9 @@ public partial class MainViewModel : ViewModelBase
                 StopGenerationTimer();
                 StopPrefillTimer();
                 ResetPrefillIndicatorToIdle();
+
+                // Clear any transient status messages that are no longer relevant.
+                ClearTransientStatusMessage();
             });
         };
         _runtimeService.PrefillFirstByteNotice += elapsedMs =>
@@ -4702,6 +4712,10 @@ public partial class MainViewModel : ViewModelBase
                     {
                         try
                         {
+                            // Always sample GPU — NVML is an in-process call with no subprocess
+                            // spawn or driver-lock contention, so there's no reason to skip it
+                            // during model loading. The old _skipGpuSamplingDuringLoad flag was
+                            // a workaround for nvidia-smi.exe contention, which NVML eliminates.
                             var snapshot = _hostTelemetrySampler.Sample();
                             SafeUiInvoke(() => ApplyHostTelemetry(snapshot));
                         }
@@ -4884,38 +4898,28 @@ public partial class MainViewModel : ViewModelBase
         // Plot one point on the live telemetry graphs when the step counter advances.
         // This is counter-driven, not transition-driven, so fast steps that complete
         // between polls are still plotted.
-        var currentStep = FluxMuxGatewayHost.SharedStepCounter;
+        //
+        // Use the GenerationSpeedTracker's queue of completed steps to plot each step
+        // individually. This ensures that no steps are skipped even when multiple steps
+        // complete between polls.
+        var completedSteps = _runtimeService.GenerationSpeedTracker.DequeueCompletedSteps();
+        foreach (var step in completedSteps)
+        {
+            var snapshotForStep = new Services.GenerationSpeedSnapshot(
+                Active: false,
+                RouteKind: step.RouteKind,
+                TokensPerSecond: step.TokensPerSecond,
+                CompletionTokens: step.CompletionTokens,
+                DisplayText: string.Empty,
+                UpdatedUtc: DateTimeOffset.UtcNow,
+                TtftSeconds: step.TtftSeconds);
 
-        if (currentStep > _lastPlottedStepNumber && _lastPlottedStepNumber > 0)
-        {
-            // The counter advanced — a step completed. Capture the step number NOW, before
-            // reading the snapshot, because the counter may advance again before we finish.
-            var stepToPlot = currentStep;
-            // Use the snapshot already read above (line 4802) for consistency between the
-            // display text and the plotted bar. Reading it again could return different data
-            // if a step completed between the two reads.
-            if (snapshot is not null)
+            var plotted = PlotStepTelemetry(snapshotForStep, step.StepNumber);
+            if (!plotted)
             {
-                var plotted = PlotStepTelemetry(snapshot, stepToPlot);
-                if (!plotted)
-                {
-                    DiagLog($"  Step {stepToPlot} advanced but plot returned false (stress test running)");
-                }
-                _lastPlottedStepNumber = currentStep;
+                DiagLog($"  Step {step.StepNumber} advanced but plot returned false (stress test running)");
             }
-            else
-            {
-                // No snapshot available — the step completed but we don't have data for it.
-                // Still advance the counter so we don't keep trying to plot this step.
-                DiagLog($"  Step {stepToPlot} advanced but no snapshot available");
-                _lastPlottedStepNumber = currentStep;
-            }
-        }
-        else if (_lastPlottedStepNumber == 0 && currentStep > 0)
-        {
-            // First poll: initialize to currentStep so we don't flood with points for
-            // steps that completed before the app started.
-            _lastPlottedStepNumber = currentStep;
+            _lastPlottedStepNumber = step.StepNumber;
         }
 
         // Diagnostic: log the step counter and snapshot state.
@@ -7891,6 +7895,24 @@ public partial class MainViewModel : ViewModelBase
 
     [ObservableProperty]
     public partial string StatusMessage { get; set; } = "Ready";
+
+    /// <summary>
+    /// Clears the status message if it's a transient message that's no longer relevant.
+    /// This is called when a chat completes to ensure that stale messages like
+    /// "Local route ready..." are cleared.
+    /// </summary>
+    private void ClearTransientStatusMessage()
+    {
+        // Clear the "Local route ready" status message if it's still showing.
+        // This message is set when the model launches and says "your model is now
+        // launched, but... you should expect a noticeable delay before it can respond.
+        // Please be patient…". Once a reply has completed, this message is no longer
+        // useful and should be cleared so the status bar doesn't show stale information.
+        if (StatusMessage.StartsWith("Local route ready", StringComparison.OrdinalIgnoreCase))
+        {
+            StatusMessage = "Ready";
+        }
+    }
 
     /// <summary>Persistent AutoTune indicator that stays visible throughout the tuning process.</summary>
     [ObservableProperty]
@@ -12215,6 +12237,7 @@ public partial class MainViewModel : ViewModelBase
         {
             RememberMountedLocal(model, variant);
             LocalRouteIndicatorState = RouteIndicatorState.Fault;
+            // (removed: _skipGpuSamplingDuringLoad no longer needed — NVML eliminates the contention this flag worked around)
             StatusMessage = $"{slotLabel}: the local model for '{model}' is not in the model folder. Restore the local model, or delete this profile from Model Profiles.";
             return;
         }
@@ -12241,6 +12264,7 @@ public partial class MainViewModel : ViewModelBase
 
         RememberMountedLocal(model, variant);
         LocalRouteIndicatorState = RouteIndicatorState.Amber;
+        // (removed: _skipGpuSamplingDuringLoad no longer needed — NVML eliminates the contention this flag worked around)
         _runtimeService.ResetLocalRequestOverlays();
 
         var launchStartedUtc = DateTime.UtcNow;
@@ -12260,7 +12284,7 @@ public partial class MainViewModel : ViewModelBase
                     vision.Enabled,
                     vision.ProjectorPath,
                     vision.MaxImageEdge,
-                    progressReporter: UpdateLocalLaunchPhase)
+                    progressReporter: phase => Dispatcher.UIThread.Post(() => UpdateLocalLaunchPhase(phase)))
                 : await _runtimeService.LaunchLocalAsync(
                     model,
                     variant,
@@ -12269,7 +12293,7 @@ public partial class MainViewModel : ViewModelBase
                     vision.Enabled,
                     vision.ProjectorPath,
                     vision.MaxImageEdge,
-                    progressReporter: UpdateLocalLaunchPhase,
+                    progressReporter: phase => Dispatcher.UIThread.Post(() => UpdateLocalLaunchPhase(phase)),
                     interactiveLaunch: true);
 
             ApplyLocalLaunchOutcome(result, model, variant, launchStartedUtc, out keepCountdownRunning);
@@ -12313,6 +12337,10 @@ public partial class MainViewModel : ViewModelBase
             // status string instead, which accurately reflects the state without promising success.
             StatusMessage = result.Status;
             LocalRouteIndicatorState = result.IsSuccess ? RouteIndicatorState.Amber : RouteIndicatorState.Fault;
+            // Clear the GPU-sampling skip flag on launch completion (success or failure),
+            // so the telemetry sampler resumes normal GPU sampling. Without this, a failed
+            // launch would leave the flag stuck true, and the GPU gauges would stay empty.
+            // (removed: _skipGpuSamplingDuringLoad no longer needed — NVML eliminates the contention this flag worked around)
             RememberMountedLocal(model, variant);
             if (!result.IsSuccess && !result.IsLocalRouteWarming)
             {
@@ -12790,6 +12818,7 @@ public partial class MainViewModel : ViewModelBase
             : " · your model is now launched, but depending on your settings, and hardware, and the complexity of your first message, you should expect a noticeable delay before it can respond. Please be patient…";
         StatusMessage = $"Local route ready{launchTimeText}{firstReplyText}";
         LocalRouteIndicatorState = RouteIndicatorState.Live;
+        // (removed: _skipGpuSamplingDuringLoad no longer needed — NVML eliminates the contention this flag worked around)
         RememberMountedLocal(model, variant);
         if (!string.IsNullOrWhiteSpace(model))
         {
@@ -12924,6 +12953,7 @@ public partial class MainViewModel : ViewModelBase
 
         ApplyLiveLocalRequestSettingsFor(model, variant);
         LocalRouteIndicatorState = RouteIndicatorState.Live;
+        // (removed: _skipGpuSamplingDuringLoad no longer needed — NVML eliminates the contention this flag worked around)
         RegisterCompatibleQuickSelectLocalOverlays(model);
         var overlayName = NormalizeVariantName(variant);
         StatusMessage = $"{slotLabel}: kept the running local model and attached '{overlayName}'.";
@@ -15793,6 +15823,8 @@ public partial class MainViewModel : ViewModelBase
             }
 
             RefreshCloudVariantTreeItems();
+            ClearQuickSelectSlotAssignmentsForDeletedProfile(isLocal: false, provider: familyProvider, model: familyModel, variant: string.Empty);
+            RefreshQuickSelectVariantLists();
             SaveCurrentSelections();
             StatusMessage = copyCount > 0
                 ? $"Removed {confirmName} and {copyCount} cop{(copyCount == 1 ? "y" : "ies")} from AI-FluxMux."
@@ -15814,6 +15846,8 @@ public partial class MainViewModel : ViewModelBase
         }
 
         RefreshCloudVariantsForSelection();
+        ClearQuickSelectSlotAssignmentsForDeletedProfile(isLocal: false, provider: SelectedCloudProvider, model: SelectedCloudProfile, variant: variantName);
+        RefreshQuickSelectVariantLists();
         SelectedCloudVariant = BaseVariantDisplayName;
         SaveCurrentSelections();
         StatusMessage = "Cloud profile deleted: " + label + ".";
@@ -16067,7 +16101,7 @@ public partial class MainViewModel : ViewModelBase
                     vision.ProjectorPath,
                     vision.MaxImageEdge,
                     timeout.Token,
-                    progressReporter: UpdateLocalLaunchPhase);
+                    progressReporter: phase => Dispatcher.UIThread.Post(() => UpdateLocalLaunchPhase(phase)));
             }
 
             LocalGenerationTimingResult? publicProbe = null;
@@ -16435,6 +16469,8 @@ public partial class MainViewModel : ViewModelBase
             }
 
             RefreshLocalVariantTreeItems();
+            ClearQuickSelectSlotAssignmentsForDeletedProfile(isLocal: true, provider: string.Empty, model: SelectedLocalProfile, variant: string.Empty);
+            RefreshQuickSelectVariantLists();
             SaveCurrentSelections();
             StatusMessage = copyCount > 0
                 ? $"Removed {SelectedLocalProfile} and {copyCount} cop{(copyCount == 1 ? "y" : "ies")} from AI-FluxMux. The local model on disk was not deleted."
@@ -16462,6 +16498,8 @@ public partial class MainViewModel : ViewModelBase
         }
 
         RefreshLocalVariantsForSelection();
+        ClearQuickSelectSlotAssignmentsForDeletedProfile(isLocal: true, provider: string.Empty, model: SelectedLocalProfile, variant: variantName);
+        RefreshQuickSelectVariantLists();
         SelectedLocalVariant = BaseVariantDisplayName;
         SaveCurrentSelections();
         StatusMessage = "Local profile deleted: " + label + ".";
@@ -19025,6 +19063,72 @@ public partial class MainViewModel : ViewModelBase
         foreach (var slot in QuickSelectSlots)
         {
             slot.NotifyValidatedProfilesRefreshed();
+        }
+    }
+
+    /// <summary>
+    /// Clears the quick select slot assignments for a deleted profile. This ensures that
+    /// the deleted profile is not shown in the dropdown after it's deleted.
+    /// </summary>
+    private void ClearQuickSelectSlotAssignmentsForDeletedProfile(
+        bool isLocal,
+        string provider,
+        string model,
+        string variant)
+    {
+        foreach (var slot in QuickSelectSlots)
+        {
+            if (isLocal)
+            {
+                if (slot.IsLocalRoute
+                    && slot.LocalModel.Equals(model, StringComparison.OrdinalIgnoreCase)
+                    && (string.IsNullOrWhiteSpace(variant) || slot.LocalVariant.Equals(variant, StringComparison.OrdinalIgnoreCase)))
+                {
+                    slot.ClearAssignment();
+                    ClearSlotValidatedProfileKeyInConfig(slot);
+                }
+            }
+            else
+            {
+                if (slot.IsCloudRoute
+                    && slot.CloudProvider.Equals(provider, StringComparison.OrdinalIgnoreCase)
+                    && slot.CloudModel.Equals(model, StringComparison.OrdinalIgnoreCase)
+                    && (string.IsNullOrWhiteSpace(variant) || slot.CloudVariant.Equals(variant, StringComparison.OrdinalIgnoreCase)))
+                {
+                    slot.ClearAssignment();
+                    ClearSlotValidatedProfileKeyInConfig(slot);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Clears the validatedProfileKey for a slot in the config's RouteSlots section.
+    /// This ensures that the deleted profile is not re-added to the dropdown after a restart.
+    /// </summary>
+    private void ClearSlotValidatedProfileKeyInConfig(RouteSlotViewModel slot)
+    {
+        try
+        {
+            var slots = _config.Root["RouteSlots"] as JsonArray;
+            if (slots is null)
+            {
+                return;
+            }
+
+            foreach (var slotNode in slots.OfType<JsonObject>())
+            {
+                var slotId = slotNode["slotId"]?.ToString();
+                if (slotId.Equals(slot.SlotId, StringComparison.OrdinalIgnoreCase))
+                {
+                    slotNode["validatedProfileKey"] = null;
+                    slotNode["endpointValidatedUtc"] = null;
+                    break;
+                }
+            }
+        }
+        catch
+        {
         }
     }
 
@@ -22332,6 +22436,10 @@ public partial class MainViewModel : ViewModelBase
         _localLaunchPhaseVersion++;
         _localLaunchCountdownCts = new CancellationTokenSource();
         var cts = _localLaunchCountdownCts;
+        // Start the VRAM stall monitor alongside the countdown. It samples VRAM every
+        // ~5s during the "Loading model" phase and fires a dialog if the load appears
+        // stuck (no meaningful VRAM climb for ~30s).
+        StartVramStallMonitor(model, variant);
         var launchLabel = dualHotAlongsideLocal
             ? $"AI-FluxMux is adding {target} for hot routing (local stays first)... elapsed 0s"
             : !includeLoadEstimate
@@ -22523,6 +22631,7 @@ public partial class MainViewModel : ViewModelBase
 
     private void StopLocalLaunchCountdownMonitor()
     {
+        StopVramStallMonitor();
         void StopCore()
         {
             // Mark stopped FIRST so the background task's next write is suppressed, even
@@ -22558,6 +22667,162 @@ public partial class MainViewModel : ViewModelBase
         }
         catch (InvalidOperationException)
         {
+        }
+    }
+
+    /// <summary>
+    /// Stops the VRAM stall monitor. Called when the countdown monitor stops (launch
+    /// complete, failed, or cancelled) so the stall detector doesn't fire after the load
+    /// has already finished.
+    /// </summary>
+    private void StopVramStallMonitor()
+    {
+        try
+        {
+            _vramStallMonitorCts?.Cancel();
+        }
+        catch
+        {
+        }
+
+        _vramStallMonitorCts = null;
+        _vramStallDialogShown = false;
+    }
+
+    /// <summary>
+    /// Starts the VRAM stall monitor for the "Loading model" phase. Samples VRAM usage
+    /// every ~5s; if it is flat (no meaningful climb) for ~30s while the model is still
+    /// loading, the load is likely stuck rather than slow-but-progressing. When detected,
+    /// the user is offered a choice: wait longer, cycle the server off/on, or review
+    /// settings. The monitor stops itself when the phase leaves "Loading model" or when
+    /// the countdown monitor stops.
+    /// </summary>
+    private void StartVramStallMonitor(string model, string variant)
+    {
+        StopVramStallMonitor();
+        _vramStallMonitorCts = new CancellationTokenSource();
+        var cts = _vramStallMonitorCts;
+
+        _ = Task.Run(async () =>
+        {
+            const int sampleIntervalMs = 5000;
+            const int stallThresholdMs = 30000;
+            const double climbThresholdMiB = 1.0;
+
+            double lastVramMiB = -1;
+            DateTime lastClimbUtc = DateTime.UtcNow;
+
+            try
+            {
+                while (!cts.Token.IsCancellationRequested)
+                {
+                    if (!string.Equals(_localLaunchPhase, "Loading model", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+
+                    if (_localLaunchCountdownStopped)
+                    {
+                        return;
+                    }
+
+                    var sample = LocalGpuVramSample.TryRead(out double usedGiB, out double totalGiB, out double freeGiB);
+                    if (sample && totalGiB > 0)
+                    {
+                        var usedMiB = usedGiB * 1024.0;
+                        if (lastVramMiB < 0)
+                        {
+                            lastVramMiB = usedMiB;
+                            lastClimbUtc = DateTime.UtcNow;
+                        }
+                        else if (usedMiB - lastVramMiB >= climbThresholdMiB)
+                        {
+                            lastVramMiB = usedMiB;
+                            lastClimbUtc = DateTime.UtcNow;
+                        }
+                        else
+                        {
+                            var flatMs = (DateTime.UtcNow - lastClimbUtc).TotalMilliseconds;
+                            if (flatMs >= stallThresholdMs && !_vramStallDialogShown)
+                            {
+                                _vramStallDialogShown = true;
+                                Dispatcher.UIThread.Post(async () =>
+                                {
+                                    await HandleVramStallDetectedAsync(model, variant, flatMs);
+                                });
+                                return;
+                            }
+                        }
+                    }
+
+                    await Task.Delay(sampleIntervalMs, cts.Token);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+            }
+        }, cts.Token);
+    }
+
+    /// <summary>
+    /// Shows the VRAM stall dialog when the model load appears stuck. Offers three choices:
+    /// wait longer, cycle the server off/on, or review model settings.
+    /// </summary>
+    private async Task HandleVramStallDetectedAsync(string model, string variant, double flatMs)
+    {
+        if (_localLaunchCountdownStopped)
+        {
+            return;
+        }
+
+        var elapsedSec = (int)Math.Round(flatMs / 1000.0);
+        var message = $"Model launch is taking longer than normal. If you have launched it successfully before, "
+            + $"the problem is probably transitory, but may or may not resolve on its own.\n\n"
+            + $"VRAM usage has not changed for {elapsedSec}s. "
+            + "You can wait longer, cycle the server off and on, or review the model settings.";
+
+        var action = Views.ThemedDialog.LaunchRecovery(
+            title: "Model load appears stuck",
+            message: message,
+            showSmallerContext: false,
+            showStop: true,
+            stopLabel: "Review model settings",
+            showWaitLonger: true,
+            showForceStop: false,
+            showFreePort: false,
+            showResetState: false,
+            showOpenLogs: false,
+            retryLabel: "Cycle server off/on");
+
+        switch (action)
+        {
+            case Views.LocalLaunchRecoveryAction.WaitLonger:
+                await WaitLongerOnLocalLaunchAsync(model, variant);
+                // Restart the stall monitor so it can fire again after another 30s of
+                // flat VRAM. Without this, the monitor fires once and stays silent,
+                // leaving the user with no second chance to act if the first "wait
+                // longer" didn't help.
+                _vramStallDialogShown = false;
+                StartVramStallMonitor(model, variant);
+                break;
+
+            case Views.LocalLaunchRecoveryAction.RetryAsIs:
+                StatusMessage = "Cycling the server off and on...";
+                await StopLocalRouteAsync("VRAM stall recovery");
+                await Task.Delay(500);
+                await LaunchLocalRouteAsync("VRAM stall recovery", model, variant);
+                break;
+
+            case Views.LocalLaunchRecoveryAction.StopAndCleanUp:
+                await StopLocalRouteAsync("VRAM stall recovery");
+                StatusMessage = "Server stopped. Review the model settings, then launch again.";
+                break;
+
+            default:
+                break;
         }
     }
 
@@ -25755,7 +26020,7 @@ public partial class MainViewModel : ViewModelBase
             // Set the persistent indicator and put the same "please wait" line in the status
             // bar: every trial overwrites StatusMessage (via ReportTuneProgress), so this is
             // re-asserted at the head of each trial in RunLocalMeasuredAutoTuneAsync.
-            AutoTuneIndicator = "⏳ AutoTuning in progress, please wait… (use the ⏹ Stop button to abort)";
+            AutoTuneIndicator = "⏳ AutoTuning in progress, please wait… (use the 🟥 Stop button to abort)";
             ReportTuneProgress(AutoTuneIndicator + " " + (LocalExperimentalHardwareTuneEnabled
                 ? "(settings pass plus speed test) on " + profileLabel + ". This may take several minutes."
                 : "(settings pass only) on " + profileLabel + "."));
@@ -25779,6 +26044,10 @@ public partial class MainViewModel : ViewModelBase
                 ReportTuneProgress("AutoTune finished the settings pass." + yarnNote + " **Save profile** to keep the launch settings, or **Revert changes** to discard. No speed test ran because the experimental box is unticked.");
                 return;
             }
+
+            // Run the quick AutoTune pass first to apply priority preset settings and inject
+            // any active constraints (e.g. context constraint) before the measured trials start.
+            RunLocalQuickAutoTune();
 
             await RunLocalMeasuredAutoTuneAsync();
         }
@@ -25965,12 +26234,16 @@ public partial class MainViewModel : ViewModelBase
                 ReportTuneProgress(AutoTuneIndicator + " Trial " + trialNumber + ": reloading the local model.");
                 LocalQuickAutoTuneInfoText = "⏳ AutoTune running — Trial " + trialNumber + " of " + trials.Count + ": reloading the model. Progress is in the diagnostics window.";
                 await FlushUiAsync();
+                var reloadStartUtc = DateTime.UtcNow;
+                ReportTuneProgress($"[AutoTune Telemetry] Trial {trialNumber}: reload started at {reloadStartUtc:HH:mm:ss.fff}");
                 if (!await RestartLocalForMeasuredAutoTuneAsync(cancellationToken))
                 {
                     notes.Add(trial.Label + ": the model did not finish loading after reload.");
                     ReportTuneProgress("Trial " + trialNumber + " failed: the model did not finish loading after reload.");
                     continue;
                 }
+                var reloadDurationMs = (int)(DateTime.UtcNow - reloadStartUtc).TotalMilliseconds;
+                ReportTuneProgress($"[AutoTune Telemetry] Trial {trialNumber}: reload completed in {reloadDurationMs}ms at {DateTime.UtcNow:HH:mm:ss.fff}");
 
                 // Score by generation speed (tokens/s on a ~256-token reply), not by how long a
                 // 16-token "ready" reply takes: that short reply is mostly start-up time and could
@@ -25979,9 +26252,13 @@ public partial class MainViewModel : ViewModelBase
                 ReportTuneProgress(AutoTuneIndicator + " Trial " + trialNumber + ": timing a " + FluxMuxRuntimeService.GenerationSpeedProbeTokens + "-token reply.");
                 LocalQuickAutoTuneInfoText = "Trial " + trialNumber + " of " + trials.Count + ": measuring generation speed.";
                 await FlushUiAsync();
+                var timingStartUtc = DateTime.UtcNow;
+                ReportTuneProgress($"[AutoTune Telemetry] Trial {trialNumber}: timing started at {timingStartUtc:HH:mm:ss.fff}");
                 var timing = await TimeLocalGenerationSpeedWithProgressAsync(
                     "Trial " + trialNumber + ":",
                     cancellationToken);
+                var timingDurationMs = (int)(DateTime.UtcNow - timingStartUtc).TotalMilliseconds;
+                ReportTuneProgress($"[AutoTune Telemetry] Trial {trialNumber}: timing completed in {timingDurationMs}ms at {DateTime.UtcNow:HH:mm:ss.fff}");
                 if (!timing.IsSuccess || timing.TokensPerSecond is not double tps)
                 {
                     notes.Add(trial.Label + ": the speed test reply did not complete.");
@@ -26123,6 +26400,7 @@ public partial class MainViewModel : ViewModelBase
         if (LocalVariantConstraintKey == "Context")
         {
             baseline["OverrideContext"] = ((int)LocalVariantContext).ToString(CultureInfo.InvariantCulture);
+            AppendDiagnosticEntry("AutoTune", "Measured AutoTune: constraint active, baseline OverrideContext=" + baseline["OverrideContext"]);
         }
         var trials = new List<LocalMeasuredTuneTrial>
         {
@@ -26297,12 +26575,12 @@ public partial class MainViewModel : ViewModelBase
             // DSpark drafter: on/off. Turning it off frees VRAM but drops speed significantly.
             // The speculative dropdown (LocalVariantSpecType) is the source of truth for Basalt:
             // "Auto" = on, "Disabled" = off.
-            var currentSpecType = baseline.GetValueOrDefault("LocalVariantSpecType") ?? "Auto";
+            var currentSpecType = baseline.GetValueOrDefault("LocalSpecType") ?? "Auto";
             var currentSpecOn = !string.Equals(currentSpecType, "Disabled", StringComparison.OrdinalIgnoreCase);
             var specTrialValue = currentSpecOn ? "Disabled" : "Auto";
             var specExtra = new Dictionary<string, string>(baseline, StringComparer.OrdinalIgnoreCase)
             {
-                ["LocalVariantSpecType"] = specTrialValue
+                ["LocalSpecType"] = specTrialValue
             };
             result.Add(new(
                 "DSpark " + (specTrialValue == "Auto" ? "on" : "off"),
@@ -26839,11 +27117,14 @@ public partial class MainViewModel : ViewModelBase
         settings["LocalKvCacheTypeV"] = LocalPrioritySettingsCalculator.ClampKvCacheTypeForPriorities(
             settings.GetValueOrDefault("LocalKvCacheTypeV", settings["LocalKvCacheTypeK"]), kvOrder);
         var imagesOn = LocalVariantVisionEnabled.Equals("Enabled", StringComparison.OrdinalIgnoreCase);
+        var constraintActive = LocalVariantConstraintKey == "Context";
+        AppendDiagnosticEntry("AutoTune", "Calling PreserveHandTunedReplySettings: contextIsConstrained=" + constraintActive + ", current OverrideContext=" + current.GetValueOrDefault("OverrideContext", "n/a") + ", wizard OverrideContext=" + settings.GetValueOrDefault("OverrideContext", "n/a"));
         LocalPrioritySettingsCalculator.PreserveHandTunedReplySettings(
             settings,
             current,
             imagesOn ? CurrentLocalHardwareAdvice().ContextPriorityFirst : 0,
-            contextIsConstrained: LocalVariantConstraintKey == "Context");
+            contextIsConstrained: constraintActive);
+        AppendDiagnosticEntry("AutoTune", "After PreserveHandTunedReplySettings: settings OverrideContext=" + settings.GetValueOrDefault("OverrideContext", "n/a"));
         _isApplyingLocalPriorityWizard = true;
         try
         {
@@ -27694,6 +27975,8 @@ public partial class MainViewModel : ViewModelBase
         var presetContext = ParseInt(settings["OverrideContext"], (int)LocalVariantContext);
         var ctxMax = LocalVariantContextMax;
         LocalVariantContext = ctxMax > 0 ? Math.Min(presetContext, ctxMax) : presetContext;
+        // Diagnostic: log what context value was applied and whether the constraint was active.
+        AppendDiagnosticEntry("AutoTune", "Context applied: " + LocalVariantContext + " (preset=" + presetContext + ", ctxMax=" + ctxMax + ", constrained=" + (LocalVariantConstraintKey == "Context") + ")");
         LocalVariantOverrideThreads = settings["OverrideThreads"];
         LocalVariantThreadsBatch = settings["LocalThreadsBatch"];
         LocalVariantTemperature = (decimal)ParseDouble(settings["LocalTemperature"], (double)LocalVariantTemperature);

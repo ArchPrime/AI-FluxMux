@@ -39,10 +39,11 @@ public static class ThemedDialog
         bool showForceStop = true,
         bool showFreePort = false,
         bool showResetState = true,
-        bool showOpenLogs = true)
+        bool showOpenLogs = true,
+        string retryLabel = "Retry as-is")
     {
         var dialog = new Views.LocalLaunchRecoveryDialog();
-        dialog.Configure(title, message, smallerContextLabel, showSmallerContext, showStop, stopLabel, showWaitLonger, showForceStop, showFreePort, showResetState, showOpenLogs);
+        dialog.Configure(title, message, smallerContextLabel, showSmallerContext, showStop, stopLabel, showWaitLonger, showForceStop, showFreePort, showResetState, showOpenLogs, retryLabel);
         dialog.RequestedThemeVariant = Application.Current?.RequestedThemeVariant ?? ThemeVariant.Light;
 
         var owner = (Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.MainWindow;

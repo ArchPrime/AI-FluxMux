@@ -24,6 +24,7 @@ public static class WindowsGpuPreference
     public const string RegistrySubKey = @"Software\Microsoft\DirectX\UserGpuPreferences";
     public const string GlobalSettingsName = "DirectXUserGlobalSettings";
     public const string LlamaServerFileName = "llama-server.exe";
+    public const string BasaltFileName = "basalt.exe";
     public const string OriginalBackupFileName = "UserGpuPreferences-original.reg";
     public const string LegacyBackupFileName = "UserGpuPreferences-backup.reg";
     public const string BeforeApplyBackupFileName = "UserGpuPreferences-before-apply.reg";
@@ -71,11 +72,13 @@ public static class WindowsGpuPreference
             return false;
         }
 
-        // llama-server is the process AI-FluxMux launches. Keep it on the main graphics
-        // card so a desktop-apps preference does not hide that card from local models.
+        // llama-server and Basalt are the processes AI-FluxMux launches for local inference.
+        // Keep them on the main graphics card so a desktop-apps preference does not hide that
+        // card from local models. The iGPU has no dedicated VRAM, so routing an inference
+        // engine to it would be unusable — pin both to the dGPU.
         // The process name arrives extension-less in most call sites (e.g. "llama-server"
         // from nvidia-smi / ProcessName), so match the filename ignoring the ".exe" suffix.
-        if (MatchesLlamaServer(name))
+        if (MatchesLlamaServer(name) || MatchesBasalt(name))
         {
             return true;
         }
@@ -113,6 +116,20 @@ public static class WindowsGpuPreference
         var fileName = Path.GetFileName(name);
         var normalizedInput = StripExe(fileName);
         var normalizedPinned = StripExe(LlamaServerFileName);
+        return string.Equals(normalizedInput, normalizedPinned, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// True when <paramref name="name"/> refers to the Basalt executable, whether it is
+    /// given as "basalt", "basalt.exe", or a full path. The ".exe" suffix is ignored
+    /// because most callers pass the bare process name (nvidia-smi process_name or
+    /// Process.ProcessName), which has no extension.
+    /// </summary>
+    private static bool MatchesBasalt(string name)
+    {
+        var fileName = Path.GetFileName(name);
+        var normalizedInput = StripExe(fileName);
+        var normalizedPinned = StripExe(BasaltFileName);
         return string.Equals(normalizedInput, normalizedPinned, StringComparison.OrdinalIgnoreCase);
     }
 

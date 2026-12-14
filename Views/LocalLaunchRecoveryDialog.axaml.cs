@@ -53,14 +53,15 @@ public partial class LocalLaunchRecoveryDialog : Window
         bool showForceStop = true,
         bool showFreePort = false,
         bool showResetState = true,
-        bool showOpenLogs = true)
+        bool showOpenLogs = true,
+        string retryLabel = "Retry as-is")
     {
         Title = "AI-FluxMux — " + title;
         HeadingText.Text = title;
         MarkedText.ApplyTo(MessageText, message);
 
         // Tier 1 — Try these first.
-        RetryButton.Content = "Retry as-is";
+        RetryButton.Content = string.IsNullOrWhiteSpace(retryLabel) ? "Retry as-is" : retryLabel;
         WaitLongerButton.Content = "Wait longer";
         WaitLongerButton.IsVisible = showWaitLonger;
         SmallerContextButton.Content = string.IsNullOrWhiteSpace(smallerContextLabel) ? "Use a smaller context" : smallerContextLabel;

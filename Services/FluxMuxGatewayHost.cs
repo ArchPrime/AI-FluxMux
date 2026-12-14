@@ -36,6 +36,29 @@ public sealed class FluxMuxGatewayHost : IDisposable
     private readonly HttpClient _http;
     public static int SharedStepCounter = 0;
 
+    // In-memory caches for the state files. The gateway's request path used to read these
+    // files from disk on every request (LoadState, LoadRecommend, LoadLocalReload, etc.),
+    // which caused thread pool starvation during model launches: each synchronous file I/O
+    // operation blocked a thread pool thread for milliseconds to seconds (especially when
+    // antivirus was scanning the file or the disk was busy with llama-server's model load).
+    // With the thread pool starved, the UI's telemetry sampler and countdown monitor could
+    // not run on time, causing the "UI freezes during launch" symptom. The caches keep the
+    // state in memory and only touch the disk when the state actually changes (on write),
+    // which is far less frequent than on every request.
+    private readonly object _stateCacheLock = new();
+    private JsonObject? _stateCache;
+    private JsonObject? _recommendCache;
+    private JsonObject? _localReloadCache;
+    private JsonObject? _lastServedCache;
+    private JsonObject? _lastRouteExplanationCache;
+    private bool _stateCacheDirty;
+    private bool _recommendCacheDirty;
+    private bool _localReloadCacheDirty;
+    private bool _lastServedCacheDirty;
+    private bool _lastRouteExplanationCacheDirty;
+    private DateTime _lastCacheFlushUtc = DateTime.MinValue;
+    private const int CacheFlushIntervalMs = 500;
+
     /// <summary>
     /// The Client app that sent the latest chat request, when its system prompt says
     /// (<see cref="ClientAppDetector"/>); null when the latest agent request came from a Client
@@ -568,6 +591,10 @@ public sealed class FluxMuxGatewayHost : IDisposable
         {
         }
 
+        // Flush any dirty state caches to disk before shutting down, so that no state changes
+        // are lost when the gateway stops.
+        FlushDirtyCaches();
+
         if (loop is not null)
         {
             try
@@ -721,6 +748,10 @@ public sealed class FluxMuxGatewayHost : IDisposable
 
                 await HandleChatCompletionsAsync(context, handlerToken).ConfigureAwait(false);
             }
+
+            // Flush any dirty state caches to disk. This is a no-op if no caches are dirty,
+            // and it's rate-limited to once every 500ms to avoid excessive disk I/O.
+            FlushDirtyCaches();
         }
         catch (Exception ex)
         {
@@ -6295,6 +6326,15 @@ public sealed class FluxMuxGatewayHost : IDisposable
 
     private JsonObject LoadState()
     {
+        lock (_stateCacheLock)
+        {
+            if (_stateCache is not null)
+            {
+                return EnrichState?.Invoke(_stateCache) ?? _stateCache;
+            }
+        }
+
+        // Cache miss: read from disk (first request after startup or after a cache flush).
         JsonObject state;
         if (!File.Exists(_statePath))
         {
@@ -6312,11 +6352,26 @@ public sealed class FluxMuxGatewayHost : IDisposable
             }
         }
 
+        lock (_stateCacheLock)
+        {
+            _stateCache = state;
+        }
+
         return EnrichState?.Invoke(state) ?? state;
     }
 
     private (string Kind, string Label) ReadLastServedIdentity()
     {
+        lock (_stateCacheLock)
+        {
+            if (_lastServedCache is not null)
+            {
+                return (
+                    Str(_lastServedCache, "kind"),
+                    ProxyRuntimeStateSecrets.FormatCloudLabel(Str(_lastServedCache, "provider"), Str(_lastServedCache, "model")));
+            }
+        }
+
         try
         {
             if (string.IsNullOrWhiteSpace(_lastServedPath) || !File.Exists(_lastServedPath))
@@ -6325,6 +6380,10 @@ public sealed class FluxMuxGatewayHost : IDisposable
             }
 
             var root = JsonNode.Parse(File.ReadAllText(_lastServedPath)) as JsonObject ?? new JsonObject();
+            lock (_stateCacheLock)
+            {
+                _lastServedCache = root;
+            }
             return (
                 Str(root, "kind"),
                 ProxyRuntimeStateSecrets.FormatCloudLabel(Str(root, "provider"), Str(root, "model")));
@@ -6382,6 +6441,14 @@ public sealed class FluxMuxGatewayHost : IDisposable
 
     private JsonObject LoadRecommend()
     {
+        lock (_stateCacheLock)
+        {
+            if (_recommendCache is not null)
+            {
+                return _recommendCache;
+            }
+        }
+
         if (!File.Exists(_recommendPath))
         {
             return new JsonObject();
@@ -6389,7 +6456,12 @@ public sealed class FluxMuxGatewayHost : IDisposable
 
         try
         {
-            return JsonNode.Parse(File.ReadAllText(_recommendPath)) as JsonObject ?? new JsonObject();
+            var result = JsonNode.Parse(File.ReadAllText(_recommendPath)) as JsonObject ?? new JsonObject();
+            lock (_stateCacheLock)
+            {
+                _recommendCache = result;
+            }
+            return result;
         }
         catch
         {
@@ -6401,6 +6473,11 @@ public sealed class FluxMuxGatewayHost : IDisposable
     {
         try
         {
+            lock (_stateCacheLock)
+            {
+                _recommendCache = payload;
+                _recommendCacheDirty = true;
+            }
             AtomicWriteAllText(_recommendPath, payload.ToJsonString());
         }
         catch
@@ -6410,6 +6487,14 @@ public sealed class FluxMuxGatewayHost : IDisposable
 
     private JsonObject LoadLocalReload()
     {
+        lock (_stateCacheLock)
+        {
+            if (_localReloadCache is not null)
+            {
+                return _localReloadCache;
+            }
+        }
+
         if (string.IsNullOrWhiteSpace(_localReloadPath) || !File.Exists(_localReloadPath))
         {
             return new JsonObject();
@@ -6417,7 +6502,12 @@ public sealed class FluxMuxGatewayHost : IDisposable
 
         try
         {
-            return JsonNode.Parse(File.ReadAllText(_localReloadPath)) as JsonObject ?? new JsonObject();
+            var result = JsonNode.Parse(File.ReadAllText(_localReloadPath)) as JsonObject ?? new JsonObject();
+            lock (_stateCacheLock)
+            {
+                _localReloadCache = result;
+            }
+            return result;
         }
         catch
         {
@@ -6434,6 +6524,11 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 return;
             }
 
+            lock (_stateCacheLock)
+            {
+                _localReloadCache = payload;
+                _localReloadCacheDirty = true;
+            }
             AtomicWriteAllText(_localReloadPath, payload.ToJsonString());
         }
         catch
@@ -6477,6 +6572,11 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 ["model"] = model ?? string.Empty,
                 ["updatedUtc"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture)
             };
+            lock (_stateCacheLock)
+            {
+                _lastServedCache = payload;
+                _lastServedCacheDirty = true;
+            }
             AtomicWriteAllText(_lastServedPath, payload.ToJsonString());
         }
         catch
@@ -6574,10 +6674,108 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 requestId,
                 provider,
                 model);
+            lock (_stateCacheLock)
+            {
+                _lastRouteExplanationCache = payload;
+                _lastRouteExplanationCacheDirty = true;
+            }
             AtomicWriteAllText(_lastRouteExplanationPath, payload.ToJsonString());
         }
         catch
         {
+        }
+    }
+
+    /// <summary>
+    /// Invalidates the in-memory state cache, forcing the next <see cref="LoadState"/> call to
+    /// re-read the state file from disk. This should be called when the state file is modified
+    /// by an external process (e.g., the runtime service's <c>SaveProxyRuntimeState</c>).
+    /// </summary>
+    public void InvalidateStateCache()
+    {
+        lock (_stateCacheLock)
+        {
+            _stateCache = null;
+            _stateCacheDirty = false;
+        }
+    }
+
+    /// <summary>
+    /// Flushes any dirty state caches to disk. This is called periodically (every 500ms) from
+    /// the gateway's request path to ensure that state changes are persisted without blocking
+    /// the request handler on every write. The flush is a no-op if no caches are dirty.
+    /// </summary>
+    private void FlushDirtyCaches()
+    {
+        var now = DateTime.UtcNow;
+        if ((now - _lastCacheFlushUtc).TotalMilliseconds < CacheFlushIntervalMs)
+        {
+            return;
+        }
+
+        lock (_stateCacheLock)
+        {
+            _lastCacheFlushUtc = now;
+
+            if (_stateCacheDirty && _stateCache is not null)
+            {
+                _stateCacheDirty = false;
+                try
+                {
+                    AtomicWriteAllText(_statePath, _stateCache.ToJsonString());
+                }
+                catch
+                {
+                }
+            }
+
+            if (_recommendCacheDirty && _recommendCache is not null)
+            {
+                _recommendCacheDirty = false;
+                try
+                {
+                    AtomicWriteAllText(_recommendPath, _recommendCache.ToJsonString());
+                }
+                catch
+                {
+                }
+            }
+
+            if (_localReloadCacheDirty && _localReloadCache is not null)
+            {
+                _localReloadCacheDirty = false;
+                try
+                {
+                    AtomicWriteAllText(_localReloadPath, _localReloadCache.ToJsonString());
+                }
+                catch
+                {
+                }
+            }
+
+            if (_lastServedCacheDirty && _lastServedCache is not null)
+            {
+                _lastServedCacheDirty = false;
+                try
+                {
+                    AtomicWriteAllText(_lastServedPath, _lastServedCache.ToJsonString());
+                }
+                catch
+                {
+                }
+            }
+
+            if (_lastRouteExplanationCacheDirty && _lastRouteExplanationCache is not null)
+            {
+                _lastRouteExplanationCacheDirty = false;
+                try
+                {
+                    AtomicWriteAllText(_lastRouteExplanationPath, _lastRouteExplanationCache.ToJsonString());
+                }
+                catch
+                {
+                }
+            }
         }
     }
 

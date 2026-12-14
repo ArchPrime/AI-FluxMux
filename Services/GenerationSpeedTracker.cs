@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -37,6 +38,20 @@ public sealed class GenerationSpeedTracker
     private string _lastRouteKind = string.Empty;
     private double _lastTtftSeconds;
     private DateTimeOffset _lastUpdatedUtc = DateTimeOffset.MinValue;
+
+    // Queue of completed steps that haven't been plotted yet. This ensures that each step
+    // is plotted individually, even when multiple steps complete between telemetry polls.
+    // Without this queue, the poll would only see the latest step's data and skip the
+    // intermediate steps, causing the "missing bars" symptom in the telemetry graph.
+    private readonly Queue<CompletedStep> _completedStepsQueue = new();
+    private int _stepCounter = 0;
+
+    public readonly record struct CompletedStep(
+        int StepNumber,
+        double TokensPerSecond,
+        int CompletionTokens,
+        double TtftSeconds,
+        string RouteKind);
 
     public void SetEnabled(bool enabled)
     {
@@ -120,6 +135,17 @@ public sealed class GenerationSpeedTracker
 
             FinalizeGenerationLocked();
             _active = false;
+
+            // Enqueue the completed step so the telemetry poll can plot it individually.
+            // This ensures that each step is plotted, even when multiple steps complete
+            // between polls.
+            _stepCounter++;
+            _completedStepsQueue.Enqueue(new CompletedStep(
+                _stepCounter,
+                _lastTokensPerSecond,
+                _lastCompletionTokens,
+                _lastTtftSeconds,
+                _lastRouteKind));
         }
     }
 
@@ -145,6 +171,8 @@ public sealed class GenerationSpeedTracker
             _lastRouteKind = string.Empty;
             _lastTtftSeconds = 0;
             _lastUpdatedUtc = DateTimeOffset.MinValue;
+            _completedStepsQueue.Clear();
+            _stepCounter = 0;
         }
     }
 
@@ -184,6 +212,48 @@ public sealed class GenerationSpeedTracker
                 tokensPerSecond: _lastTokensPerSecond,
                 completionTokens: _lastCompletionTokens,
                 ttftSeconds: _lastTtftSeconds);
+        }
+    }
+
+    /// <summary>
+    /// Dequeues all completed steps that haven't been plotted yet. This is called by the
+    /// telemetry poll to plot each step individually, ensuring that no steps are skipped
+    /// even when multiple steps complete between polls.
+    /// </summary>
+    public IReadOnlyList<CompletedStep> DequeueCompletedSteps()
+    {
+        if (!IsEnabled)
+        {
+            return Array.Empty<CompletedStep>();
+        }
+
+        lock (_gate)
+        {
+            if (_completedStepsQueue.Count == 0)
+            {
+                return Array.Empty<CompletedStep>();
+            }
+
+            var steps = new List<CompletedStep>(_completedStepsQueue.Count);
+            while (_completedStepsQueue.Count > 0)
+            {
+                steps.Add(_completedStepsQueue.Dequeue());
+            }
+            return steps;
+        }
+    }
+
+    /// <summary>
+    /// Returns the current step counter (the number of steps that have completed).
+    /// </summary>
+    public int StepCounter
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _stepCounter;
+            }
         }
     }
 

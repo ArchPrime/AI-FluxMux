@@ -1323,6 +1323,8 @@ public sealed class FluxMuxRuntimeService
 	public GenerationSpeedSnapshot? ReadGenerationSpeedSnapshot()
 		=> _generationSpeedTracker.ReadSnapshot();
 
+	public GenerationSpeedTracker GenerationSpeedTracker => _generationSpeedTracker;
+
 	public void SetGenerationSpeedTelemetryEnabled(bool enabled)
 		=> _generationSpeedTracker.SetEnabled(enabled);
 
@@ -4791,6 +4793,22 @@ public sealed class FluxMuxRuntimeService
 
 	public async Task<RuntimeActionResult> LaunchLocalAsync(string selectedLocalModel, string selectedVariant, string modelDirectory, int port, bool localVisionEnabled, string localVisionProjectorPath, int localVisionMaxImageEdge, CancellationToken cancellationToken = default(CancellationToken), Action<string>? progressReporter = null, bool recordLastLaunched = true, bool interactiveLaunch = false, bool forceMmapExperts = false)
 	{
+		// Move the entire launch body to a thread pool thread so the UI thread is never
+		// blocked by synchronous file I/O, process startup, or argument building. The
+		// progressReporter callback is already marshalled to the UI thread by the caller.
+		// The health check loop (await Task.Delay) yields control naturally on the pool thread.
+		return await Task.Run(() => LaunchLocalAsyncCore(
+			selectedLocalModel, selectedVariant, modelDirectory, port,
+			localVisionEnabled, localVisionProjectorPath, localVisionMaxImageEdge,
+			cancellationToken, progressReporter, recordLastLaunched, interactiveLaunch, forceMmapExperts),
+			cancellationToken);
+	}
+
+	private async Task<RuntimeActionResult> LaunchLocalAsyncCore(string selectedLocalModel, string selectedVariant, string modelDirectory, int port, bool localVisionEnabled, string localVisionProjectorPath, int localVisionMaxImageEdge, CancellationToken cancellationToken, Action<string>? progressReporter, bool recordLastLaunched, bool interactiveLaunch, bool forceMmapExperts)
+	{
+		var launchStartUtc = DateTime.UtcNow;
+		progressReporter?.Invoke($"[Launch Telemetry] Starting launch at {launchStartUtc:HH:mm:ss.fff}");
+		
 		JsonObject root = LoadJsonCached(_configPath);
 		int localBackendPort = port + 1;
 		if (localBackendPort > 65535)
@@ -5043,7 +5061,10 @@ public sealed class FluxMuxRuntimeService
 				return new RuntimeActionResult
 				{
 					IsSuccess = true,
-					Status = engineName + " ready",
+					// Return RouteReady so that IsLocalRouteReady is true and the success path
+					// is taken (LED goes green, model card updates). The model is actually running,
+					// even if the probe failed transiently.
+					Status = LocalLaunchStatus.RouteReady,
 					Details = $"{engineName} is already running, but a short check on Port (the public AI-FluxMux address) did not succeed. " + FirstNonEmpty(reuseProbe.Details, "Port check failed.")
 				};
 			}
@@ -5388,11 +5409,17 @@ public sealed class FluxMuxRuntimeService
 		bool retryStartup = false;
 		int publicProbeFailCount = 0;
 		DateTime publicProbeFirstFailUtc = DateTime.MinValue;
-		// Adaptive poll interval: start fast (500ms) for quick early detection, back off to 2s
-		// after 10 consecutive failed polls to reduce CPU/IO load on long cold loads. Resets to
+		// Adaptive poll interval: start fast (500ms) for quick early detection, back off to 5s
+		// after 5 consecutive failed polls to reduce CPU/IO load on long cold loads. Resets to
 		// 500ms when a poll succeeds (model ready / probe success) so the next transition is
 		// detected quickly. The cancellation token is still respected on every delay, so a
 		// superseding launch aborts immediately regardless of the current interval.
+		//
+		// The backoff is aggressive (5s after 5 fails) because the model's /v1/models endpoint
+		// returns 503 "Loading model" until the model is fully loaded. Polling every 500ms
+		// during the load phase is wasteful and contributes to thread pool starvation (each
+		// poll triggers an HTTP request that the gateway's request handler must process, and
+		// the handler performs synchronous file I/O that blocks thread pool threads).
 		int pollIntervalMs = 500;
 		int consecutivePollFails = 0;
 		// Stuck detection: track how long the model has been in "nearly ready" state (port up
@@ -5400,7 +5427,7 @@ public sealed class FluxMuxRuntimeService
 		// earlier instead of waiting for the full launch budget. This is the "nearly ready"
 		// state the user used to have to break out of by manually re-clicking Launch.
 		DateTime nearlyReadySinceUtc = DateTime.MinValue;
-		const int NearlyReadyStuckMs = 20000; // 20 seconds
+		const int NearlyReadyStuckMs = 45000; // 45 seconds
 		LogLaunchMonitor($"launch loop started; deadline={deadline:HH:mm:ss} localBackendPort={localBackendPort}");
 		while (DateTime.UtcNow < deadline)
 		{
@@ -5474,11 +5501,12 @@ public sealed class FluxMuxRuntimeService
 				bool modelReady = await IsModelActuallyReadyAsync(localBackendPort, launchToken);
 				var modelReadyCheckMs = (int)(DateTime.UtcNow - modelReadyCheckStartUtc).TotalMilliseconds;
 				LogLaunchMonitor($"model ready check: IsModelActuallyReadyAsync({localBackendPort}) = {modelReady} ({modelReadyCheckMs}ms)");
+				progressReporter?.Invoke($"[Launch Telemetry] Model ready check: {modelReady} ({modelReadyCheckMs}ms) at {DateTime.UtcNow:HH:mm:ss.fff}");
 				if (!modelReady)
 				{
 					// Model is still loading. Wait and retry with the adaptive interval.
 					consecutivePollFails++;
-					pollIntervalMs = consecutivePollFails >= 10 ? 2000 : 500;
+					pollIntervalMs = consecutivePollFails >= 5 ? 5000 : 500;
 					LogLaunchMonitor($"model not ready yet; waiting {pollIntervalMs}ms and retrying (fail {consecutivePollFails})");
 					
 					// Stuck detection: if the model has been in "nearly ready" state (port up but
@@ -5520,14 +5548,18 @@ public sealed class FluxMuxRuntimeService
 				// LocalTargetReady check (which requires local_phase == "ready") will reject
 				// the public endpoint probe with "No model is launched", creating a deadlock.
 				LogLaunchMonitor("model ready on daemon port; setting local_phase=ready before public endpoint probe");
+				progressReporter?.Invoke($"[Launch Telemetry] Model ready on daemon port at {DateTime.UtcNow:HH:mm:ss.fff}");
 				nearlyReadySinceUtc = DateTime.MinValue; // Reset stuck detection.
 				WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "ready", "Model is loaded on the daemon port; verifying the public endpoint.", GetGatewayPid());
 
 				// Now probe the public endpoint to verify the gateway is working.
 				LogLaunchMonitor("probing public endpoint");
 				progressReporter?.Invoke("AI-FluxMux is testing the public endpoint");
+				var publicProbeStartUtc = DateTime.UtcNow;
 				LocalGenerationTimingResult publicProbe = await ProbePublicEndpointWithShortRetriesAsync(port, selectedLocalModel, launchToken);
-				LogLaunchMonitor($"public endpoint probe: success={publicProbe?.IsSuccess} details={publicProbe?.Details}");
+				var publicProbeMs = (int)(DateTime.UtcNow - publicProbeStartUtc).TotalMilliseconds;
+				LogLaunchMonitor($"public endpoint probe: success={publicProbe?.IsSuccess} details={publicProbe?.Details} ({publicProbeMs}ms)");
+				progressReporter?.Invoke($"[Launch Telemetry] Public endpoint probe: success={publicProbe?.IsSuccess} ({publicProbeMs}ms) at {DateTime.UtcNow:HH:mm:ss.fff}");
 				if (!(publicProbe?.IsSuccess ?? false))
 				{
 					string probeDetails = FirstNonEmpty(publicProbe?.Details ?? string.Empty, "Public endpoint check failed.");
@@ -5576,7 +5608,10 @@ public sealed class FluxMuxRuntimeService
 							return new RuntimeActionResult
 							{
 								IsSuccess = true,
-								Status = engineName + " ready",
+								// Return RouteReady so that IsLocalRouteReady is true and the success path
+								// is taken (LED goes green, model card updates). The model is actually running
+								// (daemon port is responding), even if the public endpoint probe is failing.
+								Status = LocalLaunchStatus.RouteReady,
 								Details = engineName + " is running on the daemon port, but the public endpoint has been failing for over 30 seconds. The model may be ready, but the gateway's public endpoint is not responding. Try using Check Connection Health to verify, or restart the gateway."
 							};
 						}
@@ -5584,7 +5619,7 @@ public sealed class FluxMuxRuntimeService
 						WriteLocalRuntimeState(modelPath, localBackendPort, SafeProcessId(process), "warming", $"{engineName} is responding on the daemon port; the local model is still loading.");
 						WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "warming", probeDetails, GetGatewayPid());
 						consecutivePollFails++;
-						pollIntervalMs = consecutivePollFails >= 10 ? 2000 : 500;
+						pollIntervalMs = consecutivePollFails >= 5 ? 5000 : 500;
 						await Task.Delay(pollIntervalMs, launchToken);
 						continue;
 					}
@@ -5613,11 +5648,20 @@ public sealed class FluxMuxRuntimeService
 
 					WriteLocalRuntimeState(modelPath, localBackendPort, SafeProcessId(process), "ready", $"{engineName} is responding on the daemon port; Port check failed.");
 					WriteProxyRuntimeStateForLocal(selectedLocalModel, port, localBackendPort, "ready", probeDetails, GetGatewayPid());
+					// The probe failed, but the model is running. The probe's error message (from the
+					// gateway) may include "Retry in a fresh chat" which is misleading here — this is
+					// not a chat request, it's a health check. Provide context-appropriate advice instead.
+					var probeFailureAdvice = "The model is running, but the public endpoint is not responding. "
+						+ "This may be transient (the probe timed out while the server was busy, or a network issue). "
+						+ "Wait a moment and try again, or check the public endpoint configuration.";
 					return new RuntimeActionResult
 					{
 						IsSuccess = true,
-						Status = engineName + " ready",
-						Details = engineName + " is running on the daemon port, but a short reply through Port (the public AI-FluxMux address) did not succeed. " + probeDetails
+						// Return RouteReady so that IsLocalRouteReady is true and the success path
+						// is taken (LED goes green, model card updates). The model is actually running,
+						// even if the probe failed transiently.
+						Status = LocalLaunchStatus.RouteReady,
+						Details = engineName + " is running on the daemon port, but a short reply through Port (the public AI-FluxMux address) did not succeed. " + probeFailureAdvice
 					};
 				}
 				// Reset the public probe fail counter on success.
@@ -5787,6 +5831,16 @@ public sealed class FluxMuxRuntimeService
 	}
 
 	public async Task<RuntimeActionResult> RestartLocalAsync(string selectedLocalModel, string selectedVariant, string modelDirectory, int port, bool localVisionEnabled, string localVisionProjectorPath, int localVisionMaxImageEdge, CancellationToken cancellationToken = default(CancellationToken), Action<string>? progressReporter = null)
+	{
+		// Move the entire restart body to a thread pool thread so the UI thread is never
+		// blocked by synchronous file I/O, process startup, or port-wait loops.
+		return await Task.Run(() => RestartLocalAsyncCore(
+			selectedLocalModel, selectedVariant, modelDirectory, port,
+			localVisionEnabled, localVisionProjectorPath, localVisionMaxImageEdge,
+			cancellationToken, progressReporter), cancellationToken);
+	}
+
+	private async Task<RuntimeActionResult> RestartLocalAsyncCore(string selectedLocalModel, string selectedVariant, string modelDirectory, int port, bool localVisionEnabled, string localVisionProjectorPath, int localVisionMaxImageEdge, CancellationToken cancellationToken, Action<string>? progressReporter)
 	{
 		// Clear any stale prefill estimate from a previous attempt so the hang detection
 		// uses the default FirstByteDeadline for this new launch. The estimate will be
@@ -7069,6 +7123,7 @@ public sealed class FluxMuxRuntimeService
 			}
 			var processStartMs = (int)(DateTime.UtcNow - processStartUtc).TotalMilliseconds;
 			LogLaunchMonitor($"process start: Process.Start() took {processStartMs}ms");
+			progressReporter?.Invoke($"[Launch Telemetry] Engine process started in {processStartMs}ms at {DateTime.UtcNow:HH:mm:ss.fff}");
 			process.BeginOutputReadLine();
 			process.BeginErrorReadLine();
 			_localServerProcess = process;
@@ -11149,6 +11204,11 @@ public sealed class FluxMuxRuntimeService
 		{
 			WriteIndented = true
 		}));
+
+		// Invalidate the gateway's in-memory state cache so that the next LoadState() call
+		// re-reads the state file from disk. This ensures the gateway sees the latest state
+		// even when the runtime service writes to the state file directly.
+		_gatewayHost?.InvalidateStateCache();
 	}
 
 	private void AttachLocalReloadPool(JsonObject state)

@@ -194,6 +194,20 @@ public partial class MainWindow : Window
             return;
         }
 
+        // Don't abort on Ctrl-modified keys (Ctrl+C copy, Ctrl+V paste, Ctrl+X cut, etc.).
+        // These are standard editing shortcuts, not abort intent.
+        if (e.KeyModifiers.HasFlag(KeyModifiers.Control))
+        {
+            return;
+        }
+
+        // Don't abort if the user is typing in a text input field (chat, settings, etc.).
+        // Check if the key event source is a TextBox or similar input control.
+        if (e.Source is TextBox or NumericUpDown)
+        {
+            return;
+        }
+
         e.Handled = true;
         vm.AbortActiveTest();
     }
@@ -265,7 +279,16 @@ public partial class MainWindow : Window
             SyncInterventionPopup();
             ApplyGraphTerminalDefaultSplit();
             SyncPrefillBarWidth();
-            _ = vm.AutoLoadSelectedProfileOnStartupAsync();
+            // Post the autoload to the UI thread at Background priority so it runs
+            // AFTER the current OnWindowOpened handler completes and the window has
+            // finished rendering. Task.Delay().ContinueWith() runs on a thread pool
+            // thread, which doesn't help — the UI thread is still blocked by the
+            // window initialization when the countdown monitor tries to post.
+            // Dispatcher.UIThread.Post at Background priority ensures the autoload
+            // starts only after the window is fully rendered and the UI thread is idle.
+            Dispatcher.UIThread.Post(
+                () => _ = vm.AutoLoadSelectedProfileOnStartupAsync(),
+                DispatcherPriority.Background);
         }
         _stressBarPulseTimer = new DispatcherTimer
         {

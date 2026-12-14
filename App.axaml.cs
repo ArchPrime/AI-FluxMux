@@ -133,6 +133,18 @@ public partial class App : Application
 
                 StopSingleInstanceActivationListener();
                 ReleaseSingleInstance();
+
+                // Shut down NVML to release the driver handle. NVML is initialized once
+                // and kept initialized for the lifetime of the app to avoid expensive
+                // init/shutdown cycles that can conflict with Basalt/llama-server.
+                try
+                {
+                    Services.HostTelemetrySampler.ShutdownNvml();
+                }
+                catch
+                {
+                    // Best-effort; NVML shutdown failure should not block app exit.
+                }
             };
             desktop.MainWindow = new MainWindow
             {

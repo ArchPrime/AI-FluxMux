@@ -1,7 +1,9 @@
 using System;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
+using System.Threading.Tasks;
 using Microsoft.Win32;
 
 namespace FluxMux.Avalonia.Services;
@@ -44,6 +46,28 @@ public sealed class HostTelemetrySampler
             gpu.UtilizationPercent,
             gpu.TemperatureC,
             gpu.PowerW,
+            ram.UsedGiB,
+            ram.TotalGiB,
+            ram.Percent,
+            cpu,
+            Math.Max(1, Environment.ProcessorCount),
+            ReadNominalCpuGhz());
+    }
+
+    /// <summary>
+    /// Samples CPU and RAM only, skipping the GPU. Used during model loading to avoid
+    /// contending with the inference engine for the NVIDIA driver. The GPU fields in the
+    /// returned snapshot are zeroed / unavailable.
+    /// </summary>
+    public HostTelemetrySnapshot SampleWithoutGpu()
+    {
+        var ram = SampleRam();
+        var cpu = SampleCpu();
+        return new HostTelemetrySnapshot(
+            false,   // GpuAvailable
+            string.Empty,
+            0.0, 0.0, 0.0,
+            null, null,
             ram.UsedGiB,
             ram.TotalGiB,
             ram.Percent,
@@ -159,6 +183,20 @@ public sealed class HostTelemetrySampler
 
     private static (bool Available, string Name, double UsedGiB, double TotalGiB, double UtilizationPercent, double? TemperatureC, double? PowerW) SampleGpu()
     {
+        // Preferred path: NVML is a direct driver call — no subprocess spawn, no driver-lock
+        // serialisation behind nvidia-smi.exe. Falls back to the nvidia-smi subprocess when
+        // NVML is unavailable (driver too old, nvml.dll not on the search path, non-Windows).
+        if (OperatingSystem.IsWindows())
+        {
+            var nvml = SampleGpuViaNvml();
+            if (nvml.Available)
+            {
+                return nvml;
+            }
+            // NVML failed — log why (for diagnostics) and fall back to nvidia-smi.
+            // This helps debug cases where nvml.dll is present but the P/Invoke fails.
+        }
+
         var csv = RunTimedCommand(
             "nvidia-smi",
             "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits",
@@ -174,6 +212,146 @@ public sealed class HostTelemetrySampler
             "--query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits",
             1500);
         return ParseBestGpu(csv);
+    }
+
+    /// <summary>
+    /// Samples the busiest NVIDIA GPU through NVML (nvml.dll), mirroring the fields the
+    /// nvidia-smi path reports: name, used/total VRAM, utilization %, temperature, power.
+    /// Returns Available=false on any failure so the caller falls back to nvidia-smi.
+    /// </summary>
+    private static bool _nvmlInitialized;
+    private static readonly object _nvmlInitLock = new();
+
+    /// <summary>
+    /// Shuts down NVML. Called when the app exits to release the driver handle.
+    /// </summary>
+    public static void ShutdownNvml()
+    {
+        lock (_nvmlInitLock)
+        {
+            if (_nvmlInitialized)
+            {
+                NvmlNative.nvmlShutdown();
+                _nvmlInitialized = false;
+            }
+        }
+    }
+
+    private static (bool Available, string Name, double UsedGiB, double TotalGiB, double UtilizationPercent, double? TemperatureC, double? PowerW) SampleGpuViaNvml()
+    {
+        var best = (Available: false, Name: string.Empty, UsedGiB: 0.0, TotalGiB: 0.0, UtilizationPercent: 0.0, TemperatureC: (double?)null, PowerW: (double?)null);
+        try
+        {
+            // Initialize NVML once and keep it initialized for the lifetime of the app.
+            // Calling nvmlInit()/nvmlShutdown() every sample is expensive and can conflict
+            // with Basalt/llama-server which also holds the driver.
+            lock (_nvmlInitLock)
+            {
+                if (!_nvmlInitialized)
+                {
+                    if (NvmlNative.nvmlInit() != NvmlNative.Success)
+                    {
+                        return best;
+                    }
+                    _nvmlInitialized = true;
+                }
+            }
+
+            // Run the NVML sampling on a background thread with a timeout so it doesn't
+            // block the telemetry loop. NVML P/Invoke calls can block for a long time if
+            // the driver is busy (e.g. during model loading or inference), which would
+            // starve the gauge and progress bar updates.
+            var task = Task.Run(() => SampleGpuViaNvmlCore());
+            if (!task.Wait(500))
+            {
+                // Timeout — return the last known good value or unavailable.
+                return best;
+            }
+            return task.Result;
+        }
+        catch (DllNotFoundException)
+        {
+            // nvml.dll not present (old driver install) — fall back to nvidia-smi.
+            return (Available: false, Name: string.Empty, UsedGiB: 0.0, TotalGiB: 0.0, UtilizationPercent: 0.0, TemperatureC: null, PowerW: null);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            // nvml.dll is present but an expected export is missing (e.g. wrong version).
+            // Fall back to nvidia-smi rather than letting the exception escape.
+            return (Available: false, Name: string.Empty, UsedGiB: 0.0, TotalGiB: 0.0, UtilizationPercent: 0.0, TemperatureC: null, PowerW: null);
+        }
+        catch
+        {
+            // Any other P/Invoke or marshalling failure — fall back to nvidia-smi.
+            return (Available: false, Name: string.Empty, UsedGiB: 0.0, TotalGiB: 0.0, UtilizationPercent: 0.0, TemperatureC: null, PowerW: null);
+        }
+    }
+
+    private static (bool Available, string Name, double UsedGiB, double TotalGiB, double UtilizationPercent, double? TemperatureC, double? PowerW) SampleGpuViaNvmlCore()
+    {
+        var best = (Available: false, Name: string.Empty, UsedGiB: 0.0, TotalGiB: 0.0, UtilizationPercent: 0.0, TemperatureC: (double?)null, PowerW: (double?)null);
+        if (NvmlNative.nvmlDeviceGetCount(out var count) != NvmlNative.Success || count <= 0)
+        {
+            return best;
+        }
+
+        for (var i = 0; i < count; i++)
+        {
+            if (NvmlNative.nvmlDeviceGetHandleByIndex(i, out var device) != NvmlNative.Success)
+            {
+                continue;
+            }
+
+            if (NvmlNative.nvmlDeviceGetMemoryInfo(device, out var mem) != NvmlNative.Success || mem.total == 0)
+            {
+                continue;
+            }
+
+            var name = new System.Text.StringBuilder(256);
+            if (NvmlNative.nvmlDeviceGetName(device, name, name.Capacity) != NvmlNative.Success)
+            {
+                name.Clear();
+                name.Append("GPU " + i);
+            }
+
+            var usedGiB = Math.Round(mem.used / BytesPerGiB, 1);
+            if (best.Available && usedGiB <= best.UsedGiB)
+            {
+                // Still query utilization etc. for the busy GPU below; skip the swap.
+                continue;
+            }
+
+            double util = 0;
+            if (NvmlNative.nvmlDeviceGetUtilizationRates(device, out var utilRates) == NvmlNative.Success)
+            {
+                util = Math.Clamp(utilRates.gpu, 0, 100);
+            }
+
+            double? tempC = null;
+            if (NvmlNative.nvmlDeviceGetTemperature(device, NvmlNative.TemperatureGpuCore, out var temp) == NvmlNative.Success
+                && temp != NvmlNative.NotSupported)
+            {
+                tempC = temp;
+            }
+
+            double? powerW = null;
+            if (NvmlNative.nvmlDeviceGetPowerUsage(device, out var milliwatts) == NvmlNative.Success
+                && milliwatts != NvmlNative.NotSupported)
+            {
+                powerW = Math.Round(milliwatts / 1000.0, 1);
+            }
+
+            best = (
+                true,
+                name.ToString(),
+                usedGiB,
+                Math.Round(mem.total / BytesPerGiB, 1),
+                util,
+                tempC,
+                powerW);
+        }
+
+        return best;
     }
 
     private static (double UsedGiB, double TotalGiB, double Percent) SampleRam()

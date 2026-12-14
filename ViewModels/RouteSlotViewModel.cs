@@ -326,6 +326,22 @@ public partial class RouteSlotViewModel : ObservableObject
         RefreshValidatedProfileOptions();
     }
 
+    /// <summary>
+    /// Clears the slot's assignment. This is called when a profile is deleted to ensure
+    /// that the deleted profile is not shown in the dropdown after it's deleted.
+    /// </summary>
+    internal void ClearAssignment()
+    {
+        SelectedValidatedProfile = null;
+        LocalModel = string.Empty;
+        LocalVariant = MainViewModel.BaseVariantDisplayName;
+        CloudModel = string.Empty;
+        CloudVariant = MainViewModel.BaseVariantDisplayName;
+        OnPropertyChanged(nameof(HasValidatedProfile));
+        OnPropertyChanged(nameof(ShowSlotFacts));
+        OnPropertyChanged(nameof(HasSavedAssignment));
+    }
+
     internal void SelectDraftProfile(ValidatedQuickSelectProfileOption profile)
     {
         var match = AvailableValidatedProfiles.FirstOrDefault(option =>
