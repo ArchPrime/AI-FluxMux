@@ -151,8 +151,15 @@ public static class LocalPrioritySettingsCalculator
                 return Math.Min(advice.ModelMaxCtx, DeepSeekHarnessSetup.MaxLocalContextWindowWithYarn);
             }
 
+            // (12/15: when Speed is the top priority, the context was hard-capped at
+            // ContextPriorityLower (~42% of ContextSafeDefault), which left performance on the
+            // table. The user's principle: priorities are a ranking for trade-offs, not hard caps.
+            // A "free" improvement on a lower priority (Context) should be taken as long as it
+            // doesn't compromise a higher priority (Speed). So when Speed is first, use
+            // ContextSafeDefault (~86% of the max) instead of ContextPriorityLower. The
+            // FitToLearnedCompute method will reduce it further if needed to fit in VRAM.)
             return speed == 0
-                ? advice.ContextPriorityLower
+                ? advice.ContextSafeDefault
                 : context == 0
                     ? advice.ContextPriorityFirst
                     : context == 1
@@ -207,8 +214,10 @@ public static class LocalPrioritySettingsCalculator
                 : "Auto";
         var kv = kvCacheChoice is not null
             ? ClampKvCacheTypeForPriorities(kvCacheChoice, resolved)
-            : fidelity == 0 && advice.PreferFitEnabled == false
-                ? "f16"
+            : fidelity == 0
+                ? "f16" // (12/15: when Fidelity is the top priority, always use the best KV cache
+                        // type, regardless of PreferFitEnabled. The user explicitly prioritized
+                        // Fidelity, so we should not degrade the KV cache quality.)
                 : advice.BasaltEngine && context == 0
                     ? MinimumKvCacheType // Basalt handles KV overflow to RAM natively; keep the best quality.
                     : PickKvTypeForYarnFit(advice, int.TryParse(ctx, NumberStyles.Integer, CultureInfo.InvariantCulture, out var ctxInt) ? ctxInt : 0, extendContextIntoRam, effectiveKvBytesPerToken);
@@ -250,8 +259,10 @@ public static class LocalPrioritySettingsCalculator
         // A drafter beside the model (DSpark for Inkling 2 Mini, 28 Nov) is faster than ngram but
         // takes graphics memory from Context, so it is chosen when Speed ranks above Context length,
         // and only in place of an ngram type or Auto (never over Disabled or MTP).
+        // (12/15: drafter was left off when Speed was top priority and Context was second — the
+        // condition speed < context missed the case where speed == 0 and context == 1.)
         var drafterSpec = advice.DrafterSpecType;
-        if (!string.IsNullOrWhiteSpace(drafterSpec) && speed < context
+        if (!string.IsNullOrWhiteSpace(drafterSpec) && (speed == 0 || speed < context)
             && (string.IsNullOrWhiteSpace(spec) || spec.Equals("Auto", StringComparison.OrdinalIgnoreCase)
                 || spec.StartsWith("ngram", StringComparison.OrdinalIgnoreCase)))
         {
@@ -549,12 +560,14 @@ public static class LocalPrioritySettingsCalculator
             return (context, ubatch, batch);
         }
 
-        if (contextOutranksSpeed)
+        // Always try halving the micro-batch first before reducing the context, regardless of
+        // priority order. Context reduction is far more impactful on the user's experience than
+        // micro-batch reduction (which only slows prompt reading). (12/15: context was reduced
+        // from 262K to 32K when Speed was first and Context was second, because the micro-batch
+        // was only halved when contextOutranksSpeed was true.)
+        while (ub > SmallestFitUbatch && !Fits(ctx, ub))
         {
-            while (ub > SmallestFitUbatch && !Fits(ctx, ub))
-            {
-                ub = Math.Max(SmallestFitUbatch, ub / 2);
-            }
+            ub = Math.Max(SmallestFitUbatch, ub / 2);
         }
 
         if (!Fits(ctx, ub))

@@ -5498,10 +5498,12 @@ public sealed class FluxMuxRuntimeService
 				// model is still loading, which would trigger the gateway's 503 retry loop and
 				// interfere with the model load.
 				var modelReadyCheckStartUtc = DateTime.UtcNow;
-				bool modelReady = await IsModelActuallyReadyAsync(localBackendPort, launchToken);
+				var (modelReady, modelReadyStatus) = await IsModelActuallyReadyAsync(localBackendPort, launchToken);
 				var modelReadyCheckMs = (int)(DateTime.UtcNow - modelReadyCheckStartUtc).TotalMilliseconds;
-				LogLaunchMonitor($"model ready check: IsModelActuallyReadyAsync({localBackendPort}) = {modelReady} ({modelReadyCheckMs}ms)");
-				progressReporter?.Invoke($"[Launch Telemetry] Model ready check: {modelReady} ({modelReadyCheckMs}ms) at {DateTime.UtcNow:HH:mm:ss.fff}");
+				LogLaunchMonitor($"model ready check: IsModelActuallyReadyAsync({localBackendPort}) = {modelReady} (status={modelReadyStatus}) ({modelReadyCheckMs}ms)");
+				// (12/15: the per-poll "Model ready check" terminal output was removed because it was
+			// very noisy (fired every 500ms-5s during model load). The file log still captures
+			// the status code for diagnostics.)
 				if (!modelReady)
 				{
 					// Model is still loading. Wait and retry with the adaptive interval.
@@ -5585,19 +5587,50 @@ public sealed class FluxMuxRuntimeService
 							string engineLogFor503 = ReadLocalEngineLog();
 							if (LocalLaunchStartupRetry.LooksNeedsMmapExperts(engineLogFor503))
 							{
-								// The model needs mmap-experts to run. Stop the current process
-								// and re-launch with mmap-experts forced on. This is a one-shot
-								// retry: the re-invocation passes forceMmapExperts=true, so this
-								// block does not fire again (the guard above checks !forceMmapExperts).
-								LogLaunchMonitor("engine needs mmap-experts; stopping process and re-launching with mmap-experts");
-								string mmapNote = "This model needs mmap-experts to run on this machine. AI-FluxMux is retrying with that setting.";
-								progressReporter?.Invoke(mmapNote);
+								// (12/15: only force mmap-experts when the user has enabled resident-experts in the profile.
+								// Forcing mmap-experts without an expert profile causes the launch to fail. If resident-experts
+								// is enabled but the expert file is missing, report a clear error instead of silently retrying.)
+								bool residentExperts = profile != null && profile["BasaltResidentExperts"]?.ToString() == "True";
+								if (residentExperts)
+								{
+									// Validate that the expert profile file exists at the expected location.
+									string expertProfilePath = profile != null ? profile["BasaltExpertProfilePath"]?.ToString() : null;
+									if (string.IsNullOrWhiteSpace(expertProfilePath))
+									{
+										string defaultProfileDir = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "data", "profiles");
+										expertProfilePath = Path.Combine(defaultProfileDir, "qwen4exp-40x256.prof");
+									}
+									if (File.Exists(expertProfilePath))
+									{
+										LogLaunchMonitor($"engine needs mmap-experts and resident-experts is enabled; expert profile found at {expertProfilePath}; re-launching with mmap-experts");
+										string mmapNote = "This model needs mmap-experts to run. AI-FluxMux is retrying with that setting.";
+										progressReporter?.Invoke(mmapNote);
 										int oldPid = SafeProcessId(process);
 										bool killSucceeded = false;
 										try { process.Kill(entireProcessTree: true); killSucceeded = true; } catch (Exception killEx) { LogLaunchMonitor($"mmap-experts re-launch: process.Kill FAILED for PID {oldPid}: {killEx.Message}"); }
 										LogLaunchMonitor($"mmap-experts re-launch: killed PID {oldPid} (success={killSucceeded}); re-invoking LaunchLocalAsync with forceMmapExperts=true");
-								ClearLocalRuntimeState("local-needs-mmap-experts");
-								return await LaunchLocalAsync(selectedLocalModel, selectedVariant, modelDirectory, port, localVisionEnabled, localVisionProjectorPath, localVisionMaxImageEdge, cancellationToken, progressReporter, recordLastLaunched, interactiveLaunch, forceMmapExperts: true);
+										ClearLocalRuntimeState("local-needs-mmap-experts");
+										return await LaunchLocalAsync(selectedLocalModel, selectedVariant, modelDirectory, port, localVisionEnabled, localVisionProjectorPath, localVisionMaxImageEdge, cancellationToken, progressReporter, recordLastLaunched, interactiveLaunch, forceMmapExperts: true);
+									}
+									else
+									{
+										LogLaunchMonitor($"engine needs mmap-experts and resident-experts is enabled, but expert profile not found at {expertProfilePath}");
+										string mmapNote = "This model needs mmap-experts to run, and resident-experts is enabled, but the expert profile file is missing. Expected location: " + expertProfilePath + ". Create the file or disable resident-experts in the model profile settings.";
+										progressReporter?.Invoke(mmapNote);
+										return new RuntimeActionResult
+										{
+											IsSuccess = false,
+											Status = "Local launch failed",
+											Details = mmapNote
+										};
+									}
+								}
+								else
+								{
+									LogLaunchMonitor("engine suggested mmap-experts but resident-experts is not enabled; proceeding without mmap-experts (on a large GPU this is the better choice — resident experts can degrade performance)");
+									string mmapNote = "This model can optionally use resident experts, but it is not enabled in the model profile. AI-FluxMux is launching without it. Note: on a large GPU the experts already fit in VRAM, so enabling resident experts can actually degrade performance. Only enable it if the model fails to run without it, or on a small GPU where experts must spill to RAM.";
+									progressReporter?.Invoke(mmapNote);
+								}
 							}
 						}
 
@@ -6301,15 +6334,19 @@ public sealed class FluxMuxRuntimeService
 	/// This is used by the launch monitor to wait for the model to be fully loaded before
 	/// probing the public endpoint, which prevents the 503 retry storm.
 	/// </summary>
-	private static async Task<bool> IsModelActuallyReadyAsync(int port, CancellationToken cancellationToken)
+	// (12/15: returns the HTTP status code (0 = no response / request failed) so the caller can
+	// log WHY the ready check failed. Previously the method swallowed the status code and the
+	// launch log only showed "False", which made it impossible to tell whether the model was
+	// genuinely still loading (503) or the check was misreading a ready model.)
+	private static async Task<(bool ready, int statusCode)> IsModelActuallyReadyAsync(int port, CancellationToken cancellationToken)
 	{
 		if (port < 1 || port > 65535)
 		{
-			return false;
+			return (false, 0);
 		}
 		if (!IsTcpPortOpen("127.0.0.1", port))
 		{
-			return false;
+			return (false, 0);
 		}
 		try
 		{
@@ -6321,11 +6358,11 @@ public sealed class FluxMuxRuntimeService
 			cts.CancelAfter(5000);
 			using HttpResponseMessage response = await HttpClient.GetAsync($"http://127.0.0.1:{port}/v1/models", cts.Token);
 			// 200 = model is ready. 503 = model is still loading.
-			return response.StatusCode == HttpStatusCode.OK;
+			return (response.StatusCode == HttpStatusCode.OK, (int)response.StatusCode);
 		}
 		catch
 		{
-			return false;
+			return (false, 0);
 		}
 	}
 

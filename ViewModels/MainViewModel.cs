@@ -774,11 +774,18 @@ public partial class MainViewModel : ViewModelBase
                     $"cycle={_prefillCycleId} activeCycle={_activePrefillCycleId} " +
                     $"visibleContent={hasVisibleContent}");
 
-                // An early SSE/header first-byte notice is not evidence that the model has
-                // started producing a user-visible reply. Only a genuine visible-content
-                // event may end prefill and switch the bottom bar to "Generating…".
-                if (!hasVisibleContent)
+                // (12/15: the HasVisibleContentForCurrentRequest check was unreliable — it returned
+                // false in many valid cases (race conditions, timing issues), which blocked the
+                // Generate phase from being set at all. The real problem was the PHANTOM
+                // "generating" phase, where the Generate phase was set BEFORE the user had even
+                // sent a message. The correct guard is: only set the Generate phase if a prefill
+                // is actually in progress (i.e., the user has sent a message and the model is
+                // processing it). If no prefill has started (PrefillInProgress is false and
+                // _prefillCycleId is 0), this notice is stale or spurious — ignore it.)
+                if (!PrefillInProgress && _prefillCycleId == 0)
                 {
+                    // No prefill has started — this notice is spurious (e.g., a health check or
+                    // a stale event from a previous session). Do NOT set the Generate phase.
                     return;
                 }
 
@@ -5929,6 +5936,12 @@ public partial class MainViewModel : ViewModelBase
             PrefillEtaText = remaining > 0
                 ? "~" + remaining + "s remaining" + (string.IsNullOrEmpty(speed) ? "" : " · " + speed)
                 : "finishing…";
+            // (12/15: the prefill text was omitting the elapsed time. The user expected to see
+            // "Prefilling context… elapsed Xs" (as documented in the PrefillStartedNotice comment).
+            // Update the status text to include the elapsed time so the user can see how long
+            // the prefill has been running.)
+            var elapsedWhole = (int)elapsedSeconds;
+            PrefillStatusText = "Prefilling context… elapsed " + elapsedWhole + "s";
         };
         _prefillTimer.Start();
     }
@@ -6058,13 +6071,17 @@ public partial class MainViewModel : ViewModelBase
             {
                 var remainingTokens = Math.Max(0, estimatedTotalTokens - tokens);
                 var etaSeconds = (int)(remainingTokens / speed);
-                // Cap the ETA at 5 minutes. A real generation on this hardware finishes in
-                // seconds-to-a-few-minutes; anything larger means the rate sample is not yet
-                // trustworthy, so we show "finishing…" rather than a misleading huge number.
+                // (12/15: the "finishing…" text was shown when etaSeconds was small, which was
+                // misleading — it implied the response was finishing when it was actually just that
+                // the ETA estimate was unreliable (e.g., estimatedTotalTokens too low, or speed too
+                // high). Only show "finishing…" when remainingTokens is actually 0 (the model has
+                // generated all the estimated tokens). For all other cases, show "~Xs remaining".)
                 const int MaxEtaSeconds = 300;
-                GenerationEtaText = etaSeconds > MaxEtaSeconds
+                GenerationEtaText = remainingTokens <= 0
                     ? "finishing…"
-                    : (etaSeconds > 0 ? "~" + etaSeconds + "s remaining" : "finishing…");
+                    : etaSeconds > MaxEtaSeconds
+                        ? "~" + MaxEtaSeconds + "s+"
+                        : "~" + etaSeconds + "s remaining";
             }
             else
             {
@@ -8448,6 +8465,14 @@ public partial class MainViewModel : ViewModelBase
         }
 
         StatusMessage = statusLine;
+        // (12/15: use warning color for health reports that indicate a problem. The statusLine
+        // typically contains "Health needs attention" or "is not answering" when there's an issue.)
+        if (statusLine.Contains("Health needs attention", StringComparison.OrdinalIgnoreCase)
+            || statusLine.Contains("is not answering", StringComparison.OrdinalIgnoreCase)
+            || statusLine.Contains("fault", StringComparison.OrdinalIgnoreCase))
+        {
+            StatusMessageBrush = Brushes.DarkOrange;
+        }
         if (_healthReportDismissed && keepVisible)
         {
             return;
@@ -13521,6 +13546,27 @@ public partial class MainViewModel : ViewModelBase
             _benchmarkCts = null;
             StopLocalLaunchCountdownMonitor();
             StatusMessage = result.IsSuccess ? "Switch benchmark test complete" : result.Status;
+            // (12/15: use success color for complete messages, warning color for failures.)
+            StatusMessageBrush = result.IsSuccess ? Brushes.ForestGreen : Brushes.DarkOrange;
+        }
+        catch (OperationCanceledException)
+        {
+            // (12/15: the live-switch benchmark can be aborted (via the Stop button or "press any
+            // key to abort"). An abort is not a failure — it's a user-initiated stop. Show a
+            // distinct "aborted" message with a neutral color so the user can tell the difference
+            // between an abort and a genuine failure.)
+            _benchmarkStatusActive = false;
+            _benchmarkProgressText = string.Empty;
+            // Clear the persistent indicator on abort too.
+            LiveSwitchIndicator = string.Empty;
+            _benchmarkCts?.Dispose();
+            _benchmarkCts = null;
+            StopLocalLaunchCountdownMonitor();
+            StatusMessage = "Switch benchmark aborted";
+            StatusMessageBrush = Brushes.SteelBlue;
+            SwitchBenchmarkResultText = "The switch benchmark was aborted before it could finish.";
+            SwitchBenchmarkSummaryText = "The test was stopped by the user before it could finish.";
+            SwitchBenchmarkRecommendationText = "The test was aborted; no recommendation is available.";
         }
         catch (Exception ex)
         {
@@ -13539,6 +13585,8 @@ public partial class MainViewModel : ViewModelBase
             _benchmarkCts = null;
             StopLocalLaunchCountdownMonitor();
             StatusMessage = "Switch benchmark failed";
+            // (12/15: use warning color for failure messages.)
+            StatusMessageBrush = Brushes.DarkOrange;
         }
     }
 
@@ -13588,7 +13636,12 @@ public partial class MainViewModel : ViewModelBase
         {
             await _runtimeService.StopLocalAsync(preserveParkedForIdleWake: false);
             LocalRouteIndicatorState = RouteIndicatorState.Off;
-            StatusMessage = "Local model killed (abort). The next local chat will reload it.";
+            // (12/15: ensure the RouteSlotViewModel is updated to reflect that the model is no
+            // longer running. The user was seeing "Running…; generating reply" with no progress
+            // bar activity after the model was killed, which was misleading. Refresh the route
+            // slot indicators so the model card shows "Off" instead of "Running".)
+            RefreshRouteSlotIndicators();
+            StatusMessage = "Local model stopped. Launch a new model from Quick Select to continue.";
         }
         catch
         {
@@ -14516,42 +14569,89 @@ public partial class MainViewModel : ViewModelBase
     public bool IsAnyTestRunning => StressTestRunning || _localAutoTuneRunning || (_benchmarkCts is { IsCancellationRequested: false }) || !string.IsNullOrWhiteSpace(_runningLocalModel);
 
     /// <summary>
+    /// Returns true if any test is currently running (stress test, AutoTune, or live-switch benchmark).
+    /// Used to determine whether the Stop button should kill just the test or the model.
+    /// </summary>
+    private bool IsAnyTestActuallyRunning => StressTestRunning || _localAutoTuneRunning || (_benchmarkCts is { IsCancellationRequested: false });
+
+    /// <summary>
     /// Aborts the active test (stress test, AutoTune, or live-switch benchmark) if one is running.
     /// If no test is running, stops the server/model.
     /// Called by the Stop button or the "press any key to abort" key handler.
     /// </summary>
     public void AbortActiveTest()
     {
-        bool aborted = false;
-        if (StressTestRunning)
-        {
-            _stressTestCts?.Cancel();
-            AppendDiagnosticEntry("Stress", "🟥 aborted: stop button pressed");
-            aborted = true;
-        }
-        if (_localAutoTuneRunning)
-        {
-            _autoTuneCts?.Cancel();
-            AppendDiagnosticEntry("AutoTune", "🟥 aborted: stop button pressed");
-            aborted = true;
-        }
-        if (_benchmarkCts is { IsCancellationRequested: false })
-        {
-            _benchmarkCts.Cancel();
-            AppendDiagnosticEntry("Benchmark", "🟥 aborted: stop button pressed");
-            aborted = true;
-        }
-        if (aborted)
-        {
-            StatusMessage = "🟥 Aborting...";
-        }
+        // (12/15: the Stop button behavior should be:
+        // - If a test is running: kill just the test (leave the model running)
+        // - If no test is running: kill the model and server (so they're ready to be restarted)
+        // The previous logic used `aborted` to decide, but `aborted` was based on whether a test
+        // was *currently* running, which could be false if the test had just finished or crashed.
+        // This left the server in a broken state. Now we use IsAnyTestActuallyRunning to decide.)
+        var testRunning = IsAnyTestActuallyRunning;
 
-        // Always also stop the server/model if one is running — the user expects the
-        // Stop button to kill the process, not just cancel the test loop.
-        if (!string.IsNullOrWhiteSpace(_runningLocalModel) || _runtimeService.IsManagedLocalAlive())
+        if (testRunning)
         {
-            StatusMessage = "Stopping server...";
-            _ = KillLocalModelNowAsync();
+            // Kill just the test, leave the model running.
+            if (StressTestRunning)
+            {
+                _stressTestCts?.Cancel();
+                AppendDiagnosticEntry("Stress", "🟥 aborted: stop button pressed");
+            }
+            if (_localAutoTuneRunning)
+            {
+                _autoTuneCts?.Cancel();
+                AppendDiagnosticEntry("AutoTune", "🟥 aborted: stop button pressed");
+            }
+            if (_benchmarkCts is { IsCancellationRequested: false })
+            {
+                _benchmarkCts.Cancel();
+                AppendDiagnosticEntry("Benchmark", "🟥 aborted: stop button pressed");
+            }
+            // (12/15: when a test is cancelled, check if the model is actually running. If it's
+            // not running (e.g., it was killed or crashed during the test), clear the state so
+            // the UI doesn't show the model as "running" when it's not actually running. The
+            // user was seeing the original model as "running" after hitting Stop, but it was
+            // not actually running — they had to hit Launch to make it actually start.)
+            if (!_runtimeService.IsManagedLocalAlive())
+            {
+                _runningLocalModel = string.Empty;
+                _runningLocalVariant = string.Empty;
+                LocalRouteIndicatorState = RouteIndicatorState.Off;
+                RefreshRouteSlotIndicators();
+                StatusMessage = "Test stopped. Model is not running. Launch a new model from Quick Select to continue.";
+            }
+            else
+            {
+                StatusMessage = "🟥 Test stopped. Model is still running.";
+            }
+            // (12/15: the user must be told, in the status bar, when a test has been stopped.
+            // Update the LocalQuickAutoTuneInfoText to reflect that the test has been stopped,
+            // so the user knows the test is no longer running.)
+            if (_localAutoTuneRunning)
+            {
+                LocalQuickAutoTuneInfoText = "AutoTune stopped. Settings so far have been applied.";
+            }
+            else if (StressTestRunning)
+            {
+                LocalQuickAutoTuneInfoText = "Stress test stopped.";
+            }
+            else
+            {
+                LocalQuickAutoTuneInfoText = "Benchmark stopped.";
+            }
+        }
+        else
+        {
+            // No test is running: kill the model and server so they're ready to be restarted.
+            if (!string.IsNullOrWhiteSpace(_runningLocalModel) || _runtimeService.IsManagedLocalAlive())
+            {
+                StatusMessage = "Stopping server...";
+                _ = KillLocalModelNowAsync();
+            }
+            else
+            {
+                StatusMessage = "No model is running.";
+            }
         }
     }
 
@@ -14870,6 +14970,9 @@ public partial class MainViewModel : ViewModelBase
                 // No data was collected — the model was not ready. Show a clear status message
                 // instead of the misleading "Stress test complete · highest fill 0" message.
                 StatusMessage = "Stress test produced no data — the model was not ready. Check that the route indicator is green (not amber), then try again.";
+                // (12/15: use warning color for no-data messages so the user can quickly
+                // identify that the test did not produce results.)
+                StatusMessageBrush = Brushes.DarkOrange;
             }
             else if (result.Aborted)
             {
@@ -14884,6 +14987,9 @@ public partial class MainViewModel : ViewModelBase
                     : 0;
                 var highestOk = successfulLevels.Count > 0 ? successfulLevels.Max(l => l.PromptTokens) : 0;
                 StatusMessage = $"Stress test ABORTED at {FormatTokens(abortedAtTokens)} · highest successful {FormatTokens(highestOk)} · {result.Mode}";
+                // (12/15: use warning color for aborted messages so the user can quickly
+                // identify that the test was stopped before completion.)
+                StatusMessageBrush = Brushes.DarkOrange;
             }
             else
             {
@@ -14891,6 +14997,9 @@ public partial class MainViewModel : ViewModelBase
                     ? successfulLevels.Max(l => l.PromptTokens)
                     : 0;
                 StatusMessage = $"Stress test complete · highest fill {FormatTokens(highestTokens)} · see terminal log for results";
+                // (12/15: use success color for complete messages so the user can quickly
+                // identify that the test finished successfully.)
+                StatusMessageBrush = Brushes.ForestGreen;
             }
         }
         catch (Exception ex)
@@ -26013,6 +26122,11 @@ public partial class MainViewModel : ViewModelBase
         var savedSnapshot = CloneSavedLocalVariantSettings();
         // The form as it was before AutoTune, so the result can name each control it changed.
         var formBeforeAutoTune = CaptureLocalDetailedSettings();
+        // (12/15: capture the original model (Model A) before AutoTune starts. If AutoTune fails,
+        // we'll reload Model A (the last known working model) instead of leaving the user with a
+        // broken state. If AutoTune succeeds, the user chat continues on Model B (the tested model).)
+        var originalModel = _runningLocalModel;
+        var originalVariant = _runningLocalVariant;
         var keepResults = false;
         try
         {
@@ -26049,7 +26163,7 @@ public partial class MainViewModel : ViewModelBase
             // any active constraints (e.g. context constraint) before the measured trials start.
             RunLocalQuickAutoTune();
 
-            await RunLocalMeasuredAutoTuneAsync();
+            await RunLocalMeasuredAutoTuneAsync(originalModel, originalVariant);
         }
         finally
         {
@@ -26149,7 +26263,7 @@ public partial class MainViewModel : ViewModelBase
         UpdateLocalPrioritySummaryTexts();
     }
 
-    private async Task RunLocalMeasuredAutoTuneAsync()
+    private async Task RunLocalMeasuredAutoTuneAsync(string originalModel, string originalVariant)
     {
         var active = SelectedLocalVariantItem;
         if (!IsEditableLocalCopy(active))
@@ -26160,8 +26274,14 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
+        // Link the user's Stop-button CTS to the trial-loop timeout so that pressing Stop
+        // actually cancels the running trials. Previously the trial loop used only its own
+        // 15-minute timeout token, so _autoTuneCts.Cancel() from AbortActiveTest had no
+        // effect and the tune kept running until the timeout. (Stop button bug.)
+        var userToken = _autoTuneCts?.Token ?? CancellationToken.None;
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(15));
-        var cancellationToken = timeout.Token;
+        using var linkedSource = CancellationTokenSource.CreateLinkedTokenSource(userToken, timeout.Token);
+        var cancellationToken = linkedSource.Token;
 
         if (LocalRouteIndicatorState is RouteIndicatorState.Off or RouteIndicatorState.Fault)
         {
@@ -26286,9 +26406,17 @@ public partial class MainViewModel : ViewModelBase
         }
         catch (OperationCanceledException)
         {
-            var remediation = BuildLocalTuneRemediation(["timed out"]);
-            LocalQuickAutoTuneInfoText = "The speed test stopped because it took too long. Settings so far have been applied. " + remediation;
-            ReportTuneProgress("🟥 Aborting... speed test stopped because it took too long. " + remediation);
+            // Distinguish user-initiated abort (Stop button) from the 15-minute timeout.
+            var wasUserAbort = _autoTuneCts is { IsCancellationRequested: true };
+            var remediation = wasUserAbort
+                ? BuildLocalTuneRemediation(["stopped by user"])
+                : BuildLocalTuneRemediation(["timed out"]);
+            LocalQuickAutoTuneInfoText = wasUserAbort
+                ? "AutoTune stopped by the Stop button. Settings so far have been applied. " + remediation
+                : "The speed test stopped because it took too long. Settings so far have been applied. " + remediation;
+            ReportTuneProgress(wasUserAbort
+                ? "🟥 Aborting... AutoTune stopped by the Stop button. " + remediation
+                : "🟥 Aborting... speed test stopped because it took too long. " + remediation);
             // Clear the persistent indicator.
             AutoTuneIndicator = string.Empty;
             return;
@@ -26377,17 +26505,76 @@ public partial class MainViewModel : ViewModelBase
             var summary = combinedSummary
                 + changeSummary
                 + (runningWinner
-                    ? " The model is running that mix now."
+                    ? " The just-tested model is now the running model - you can launch another if required."
                     : " The model could not be reloaded with that mix; click Launch after saving to run it.");
             LocalQuickAutoTuneInfoText = summary;
             ReportTuneProgress(summary);
+            // (12/15: use success color for success messages so the user can quickly
+            // identify that the test completed successfully.)
+            StatusMessageBrush = Brushes.ForestGreen;
         }
         else
         {
             var remediation = BuildLocalTuneRemediation(notes);
-            LocalQuickAutoTuneInfoText =
-                "Settings were applied, but no timed reply succeeded. " + string.Join(" ", notes) + " " + remediation;
-            ReportTuneProgress("Speed test finished without a successful short reply. " + string.Join(" ", notes) + " " + remediation);
+            // (12/15: if AutoTune fails, reload the original model (Model A) instead of leaving
+            // the user with a broken state. The user was running Model A before AutoTune started,
+            // and if AutoTune fails, they should be able to continue using Model A.)
+            if (!string.IsNullOrWhiteSpace(originalModel) && !string.IsNullOrWhiteSpace(originalVariant))
+            {
+                ReportTuneProgress("Testing failed. Reloading " + originalModel + "...");
+                LocalQuickAutoTuneInfoText = "Testing failed. Reloading " + originalModel + "...";
+                // (12/15: use warning color for failure messages so the user can quickly
+                // identify that something went wrong.)
+                StatusMessageBrush = Brushes.DarkOrange;
+                await FlushUiAsync();
+                try
+                {
+                    var reloadResult = await _runtimeService.RestartLocalAsync(
+                        originalModel,
+                        originalVariant,
+                        LocalModelDirectory,
+                        (int)OrchestratorPort,
+                        false,
+                        string.Empty,
+                        0,
+                        cancellationToken,
+                        progressReporter: ReportTuneProgress);
+                    if (reloadResult.IsSuccess)
+                    {
+                        _runningLocalModel = originalModel;
+                        _runningLocalVariant = originalVariant;
+                        LocalRouteIndicatorState = RouteIndicatorState.Live;
+                        RefreshRouteSlotIndicators();
+                        LocalQuickAutoTuneInfoText =
+                            "AutoTune failed. The original model (" + originalModel + ") has been reloaded. " + remediation;
+                        ReportTuneProgress("The original model has been reloaded. " + remediation);
+                    }
+                    else
+                    {
+                        LocalQuickAutoTuneInfoText =
+                            "AutoTune failed. Could not reload the original model. " + remediation;
+                        ReportTuneProgress("Could not reload the original model. " + remediation);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    LocalQuickAutoTuneInfoText =
+                        "AutoTune failed. Could not reload the original model (cancelled). " + remediation;
+                    ReportTuneProgress("Could not reload the original model (cancelled). " + remediation);
+                }
+                catch (Exception ex)
+                {
+                    LocalQuickAutoTuneInfoText =
+                        "AutoTune failed. Could not reload the original model: " + ex.Message + ". " + remediation;
+                    ReportTuneProgress("Could not reload the original model: " + ex.Message + ". " + remediation);
+                }
+            }
+            else
+            {
+                LocalQuickAutoTuneInfoText =
+                    "Settings were applied, but no timed reply succeeded. " + string.Join(" ", notes) + " " + remediation;
+                ReportTuneProgress("Speed test finished without a successful short reply. " + string.Join(" ", notes) + " " + remediation);
+            }
         }
 
         UpdateLocalPrioritySummaryTexts();
@@ -26859,7 +27046,7 @@ public partial class MainViewModel : ViewModelBase
     /// and Micro-batch act on different stages, so each is judged on its own stage. With no
     /// clear gain the baseline is kept. Returns null when the baseline itself was not measured.
     /// </summary>
-    internal static (Dictionary<string, string> Settings, List<string> Chosen, TuneTrialResult Baseline, TuneTrialResult? BestGeneration, TuneTrialResult? BestPrompt)?
+    internal (Dictionary<string, string> Settings, List<string> Chosen, TuneTrialResult Baseline, TuneTrialResult? BestGeneration, TuneTrialResult? BestPrompt)?
         CombineTuneResults(IReadOnlyList<TuneTrialResult> results)
     {
         var baseline = results.FirstOrDefault(r => r.Trial.Kind == TuneTrialKind.Baseline);
@@ -26868,8 +27055,51 @@ public partial class MainViewModel : ViewModelBase
             return null;
         }
 
+        // (12/15: AutoTune was selecting settings that contradicted the user's top priority.
+        // The user's principle: priorities are a ranking for trade-offs, not hard caps.
+        // A "free" improvement on a lower priority should be taken as long as it doesn't
+        // compromise a higher priority. So:
+        // - If Context is the top priority, a trial that reduces the context should not win.
+        // - If Speed is the top priority, a trial that increases the context SHOULD win,
+        //   as long as it doesn't reduce the generation speed (which is already checked by
+        //   IsMeaningfulSpeedGain and the GenerationTps >= baseline.GenerationTps * (1 - fraction)
+        //   filter). The context increase is a "free" improvement that doesn't compromise Speed.)
+        var topPriority = LocalPriorityOrder.FirstOrDefault();
+        var isContextTopPriority = topPriority.Equals("Context length", StringComparison.OrdinalIgnoreCase);
+
+        bool AlignsWithTopPriority(TuneTrialResult trial)
+        {
+            if (isContextTopPriority)
+            {
+                // If Context is the top priority, the trial should not reduce the context.
+                var trialContext = trial.Trial.Settings.GetValueOrDefault("OverrideContext");
+                var baselineContext = baseline.Trial.Settings.GetValueOrDefault("OverrideContext");
+                if (int.TryParse(trialContext, out var tc) && int.TryParse(baselineContext, out var bc) && tc < bc)
+                {
+                    return false;
+                }
+            }
+            // (12/15: if a context constraint is active, the trial should not increase the context
+            // beyond the constrained value. The user explicitly set a constraint, so AutoTune
+            // should not override it.)
+            if (LocalVariantConstraintKey == "Context")
+            {
+                var constrainedContext = ((int)LocalVariantContext).ToString(CultureInfo.InvariantCulture);
+                var trialContext = trial.Trial.Settings.GetValueOrDefault("OverrideContext");
+                if (int.TryParse(trialContext, out var tc) && int.TryParse(constrainedContext, out var cc) && tc > cc)
+                {
+                    return false;
+                }
+            }
+            // If Speed is the top priority, we don't need to block context increases — the
+            // speed filters (IsMeaningfulSpeedGain and GenerationTps >= baseline.GenerationTps * (1 - fraction))
+            // already ensure that the trial doesn't compromise Speed. A context increase that
+            // maintains or improves speed is a "free" improvement and should win.
+            return true;
+        }
+
         var bestGeneration = results
-            .Where(r => r.Trial.Kind == TuneTrialKind.Generation && IsMeaningfulSpeedGain(baseline.GenerationTps, r.GenerationTps))
+            .Where(r => r.Trial.Kind == TuneTrialKind.Generation && IsMeaningfulSpeedGain(baseline.GenerationTps, r.GenerationTps) && AlignsWithTopPriority(r))
             .OrderByDescending(r => r.GenerationTps)
             .FirstOrDefault();
         var bestPrompt = results
@@ -26877,7 +27107,8 @@ public partial class MainViewModel : ViewModelBase
                 && baseline.PromptTps is double basePrompt
                 && r.PromptTps is double prompt
                 && IsMeaningfulSpeedGain(basePrompt, prompt)
-                && r.GenerationTps >= baseline.GenerationTps * (1 - MeaningfulSpeedGainFraction))
+                && r.GenerationTps >= baseline.GenerationTps * (1 - MeaningfulSpeedGainFraction)
+                && AlignsWithTopPriority(r))
             .OrderByDescending(r => r.PromptTps)
             .FirstOrDefault();
 
@@ -27974,7 +28205,19 @@ public partial class MainViewModel : ViewModelBase
     {
         var presetContext = ParseInt(settings["OverrideContext"], (int)LocalVariantContext);
         var ctxMax = LocalVariantContextMax;
-        LocalVariantContext = ctxMax > 0 ? Math.Min(presetContext, ctxMax) : presetContext;
+        // (12/15: if a context constraint is active, the LocalVariantContext should be set to the
+        // constrained value, not to Math.Min(presetContext, ctxMax). The user explicitly set a
+        // constraint, so AutoTune should not override it. The previous logic was setting
+        // LocalVariantContext to Math.Min(presetContext, ctxMax), which could be higher than the
+        // constrained value if presetContext was higher than the constraint.)
+        if (LocalVariantConstraintKey == "Context")
+        {
+            LocalVariantContext = (int)LocalVariantContext; // Preserve the constrained value.
+        }
+        else
+        {
+            LocalVariantContext = ctxMax > 0 ? Math.Min(presetContext, ctxMax) : presetContext;
+        }
         // Diagnostic: log what context value was applied and whether the constraint was active.
         AppendDiagnosticEntry("AutoTune", "Context applied: " + LocalVariantContext + " (preset=" + presetContext + ", ctxMax=" + ctxMax + ", constrained=" + (LocalVariantConstraintKey == "Context") + ")");
         LocalVariantOverrideThreads = settings["OverrideThreads"];

@@ -243,6 +243,12 @@ public sealed class FluxMuxGatewayHost : IDisposable
         {
             Timeout = Timeout.InfiniteTimeSpan
         };
+        // (12/15: the HasVisibleContentForCurrentRequest func was not being assigned, which meant
+        // it was null and the UI's check was always returning false. This caused the phantom
+        // "generating" phase to never be set. Assign it to a func that reads the
+        // _hasVisibleContentForCurrentRequest flag, which is set to true when the first visible
+        // content token arrives.)
+        HasVisibleContentForCurrentRequest = () => _hasVisibleContentForCurrentRequest;
     }
 
     public Func<CancellationToken, Task>? PrepareForChatAsync { get; set; }
