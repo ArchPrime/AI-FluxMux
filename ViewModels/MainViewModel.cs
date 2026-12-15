@@ -789,6 +789,32 @@ public partial class MainViewModel : ViewModelBase
                     return;
                 }
 
+                // (12/15: Cline agentic-loop guard. If _prefillCycleActive is true, this notice is
+                // from the NEXT step in Cline's think→act→observe loop, not a genuinely new chat
+                // turn. In that case, do NOT set the Generate phase — the user is not actively
+                // chatting, they're waiting for Cline to finish its agentic loop. The Generate
+                // phase should only be set for genuinely new chat turns (when _prefillCycleActive
+                // is false).)
+                if (_prefillCycleActive)
+                {
+                    // This is a Cline agentic-loop request, not a genuinely new chat turn. Do NOT
+                    // set the Generate phase. The prefill timer is already running (from the
+                    // PrefillStartedNotice handler), so we just record the sample and return.
+                    if (_prefillPromptTokens > 0)
+                    {
+                        if (_prefillIsRamSpill)
+                        {
+                            GetOrCreatePrefillModel().RecordRamSpillSample(_prefillPromptTokens, elapsedMs);
+                        }
+                        else
+                        {
+                            GetOrCreatePrefillModel().RecordSample(_prefillPromptTokens, elapsedMs, _prefillIsCold);
+                        }
+                        _runtimeService.Supervisor.RecordActualPrefillSpeed(_prefillPromptTokens, elapsedMs);
+                    }
+                    return;
+                }
+
                 // Stale-notice guard (Cline agentic-loop): if a NEW prefill has started since this
                 // one (i.e. _prefillCycleId has advanced past _activePrefillCycleId), this
                 // first-byte notice belongs to the PREVIOUS request, which is no longer the active

@@ -339,6 +339,12 @@ public static class ContextFillStressProbe
         // after each turn via llama-server's input_tokens endpoint (the same ground-truth
         // mechanism the gateway uses). Keep adding turns until the measured count reaches the
         // target, so each level is hit at the model's actual token count, not an estimate.
+        //
+        // NOTE (12/15): this loop must stay cheap — it only counts tokens, it does NOT send
+        // the conversation to the model. An earlier revision timed a real prefill on every turn
+        // here to measure "incremental prefill speed", but that made the build phase take
+        // minutes (hundreds of round-trips to reach 20K) and made the test look stuck at
+        // 0K/1K/2K. The full-context prefill is measured once, at the end of the level, below.
         while (measuredTokens < targetTokens && !cancellationToken.IsCancellationRequested)
         {
             var block = contentBlocks[blockIndex % contentBlocks.Length];
