@@ -9089,6 +9089,64 @@ public sealed class FluxMuxRuntimeService
 
 	private string LearnedComputeBuffersPath => Path.Combine(_logDirectory, "learned_compute_buffers.json");
 
+	// (12/15: measured per-model speeds, learned from AutoTune runs. Lets AutoTune cite a real,
+	// recently-measured speed for another model the user has, instead of a guess.)
+	private string LearnedModelSpeedsPath => Path.Combine(_logDirectory, "learned_model_speeds.json");
+
+	private readonly object _learnedSpeedLock = new();
+
+	/// <summary>
+	/// Records a measured speed for <paramref name="modelPath"/> in the learned-speeds store
+	/// (<see cref="LearnedModelSpeed"/>). Called at the end of an AutoTune run with the baseline
+	/// (usual-settings) generation and prompt speeds. Best-effort: never throws.
+	/// </summary>
+	public void RecordModelSpeed(string modelPath, double generationTps, double? promptTps, string engineBuild)
+	{
+		try
+		{
+			if (string.IsNullOrWhiteSpace(modelPath) || generationTps <= 0)
+			{
+				return;
+			}
+
+			lock (_learnedSpeedLock)
+			{
+				JsonObject store = File.Exists(LearnedModelSpeedsPath) ? LoadJson(LearnedModelSpeedsPath) : new JsonObject();
+				if (LearnedModelSpeed.Record(store, modelPath, generationTps, promptTps, engineBuild, DateTime.UtcNow))
+				{
+					File.WriteAllText(LearnedModelSpeedsPath, store.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+					LogLaunchMonitor("learned model speed: " + Path.GetFileName(modelPath) + " "
+						+ generationTps.ToString("0.#", CultureInfo.InvariantCulture) + " tok/s generation"
+						+ (promptTps is double p && p > 0 ? ", " + p.ToString("0", CultureInfo.InvariantCulture) + " tok/s prompt" : string.Empty));
+				}
+			}
+		}
+		catch
+		{
+			// Best-effort: a speed-store failure must not break AutoTune.
+		}
+	}
+
+	/// <summary>
+	/// Every model with a same-engine-build measured speed, keyed by file name, with its generation
+	/// tok/s. Used by AutoTune to find a faster alternative model to cite in advice.
+	/// </summary>
+	public System.Collections.Generic.Dictionary<string, double> GetLearnedModelSpeeds(string engineBuild)
+	{
+		try
+		{
+			lock (_learnedSpeedLock)
+			{
+				JsonObject store = File.Exists(LearnedModelSpeedsPath) ? LoadJson(LearnedModelSpeedsPath) : new JsonObject();
+				return LearnedModelSpeed.AllModels(store, engineBuild);
+			}
+		}
+		catch
+		{
+			return new System.Collections.Generic.Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+		}
+	}
+
 	private readonly object _learnedComputeLock = new();
 	private DateTime _learnedFromLogWriteUtc = DateTime.MinValue;
 

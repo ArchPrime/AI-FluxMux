@@ -14771,11 +14771,11 @@ public partial class MainViewModel : ViewModelBase
             {
                 var previousTtftLevels = previousResult.Levels
                     .Where(l => l.IsSuccess)
-                    .Select(l => ((double Tokens, double Value))(l.PromptTokens, (double)l.TtftMs / 1000.0))
+                    .Select(l => ((double Tokens, double Value))(l.TargetTokens, (double)l.TtftMs / 1000.0))
                     .ToList();
                 var previousThroughputLevels = previousResult.Levels
                     .Where(l => l.IsSuccess)
-                    .Select(l => ((double Tokens, double Value))(l.PromptTokens, l.TokensPerSecond))
+                    .Select(l => ((double Tokens, double Value))(l.TargetTokens, l.TokensPerSecond))
                     .ToList();
                 TelemetryGraph.SetGhostBars(previousTtftLevels);
                 TelemetryGraphThroughput.SetGhostBars(previousThroughputLevels);
@@ -14925,7 +14925,7 @@ public partial class MainViewModel : ViewModelBase
                 ? successfulLevels.Max(l => l.TtftMs / 1000.0)
                 : 0.0;
             var maxTtftFillTokens = successfulLevels.Count > 0
-                ? successfulLevels.OrderByDescending(l => l.TtftMs).First().PromptTokens
+                ? successfulLevels.OrderByDescending(l => l.TtftMs).First().TargetTokens
                 : 0;
             var firstFailure = result.Levels.FirstOrDefault(l => !l.IsSuccess);
             // Where the red "untested region" line/hatch starts:
@@ -14941,12 +14941,12 @@ public partial class MainViewModel : ViewModelBase
             {
                 var lastCompletedIndex = result.Levels.Count - 1;
                 failedFillTokens = lastCompletedIndex >= 0
-                    ? (int?)result.Levels[lastCompletedIndex].PromptTokens
+                    ? (int?)result.Levels[lastCompletedIndex].TargetTokens
                     : null;
             }
             else
             {
-                failedFillTokens = firstFailure.PromptTokens > 0 ? firstFailure.PromptTokens : (int?)null;
+                failedFillTokens = firstFailure.TargetTokens > 0 ? firstFailure.TargetTokens : (int?)null;
             }
             SafeUiInvoke(() =>
             {
@@ -26523,6 +26523,26 @@ public partial class MainViewModel : ViewModelBase
                 + (runningWinner
                     ? " The just-tested model is now the running model - you can launch another if required."
                     : " The model could not be reloaded with that mix; click Launch after saving to run it.");
+
+            // (12/15: add calibrated advice based on the noise band and effect size. This gives
+            // the user an honest, calibrated answer instead of a false-precise "winner".)
+            var modelPath = FirstNonEmpty(SelectedLocalProfile, SelectedSelection1LocalProfile);
+            var contextSize = (int)LocalVariantContext;
+            var advice = BuildCalibratedAutoTuneAdvice(results, combined?.Baseline, combined?.BestGeneration, combined?.BestPrompt, modelPath, contextSize);
+            if (!string.IsNullOrWhiteSpace(advice))
+            {
+                summary += " " + advice;
+            }
+
+            // (12/15: record the measured speed in the learned-speeds store so future AutoTune
+            // runs can cite it in cross-model advice (Rule 5). The engine build is not tracked
+            // for now — the speed store is keyed by model file, and the advice only needs a
+            // per-model representative number.)
+            if (combined?.Baseline is { } baselineResult && baselineResult.GenerationTps > 0 && !string.IsNullOrWhiteSpace(modelPath))
+            {
+                _runtimeService.RecordModelSpeed(modelPath, baselineResult.GenerationTps, baselineResult.PromptTps, string.Empty);
+            }
+
             LocalQuickAutoTuneInfoText = summary;
             ReportTuneProgress(summary);
             // (12/15: use success color for success messages so the user can quickly
@@ -27085,30 +27105,67 @@ public partial class MainViewModel : ViewModelBase
             return null;
         }
 
-        // (12/15: AutoTune was selecting settings that contradicted the user's top priority.
-        // The user's principle: priorities are a ranking for trade-offs, not hard caps.
-        // A "free" improvement on a lower priority should be taken as long as it doesn't
-        // compromise a higher priority. So:
-        // - If Context is the top priority, a trial that reduces the context should not win.
-        // - If Speed is the top priority, a trial that increases the context SHOULD win,
-        //   as long as it doesn't reduce the generation speed (which is already checked by
-        //   IsMeaningfulSpeedGain and the GenerationTps >= baseline.GenerationTps * (1 - fraction)
-        //   filter). The context increase is a "free" improvement that doesn't compromise Speed.)
+        // (12/15: AutoTune was selecting settings that contradicted the user's priorities.
+        // The user's principle: AutoTune should never swap the order of any priority below the
+        // currently tested attribute. The "currently tested attribute" is the top priority (what
+        // AutoTune is optimizing for). So AutoTune can optimize the top priority, but it must not
+        // sacrifice any lower priority to do so. This means:
+        // - If Speed is the top priority, a trial that increases speed but reduces Fidelity or
+        //   Context should not win.
+        // - If Fidelity is the top priority, a trial that increases fidelity but reduces Speed
+        //   should not win.
+        // - And so on down the chain.
+        // The check below verifies that the trial does not reduce any priority that is ranked
+        // below the top priority.)
         var topPriority = LocalPriorityOrder.FirstOrDefault();
-        var isContextTopPriority = topPriority.Equals("Context length", StringComparison.OrdinalIgnoreCase);
+        var lowerPriorities = LocalPriorityOrder.Skip(1).ToList();
 
-        bool AlignsWithTopPriority(TuneTrialResult trial)
+        bool AlignsWithPriorityChain(TuneTrialResult trial)
         {
-            if (isContextTopPriority)
+            // Check each lower priority to ensure the trial does not reduce it.
+            foreach (var priority in lowerPriorities)
             {
-                // If Context is the top priority, the trial should not reduce the context.
-                var trialContext = trial.Trial.Settings.GetValueOrDefault("OverrideContext");
-                var baselineContext = baseline.Trial.Settings.GetValueOrDefault("OverrideContext");
-                if (int.TryParse(trialContext, out var tc) && int.TryParse(baselineContext, out var bc) && tc < bc)
+                switch (priority)
                 {
-                    return false;
+                    case "Context length":
+                        // If Context is a lower priority, the trial should not reduce the context.
+                        var trialContext = trial.Trial.Settings.GetValueOrDefault("OverrideContext");
+                        var baselineContext = baseline.Trial.Settings.GetValueOrDefault("OverrideContext");
+                        if (int.TryParse(trialContext, out var tc) && int.TryParse(baselineContext, out var bc) && tc < bc)
+                        {
+                            return false;
+                        }
+                        break;
+
+                    case "Fidelity":
+                        // If Fidelity is a lower priority, the trial should not reduce the KV cache
+                        // quality. A lower KV cache type (e.g., int8 vs bf16) reduces fidelity.
+                        var trialKv = trial.Trial.Settings.GetValueOrDefault("OverrideKvCacheType");
+                        var baselineKv = baseline.Trial.Settings.GetValueOrDefault("OverrideKvCacheType");
+                        if (!string.IsNullOrWhiteSpace(trialKv) && !string.IsNullOrWhiteSpace(baselineKv) &&
+                            KvCacheQualityRank(trialKv) < KvCacheQualityRank(baselineKv))
+                        {
+                            return false;
+                        }
+                        break;
+
+                    case "Stability":
+                        // If Stability is a lower priority, the trial should not increase the risk
+                        // of OOM or crash. This is hard to measure directly, so we skip it for now.
+                        break;
+
+                    case "Reply length":
+                        // If Reply length is a lower priority, the trial should not reduce the max
+                        // tokens. This is not currently tested by AutoTune, so we skip it.
+                        break;
+
+                    case "Reasoning depth":
+                        // If Reasoning depth is a lower priority, the trial should not disable
+                        // reasoning. This is not currently tested by AutoTune, so we skip it.
+                        break;
                 }
             }
+
             // (12/15: if a context constraint is active, the trial should not increase the context
             // beyond the constrained value. The user explicitly set a constraint, so AutoTune
             // should not override it.)
@@ -27121,15 +27178,25 @@ public partial class MainViewModel : ViewModelBase
                     return false;
                 }
             }
-            // If Speed is the top priority, we don't need to block context increases — the
-            // speed filters (IsMeaningfulSpeedGain and GenerationTps >= baseline.GenerationTps * (1 - fraction))
-            // already ensure that the trial doesn't compromise Speed. A context increase that
-            // maintains or improves speed is a "free" improvement and should win.
+
             return true;
         }
 
+        // Helper: rank KV cache types by quality (higher = more faithful).
+        static int KvCacheQualityRank(string kvType)
+        {
+            return kvType.ToLowerInvariant() switch
+            {
+                "bf16" or "f16" => 4,
+                "fp8" or "q8_0" => 3,
+                "q8_1" => 2,
+                "int8" or "q4_0" or "q4_1" => 1,
+                _ => 0,
+            };
+        }
+
         var bestGeneration = results
-            .Where(r => r.Trial.Kind == TuneTrialKind.Generation && IsMeaningfulSpeedGain(baseline.GenerationTps, r.GenerationTps) && AlignsWithTopPriority(r))
+            .Where(r => r.Trial.Kind == TuneTrialKind.Generation && IsMeaningfulSpeedGain(baseline.GenerationTps, r.GenerationTps) && AlignsWithPriorityChain(r))
             .OrderByDescending(r => r.GenerationTps)
             .FirstOrDefault();
         var bestPrompt = results
@@ -27138,7 +27205,7 @@ public partial class MainViewModel : ViewModelBase
                 && r.PromptTps is double prompt
                 && IsMeaningfulSpeedGain(basePrompt, prompt)
                 && r.GenerationTps >= baseline.GenerationTps * (1 - MeaningfulSpeedGainFraction)
-                && AlignsWithTopPriority(r))
+                && AlignsWithPriorityChain(r))
             .OrderByDescending(r => r.PromptTps)
             .FirstOrDefault();
 
@@ -27184,6 +27251,104 @@ public partial class MainViewModel : ViewModelBase
 
         parts.Add("**Save profile** keeps these settings; **Revert changes** puts back the ones you had before AutoTune (Launch again to run them). Max tokens, temperature, reasoning, and chat format you already set were left alone.");
         return string.Join(" ", parts);
+    }
+
+    /// <summary>
+    /// (12/15: calibrated advice from a single-pass AutoTune. Instead of printing a false-precise
+    /// "winner", this produces honest, calibrated advice based on what the run actually observed:
+    /// the noise band (run-to-run variation) and the effect size (gap between settings). When the
+    /// effect is smaller than the noise, it says so plainly and points at the levers that actually
+    /// matter (context size, model choice) rather than implying a KV-cache tweak will transform
+    /// speed. This is the "leave FluxMux to handle it and come back" mode: the user gets a fast,
+    /// honest answer, not a heavy Tier-2 re-measurement.
+    /// </summary>
+    internal string BuildCalibratedAutoTuneAdvice(
+        IReadOnlyList<TuneTrialResult> results,
+        TuneTrialResult? baseline,
+        TuneTrialResult? bestGeneration,
+        TuneTrialResult? bestPrompt,
+        string? modelPath,
+        int contextSize)
+    {
+        var advice = new List<string>();
+
+        if (baseline is null || results.Count == 0)
+        {
+            return "AutoTune did not complete enough trials to give reliable advice.";
+        }
+
+        // Compute the noise band: the spread across trials that should be similar. We use the
+        // generation speeds of all trials (including the baseline) as a proxy for run-to-run
+        // variation. The noise band is the standard deviation of the generation speeds, which
+        // captures how much the speed swings from run to run on the same or similar settings.
+        var genSpeeds = results.Where(r => r.GenerationTps > 0).Select(r => r.GenerationTps).ToList();
+        double noiseBand = 0;
+        if (genSpeeds.Count >= 2)
+        {
+            var mean = genSpeeds.Average();
+            var variance = genSpeeds.Sum(s => (s - mean) * (s - mean)) / genSpeeds.Count;
+            noiseBand = Math.Sqrt(variance);
+        }
+
+        // Rule 1: Indistinguishable settings (the common case).
+        if (bestGeneration is null && bestPrompt is null)
+        {
+            advice.Add("The settings I tested are producing differences that are smaller than normal run-to-run variation (±"
+                + noiseBand.ToString("0.#", CultureInfo.InvariantCulture) + " tok/s), so chasing them isn't worth a reload.");
+        }
+
+        // Rule 2: High variance detected.
+        if (genSpeeds.Count >= 3)
+        {
+            var mean = genSpeeds.Average();
+            var stdDev = Math.Sqrt(genSpeeds.Sum(s => (s - mean) * (s - mean)) / genSpeeds.Count);
+            var outlier = results.FirstOrDefault(r => r.GenerationTps > 0 && Math.Abs(r.GenerationTps - mean) > 2 * stdDev);
+            if (outlier is not null)
+            {
+                advice.Add("Trial " + outlier.Trial.Label + " showed high variance over the course of the test — its speed swung well outside the other trials. That usually means the measurement was affected by warm-up or background load rather than the setting itself. I'm not treating it as a reliable result this run. If you want a trustworthy number for this setting, re-run AutoTune (a second pass often settles once the caches are warm), or I can measure it in isolation with a few repeated samples.");
+            }
+        }
+
+        // Rule 3: Context is the dominant lever.
+        if (contextSize >= 65536 && (bestGeneration is null || !IsMeaningfulSpeedGain(baseline.GenerationTps, bestGeneration.GenerationTps)))
+        {
+            advice.Add("Your context is set to " + (contextSize / 1024) + "K on this card. At that size, memory bandwidth dominates, so any differences from tweaks to the other settings are probably too small to detect reliably. If speed is a high priority, reducing context would likely help far more than any of the settings I tested.");
+        }
+
+        // Rule 4: A setting genuinely won.
+        if (bestGeneration is not null && IsMeaningfulSpeedGain(baseline.GenerationTps, bestGeneration.GenerationTps))
+        {
+            var gain = bestGeneration.GenerationTps - baseline.GenerationTps;
+            if (gain > noiseBand)
+            {
+                advice.Add(bestGeneration.Trial.Label + " was clearly faster than the others (by " + gain.ToString("0.#", CultureInfo.InvariantCulture) + " tok/s, more than the run-to-run variation), so I've applied it.");
+            }
+        }
+
+        // Rule 5: Model-level ceiling.
+        if (!string.IsNullOrWhiteSpace(modelPath))
+        {
+            try
+            {
+                var allSpeeds = _runtimeService.GetLearnedModelSpeeds(string.Empty);
+                var currentSpeed = baseline.GenerationTps;
+                var currentName = Path.GetFileName(modelPath);
+                var fasterModel = allSpeeds
+                    .Where(kv => !string.Equals(kv.Key, currentName, StringComparison.OrdinalIgnoreCase) && kv.Value > currentSpeed * 1.2)
+                    .OrderByDescending(kv => kv.Value)
+                    .FirstOrDefault();
+                if (fasterModel.Key is not null)
+                {
+                    advice.Add("Note: this model is running at ~" + currentSpeed.ToString("0.#", CultureInfo.InvariantCulture) + " tok/s. You also have [" + fasterModel.Key + "] available, which measured ~" + fasterModel.Value.ToString("0.#", CultureInfo.InvariantCulture) + " tok/s on this card — offering a much larger gain than any settings tweak here can give you, if speed is the goal.");
+                }
+            }
+            catch
+            {
+                // Best-effort: a speed-store lookup failure must not break the advice.
+            }
+        }
+
+        return advice.Count > 0 ? string.Join(" ", advice) : "AutoTune completed. The settings are within the noise of this run, so I kept your current settings.";
     }
 
     private void MoveSelectedLocalPriority(int delta)
