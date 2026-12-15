@@ -764,22 +764,25 @@
                             </Border>
                         </StackPanel>
                     </Grid>
-                    <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto,Auto" ColumnSpacing="6">
+                    <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,Auto,*,Auto" ColumnSpacing="6">
                         <Button Grid.Column="0" Content="Revert changes" VerticalAlignment="Center" Command="{Binding RevertLocalVariantCommand}" ToolTip.Tip="Throw away unsaved edits and put back the last saved settings." />
                         <Button Grid.Column="1" Content="Use model defaults" VerticalAlignment="Center" Command="{Binding UseLocalModelDefaultsCommand}" views:MarkedText.Tip="Load this model's starting settings as unsaved edits. Click **Save profile** to keep them." />
                         <Button Grid.Column="2" VerticalAlignment="Center" IsEnabled="{Binding CanValidateActiveLocalProfile}" Command="{Binding ValidateLocalProfileToEndpointCommand}" CommandParameter="{Binding SelectedLocalVariantItem}" ToolTip.Tip="Starts this local model with these settings and sends a short test the same way the Client app would. If it answers, it can be chosen in Quick Select.">
                             <TextBlock Text="Validate to endpoint" TextWrapping="NoWrap" />
                         </Button>
-                        <Button Grid.Column="3" VerticalAlignment="Center" IsEnabled="{Binding IsLocalVariantEditable}" Command="{Binding SaveLocalVariantCommand}">
+                        <Button Grid.Column="3" VerticalAlignment="Center" IsEnabled="{Binding CanCalibrateLocalProfile}" Command="{Binding CalibrateLocalProfileCommand}" CommandParameter="{Binding SelectedLocalVariantItem}" ToolTip.Tip="Runs a calibration sweep to measure this model's performance across context depths. This takes several minutes and caches the results for the multi-model overlay chart.">
+                            <TextBlock Text="Calibrate" TextWrapping="NoWrap" />
+                        </Button>
+                        <Button Grid.Column="4" VerticalAlignment="Center" IsEnabled="{Binding IsLocalVariantEditable}" Command="{Binding SaveLocalVariantCommand}">
                             <TextBlock Text="Save profile" TextWrapping="NoWrap" />
                         </Button>
-                        <TextBox Grid.Column="4" Classes="profileName" IsEnabled="{Binding IsLocalVariantEditable}" Text="{Binding LocalVariantDraftName}" PlaceholderText="New profile name" ToolTip.Tip="Type a new name, then click Rename." />
-                        <Button Grid.Column="5" Content="Rename" VerticalAlignment="Center" IsEnabled="{Binding IsLocalVariantEditable}" Command="{Binding RenameLocalVariantCommand}" />
-                        <Button Grid.Column="6" Content="Delete" VerticalAlignment="Center" IsEnabled="{Binding IsLocalVariantEditable}" Command="{Binding DeleteLocalVariantCommand}" CommandParameter="{Binding SelectedLocalVariantItem}" ToolTip.Tip="Deletes this copy from AI-FluxMux. If this is the default, the whole local model and its copies are removed from AI-FluxMux. The local model on disk is not deleted." />
+                        <Button Grid.Column="5" Content="Delete" VerticalAlignment="Center" IsEnabled="{Binding IsLocalVariantEditable}" Command="{Binding DeleteLocalVariantCommand}" CommandParameter="{Binding SelectedLocalVariantItem}" ToolTip.Tip="Deletes this copy from AI-FluxMux. If this is the default, the whole local model and its copies are removed from AI-FluxMux. The local model on disk is not deleted." />
                     </Grid>
-                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8" HorizontalAlignment="Stretch">
-                        <Button Grid.Column="0" Content="Make New Variant" Command="{Binding AddGuidedProfileVariantCommand}" CommandParameter="Local" views:MarkedText.Tip="Creates a new model profile variant that starts with a copy of this profile's settings. Type a name in the box first. Change at least one setting, then **Save profile** — AI-FluxMux will not keep two variants with the same settings package." />
-                        <TextBox Grid.Column="1" Classes="profileName" Text="{Binding NewProfileVariantName, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="{Binding LocalNewVariantPlaceholder}" ToolTip.Tip="Type a name here, then click Make New Variant. AI-FluxMux will tell you if this box is empty." />
+                    <Grid ColumnDefinitions="*,Auto,*,Auto" ColumnSpacing="6">
+                        <TextBox Grid.Column="0" Classes="profileName" IsEnabled="{Binding IsLocalVariantEditable}" Text="{Binding LocalVariantDraftName}" PlaceholderText="Rename to..." ToolTip.Tip="Type a new name, then click Rename." />
+                        <Button Grid.Column="1" Content="Rename" VerticalAlignment="Center" IsEnabled="{Binding IsLocalVariantEditable}" Command="{Binding RenameLocalVariantCommand}" />
+                        <TextBox Grid.Column="2" Classes="profileName" Text="{Binding NewProfileVariantName, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="{Binding LocalNewVariantPlaceholder}" ToolTip.Tip="Type a name here, then click Create." />
+                        <Button Grid.Column="3" Content="Create" VerticalAlignment="Center" Command="{Binding AddGuidedProfileVariantCommand}" CommandParameter="Local" ToolTip.Tip="Creates a new model profile variant that starts with a copy of this profile's settings." />
                     </Grid>
                     <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8" HorizontalAlignment="Stretch">
                         <Panel Grid.Column="0" VerticalAlignment="Center">
@@ -2591,12 +2594,12 @@
                                             <RowDefinition Height="Auto" />
                                         </Grid.RowDefinitions>
                                         <!-- Title bar -->
-                                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="6" IsVisible="{Binding IsNormalTelemetryMode}">
                                             <TextBlock Grid.Column="0" Text="{Binding TelemetryGraph.Title}" FontSize="{DynamicResource FluxFontSizeCaption}" FontWeight="SemiBold" Foreground="#E4E7EC" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
                                             <TextBlock Grid.Column="1" Text="{Binding TelemetryGraph.SummaryText}" FontSize="{DynamicResource FluxFontSizeSmall}" Opacity="0.72" Foreground="#D0D5DD" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
                                         </Grid>
                                         <!-- Plot area with axes. Wrapped in a Panel so the "No telemetry"                                 placeholder can overlay the plot area (centered on top of it)                                 instead of occupying its own grid row. The plot area is visible                                 when there are data points (HasPoints), NOT when the graph is                                 "active" (IsActive). This is critical: after a stress test                                 completes, Deactivate() sets IsActive=false (so the "No telemetry"                                 placeholder can reappear when the graph is empty), but the plot                                 area must stay visible to show the test's data points. Binding to                                 HasPoints keeps the plot visible while data exists, and hides it                                 (showing the placeholder) only when the graph is truly empty. -->
-                                        <Panel Grid.Row="1">
+                                        <Panel Grid.Row="1" IsVisible="{Binding IsNormalTelemetryMode}">
                                             <Grid RowDefinitions="*,Auto" ColumnDefinitions="Auto,*" IsVisible="{Binding TelemetryGraph.IsPlotVisible}">
                                                 <!-- Y-axis labels + tick marks (left column). Positioned by code-behind                                     at 0/25/50/75/100% of the plot height. The tick marks project                                     outward (leftward) from the plot edge; the numbers are right-aligned                                     against the ticks and centered on them. No top/bottom margin so the                                     canvas height matches the plot area exactly. -->
                                                 <Canvas x:Name="TtftYAxisLabelCanvas" Grid.Row="0" Grid.Column="0" Width="32" Margin="0,0,0,0" IsHitTestVisible="False" ToolTip.Tip="{Binding TelemetryGraph.YAxisTooltip}">
@@ -2690,19 +2693,83 @@
                                                 </Canvas>
                                             </Grid>
                                         </Panel>
-                                        <!-- Axis titles. Hidden when the plot is not visible. -->
-                                        <Grid Grid.Row="2" ColumnDefinitions="Auto,*" ColumnSpacing="4" IsVisible="{Binding TelemetryGraph.IsPlotVisible}">
+                                        <!-- Overlay mode: shows cached calibration curves as a line chart.
+                                             Placed AFTER the telemetry panel in XAML so it renders on top
+                                             when IsOverlayMode is true. -->
+                                        <Border Grid.Row="1" Grid.RowSpan="5" Background="#101828" IsVisible="{Binding IsOverlayMode}" Padding="8,2,8,8">
+                                            <Grid RowDefinitions="Auto,Auto,*,Auto">
+                                                <TextBlock Grid.Row="0" Text="Performance Overlay" FontSize="{DynamicResource FluxFontSizeCaption}" FontWeight="SemiBold" Foreground="#E4E7EC" Margin="0" />
+                                                <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="4" Margin="0,2,0,4">
+                                                    <TextBlock Text="Y:" FontSize="8" Foreground="#9CA3AF" VerticalAlignment="Center" Margin="0,0,2,0" />
+                                                    <Border x:Name="OverlayToggleTokens" Background="#1E3A5F" CornerRadius="2" Padding="4,1" Cursor="Hand" PointerPressed="OnOverlayToggleTokensClick">
+                                                        <TextBlock Text="tok/s" FontSize="8" Foreground="#E4E7EC" />
+                                                    </Border>
+                                                    <Border x:Name="OverlayToggleGB" Background="Transparent" CornerRadius="2" Padding="4,1" Cursor="Hand" PointerPressed="OnOverlayToggleGBClick">
+                                                        <TextBlock Text="GB" FontSize="8" Foreground="#6B7280" />
+                                                    </Border>
+                                                    <Rectangle Width="1" Height="10" Fill="#344054" Margin="4,0" />
+                                                    <TextBlock Text="X:" FontSize="8" Foreground="#9CA3AF" VerticalAlignment="Center" Margin="0,0,2,0" />
+                                                    <Border x:Name="OverlayToggleAligned" Background="#1E3A5F" CornerRadius="2" Padding="4,1" Cursor="Hand" PointerPressed="OnOverlayToggleAlignedClick">
+                                                        <TextBlock Text="Context" FontSize="8" Foreground="#E4E7EC" />
+                                                    </Border>
+                                                    <Border x:Name="OverlayTogglePinned" Background="Transparent" CornerRadius="2" Padding="4,1" Cursor="Hand" PointerPressed="OnOverlayTogglePinnedClick">
+                                                        <TextBlock Text="Memory" FontSize="8" Foreground="#6B7280" />
+                                                    </Border>
+                                                </StackPanel>
+                                                <Grid Grid.Row="2" ColumnDefinitions="Auto,*">
+                                                    <TextBlock x:Name="OverlayYUnit" Grid.Column="0" Text="tok/s" FontSize="8" Foreground="#6B7280" VerticalAlignment="Center" Margin="0,0,0,0">
+                                                        <TextBlock.RenderTransform><RotateTransform Angle="-90" /></TextBlock.RenderTransform>
+                                                    </TextBlock>
+                                                    <Border Grid.Column="1" Background="#101828" CornerRadius="4">
+                                                        <Canvas x:Name="OverlayChartCanvas" ClipToBounds="True">
+                                                            <!-- Axis lines -->
+                                                            <Path x:Name="OverlayAxisY" Stroke="#344054" StrokeThickness="1" Fill="Transparent" />
+                                                            <Path x:Name="OverlayAxisX" Stroke="#344054" StrokeThickness="1" Fill="Transparent" />
+                                                            <!-- Axis labels -->
+                                                            <TextBlock x:Name="OverlayYLabelTop" Text="" FontSize="9" Foreground="#6B7280" />
+                                                            <TextBlock x:Name="OverlayYLabelMid" Text="" FontSize="9" Foreground="#6B7280" />
+                                                            <TextBlock x:Name="OverlayYLabelBot" Text="" FontSize="9" Foreground="#6B7280" />
+                                                            <TextBlock x:Name="OverlayXLabelLeft" Text="" FontSize="9" Foreground="#6B7280" />
+                                                            <TextBlock x:Name="OverlayXLabelMid" Text="" FontSize="9" Foreground="#6B7280" />
+                                                            <TextBlock x:Name="OverlayXLabelRight" Text="" FontSize="9" Foreground="#6B7280" />
+                                                            <TextBlock x:Name="OverlayXUnit" Text="Context (K tokens)" FontSize="9" Foreground="#6B7280" />
+                                                            <!-- Curve paths -->
+                                                            <Path x:Name="OverlayCurvePath0" Stroke="#00E5FF" StrokeThickness="1" Fill="Transparent" />
+                                                            <Path x:Name="OverlayCurvePath1" Stroke="#FF5252" StrokeThickness="1" Fill="Transparent" />
+                                                            <Path x:Name="OverlayCurvePath2" Stroke="#FFD740" StrokeThickness="1" Fill="Transparent" />
+                                                            <Path x:Name="OverlayCurvePath3" Stroke="#69F0AE" StrokeThickness="1" Fill="Transparent" />
+                                                            <Path x:Name="OverlayCurvePath4" Stroke="#E040FB" StrokeThickness="1" Fill="Transparent" />
+                                                        </Canvas>
+                                                    </Border>
+                                                </Grid>
+                                                <ItemsControl Grid.Row="3" ItemsSource="{Binding OverlayCurves}" Margin="0,6,0,2">
+                                                    <ItemsControl.ItemsPanel>
+                                                        <ItemsPanelTemplate><WrapPanel Orientation="Horizontal" /></ItemsPanelTemplate>
+                                                    </ItemsControl.ItemsPanel>
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,0,12,0">
+                                                                <Rectangle Width="12" Height="3" Fill="{Binding LegendBrush}" VerticalAlignment="Center" RadiusX="1" RadiusY="1" />
+                                                                <TextBlock Text="{Binding ModelName}" FontSize="{DynamicResource FluxFontSizeSmall}" Foreground="#9CA3AF" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="200" />
+                                                            </StackPanel>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </Grid>
+                                        </Border>
+                                        <!-- Axis titles. Hidden when the plot is not visible or in overlay mode. -->
+                                        <Grid Grid.Row="2" ColumnDefinitions="Auto,*" ColumnSpacing="4" IsVisible="{Binding IsNormalTelemetryMode}">
                                             <!-- Y-axis label is now redundant: the graph title ("TTFT (s)")                                     serves as the y-axis heading. Hidden to avoid duplication. -->
                                             <TextBlock Grid.Column="0" Text="{Binding TelemetryGraph.YLabel}" FontSize="{DynamicResource FluxFontSizeSmall}" Opacity="0.72" Foreground="#D0D5DD" HorizontalAlignment="Left" VerticalAlignment="Center" IsVisible="False" />
                                             <TextBlock Grid.Column="1" Text="{Binding TelemetryGraph.XLabel}" FontSize="{DynamicResource FluxFontSizeSmall}" FontWeight="SemiBold" Foreground="#E4E7EC" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                         </Grid>
                                         <!-- Throughput graph (tok/s) -->
-                                        <Grid Grid.Row="3" ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                                        <Grid Grid.Row="3" ColumnDefinitions="*,Auto" ColumnSpacing="6" IsVisible="{Binding IsNormalTelemetryMode}">
                                             <TextBlock Grid.Column="0" Text="{Binding TelemetryGraphThroughput.Title}" FontSize="{DynamicResource FluxFontSizeCaption}" FontWeight="SemiBold" Foreground="#E4E7EC" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
                                             <TextBlock Grid.Column="1" Text="{Binding TelemetryGraphThroughput.SummaryText}" FontSize="{DynamicResource FluxFontSizeSmall}" Opacity="0.72" Foreground="#D0D5DD" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
                                         </Grid>
                                         <!-- Throughput graph plot area. Wrapped in a Panel so the "No telemetry"                                 placeholder can overlay the plot area (centered on top of it) when the                                 graph is empty, matching the TTFT graph's placeholder. -->
-                                        <Panel Grid.Row="4">
+                                        <Panel Grid.Row="4" IsVisible="{Binding IsNormalTelemetryMode}">
                                             <Grid RowDefinitions="*,Auto" ColumnDefinitions="Auto,*" IsVisible="{Binding TelemetryGraphThroughput.IsPlotVisible}">
                                                 <!-- Y-axis labels + tick marks. Positioned by code-behind at                                     0/25/50/75/100% of the plot height. The tick marks project                                     outward (leftward) from the plot edge; the numbers are right-aligned                                     against the ticks and centered on them. -->
                                                 <Canvas x:Name="ThroughputYAxisLabelCanvas" Grid.Row="0" Grid.Column="0" Width="32" Margin="0,0,0,0" IsHitTestVisible="False">
@@ -2795,8 +2862,8 @@
                                             <!-- Placeholder when no data. Overlays the entire throughput plot area                                 (centered on top of it). Shown when the plot is NOT visible                                 (IsPlotVisible=false), hidden when the plot is visible. Mirrors the                                 TTFT graph's placeholder so both graphs show "No telemetry" when empty. -->
                                             <TextBlock Grid.ColumnSpan="3" Text="No telemetry" FontSize="{DynamicResource FluxFontSizeCaption}" Opacity="0.5" Foreground="#D0D5DD" HorizontalAlignment="Center" VerticalAlignment="Center" IsVisible="{Binding TelemetryGraphThroughput.IsPlotVisible, Converter={x:Static vm:InvertBoolToVisibilityConverter.Instance}}" />
                                         </Panel>
-                                        <!-- Axis titles for throughput graph. Hidden when the plot is not visible. -->
-                                        <Grid Grid.Row="5" ColumnDefinitions="Auto,*" ColumnSpacing="4" IsVisible="{Binding TelemetryGraphThroughput.IsPlotVisible}">
+                                        <!-- Axis titles for throughput graph. Hidden when the plot is not visible or in overlay mode. -->
+                                        <Grid Grid.Row="5" ColumnDefinitions="Auto,*" ColumnSpacing="4" IsVisible="{Binding IsNormalTelemetryMode}">
                                             <!-- Y-axis label is now redundant: the graph title ("(tok/s)")                                     serves as the y-axis heading. Hidden to avoid duplication. -->
                                             <TextBlock Grid.Column="0" Text="{Binding TelemetryGraphThroughput.YLabel}" FontSize="{DynamicResource FluxFontSizeSmall}" Opacity="0.72" Foreground="#D0D5DD" HorizontalAlignment="Left" VerticalAlignment="Center" IsVisible="False" />
                                             <TextBlock Grid.Column="1" Text="{Binding TelemetryGraphThroughput.XLabel}" FontSize="{DynamicResource FluxFontSizeSmall}" FontWeight="SemiBold" Foreground="#E4E7EC" HorizontalAlignment="Right" VerticalAlignment="Center" />
@@ -2819,16 +2886,14 @@
                                     </TextBox>
                                 </Border>
                                 <!-- Persistent status bar: shows the latest StatusMessage (launch/AutoTune/route progress) below the diagnostic terminal. Spans all columns. -->
-                                <Border Grid.Row="2" Grid.ColumnSpan="3" MinHeight="60" ClipToBounds="True" Background="#101828" BorderBrush="#344054" BorderThickness="1" CornerRadius="4" Padding="8,6" Margin="0,6,0,0">
-                                    <StackPanel Spacing="4">
+                                <Border Grid.Row="2" Grid.ColumnSpan="3" MinHeight="28" ClipToBounds="True" Background="#101828" BorderBrush="#344054" BorderThickness="1" CornerRadius="4" Padding="8,4" Margin="0,4,0,0">
+                                    <StackPanel Spacing="2">
                                         <!-- Persistent AutoTune indicator (pulsing amber, stays visible throughout tuning) -->
-                                        <TextBlock x:Name="AutoTuneIndicatorText" Text="{Binding AutoTuneIndicator}" Foreground="#F59E0B" FontSize="{DynamicResource FluxFontSizeCaption}" TextWrapping="Wrap" IsVisible="{Binding AutoTuneIndicator, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                                        <TextBlock x:Name="AutoTuneIndicatorText" Text="{Binding AutoTuneIndicator}" Foreground="#F59E0B" FontSize="{DynamicResource FluxFontSizeCaption}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" IsVisible="{Binding AutoTuneIndicator, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
                                         <!-- Persistent live-switch testing indicator (pulsing amber, stays visible throughout the benchmark) -->
-                                        <TextBlock x:Name="LiveSwitchIndicatorText" Text="{Binding LiveSwitchIndicator}" Foreground="#F59E0B" FontSize="{DynamicResource FluxFontSizeCaption}" TextWrapping="Wrap" IsVisible="{Binding LiveSwitchIndicator, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
-                                        <!-- Persistent stress test indicator (pulsing amber, stays visible throughout the context-fill test) -->
-                                        <TextBlock x:Name="StressTestIndicatorText" Text="{Binding StressTestIndicator}" Foreground="#F59E0B" FontSize="{DynamicResource FluxFontSizeCaption}" TextWrapping="Wrap" IsVisible="{Binding StressTestIndicator, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                                        <TextBlock x:Name="LiveSwitchIndicatorText" Text="{Binding LiveSwitchIndicator}" Foreground="#F59E0B" FontSize="{DynamicResource FluxFontSizeCaption}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" IsVisible="{Binding LiveSwitchIndicator, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
                                         <!-- Latest status message (changes as things happen) -->
-                                        <TextBlock x:Name="StatusBarText" Text="{Binding StatusMessage}" Foreground="{Binding StatusMessageBrush}" FontSize="{DynamicResource FluxFontSizeCaption}" TextWrapping="Wrap" MaxLines="3" VerticalAlignment="Center" HorizontalAlignment="Stretch" />
+                                        <TextBlock x:Name="StatusBarText" Text="{Binding StatusMessage}" Foreground="{Binding StatusMessageBrush}" FontSize="{DynamicResource FluxFontSizeCaption}" TextWrapping="Wrap" MaxLines="2" VerticalAlignment="Center" HorizontalAlignment="Stretch" />
                                     </StackPanel>
                                 </Border>
                             </Grid>
@@ -2895,8 +2960,8 @@
                                     </Grid>
                                 </Grid>
                                 <WrapPanel Grid.Column="1" VerticalAlignment="Center" HorizontalAlignment="Right">
-                                    <!-- Stress-test control group: the mode dropdown and the "Stress test"                                     button are wrapped in a single border so they read as one linked                                     control. The ComboBox has a FIXED width (120) so the group's                                     desired size is stable; the button's width is content-driven.                                     A Grid (not StackPanel) is used so the Border's size is stable                                     regardless of which child is visible (the button hides when the                                     test is running). VerticalAlignment=Center + no added Margin                                     keeps the bottom-bar depth unchanged.                                     The "Cancel stress test" button is in the same Grid column as                                     "Stress test" so the border wraps the dropdown + whichever                                     button is visible. -->
-                                    <Button Content="Stress test" VerticalAlignment="Center" Margin="0,0,6,0" Click="OnStressTestButtonClick" Command="{Binding RunContextFillStressTestCommand}" ToolTip.Tip="Runs a context-fill stress test: sends requests at increasing context fill levels (20K steps up to the profile's context limit) and measures TTFT + tok/s at each. Results appear in the log above and are written to context_fill_perf.log." />
+                                    <!-- Performance overlay toggle: switches the graph panel between normal telemetry and multi-model context curves -->
+                                    <Button Content="Overlays" VerticalAlignment="Center" Margin="0,0,6,0" Click="OnOverlaysToggleClick" ToolTip.Tip="Toggles the graph panel between normal telemetry (TTFT + tok/s bar charts) and the multi-model performance overlay (context curves). Click again to return to normal telemetry." />
                                     <Button Content="Health" Margin="0,0,6,0" Command="{Binding CheckConnectionHealthCommand}" ToolTip.Tip="Pings the model that is actually running and writes what is wrong (and how to fix it) in the log above. If Route requests is on, checks both the loaded local and the ready cloud." />
                                     <Button Content="Copy log" Margin="0,0,6,0" Command="{Binding CopyDiagnosticTerminalCommand}" ToolTip.Tip="Copy the Diagnostics log so you can paste it elsewhere. Lines name llama-server, AI-FluxMux, AutoTune, or the cloud model when that is what wrote them." />
                                     <Button Content="Clear" Margin="0,0,6,0" Command="{Binding ClearDiagnosticTerminalCommand}" ToolTip.Tip="Erase the log on this screen." />

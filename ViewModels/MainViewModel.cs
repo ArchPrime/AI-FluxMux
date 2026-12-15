@@ -457,6 +457,14 @@ public partial class MainViewModel : ViewModelBase
     // IndicatorToIdle). While active, new prefill notices do NOT reset the bar to 0.
     private bool _prefillCycleActive;
 
+    /// <summary>
+    /// Tracks whether the user has submitted at least one message in this session.
+    /// The bottom bar ("generating" animation) should only appear after the user has
+    /// sent their first message. Background requests from Cline (autocomplete, summarization)
+    /// that arrive before the first user message should NOT trigger the bottom bar.
+    /// </summary>
+    private bool _userHasSentFirstMessage;
+
     // A monotonically increasing ID for each prefill cycle. PrefillStartedNotice increments it;
     // PrefillFirstByteNotice captures the current value. If the captured value differs from the
     // current value when the first-byte notice fires, it means a NEW prefill started (Cline's
@@ -469,6 +477,14 @@ public partial class MainViewModel : ViewModelBase
     // called. PrefillFirstByteNotice compares this to _prefillCycleId: if they differ, a new
     // prefill has started and this first-byte notice is stale (belongs to the previous request).
     private int _activePrefillCycleId;
+
+    /// <summary>
+    /// Timer to delay showing the bottom bar for background requests (autocomplete, summarization).
+    /// Only shows the bar after the request has been running for > 2 seconds. This prevents the
+    /// phantom "generating" state from background requests that the user never sees in the chat.
+    /// </summary>
+    private System.Threading.Timer? _prefillNoticeTimer;
+    private DateTime _prefillNoticeTimestamp;
 
     private const int ModelProfilesTabIndex = 2;
 
@@ -589,6 +605,14 @@ public partial class MainViewModel : ViewModelBase
         {
             SafeUiInvoke(() =>
             {
+                // Don't show the bottom bar until the user has submitted their first message.
+                // Background requests from Cline (autocomplete, summarization) that arrive
+                // during model load should NOT trigger the "generating" animation.
+                if (!_userHasSentFirstMessage)
+                {
+                    return;
+                }
+
                 // Cline agentic-loop guard: if a prefill/generation cycle is already active
                 // (the previous request's stream has not yet ended), this notice is from the
                 // NEXT step in Cline's think→act→observe loop, not a genuinely new chat turn.
@@ -979,6 +1003,98 @@ public partial class MainViewModel : ViewModelBase
 
     [ObservableProperty]
     public partial string SelectedSelection2CloudVariant { get; set; } = BaseVariantDisplayName;
+
+    /// <summary>
+    /// True when the graph panel is showing the multi-model performance overlay (context curves)
+    /// instead of the normal telemetry (TTFT + tok/s bar charts). Toggled by the "Overlays" button.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool IsOverlayMode { get; set; } = false;
+
+    /// <summary>
+    /// Inverse of IsOverlayMode, for binding visibility of the normal telemetry panel.
+    /// </summary>
+    public bool IsNormalTelemetryMode => !IsOverlayMode;
+
+    partial void OnIsOverlayModeChanged(bool oldValue, bool newValue)
+    {
+        OnPropertyChanged(nameof(IsNormalTelemetryMode));
+    }
+
+    /// <summary>
+    /// Toggles between normal telemetry mode and overlay mode.
+    /// </summary>
+    public void ToggleOverlayMode()
+    {
+        IsOverlayMode = !IsOverlayMode;
+        
+        if (IsOverlayMode)
+        {
+            // Load cached curves when entering overlay mode
+            LoadOverlayCurves();
+            StatusMessage = "Performance overlay mode: showing multi-model context curves. Click 'Overlays' again to return to normal telemetry.";
+        }
+        else
+        {
+            StatusMessage = "Normal telemetry mode: showing TTFT + tok/s bar charts.";
+        }
+    }
+
+    /// <summary>
+    /// Collection of model curves for the overlay chart.
+    /// </summary>
+    public System.Collections.ObjectModel.ObservableCollection<OverlayCurveItem> OverlayCurves { get; } = new();
+
+    private void LoadOverlayCurves()
+    {
+        OverlayCurves.Clear();
+        
+        try
+        {
+            var allCurves = _runtimeService.GetAllLearnedModelCurves(string.Empty);
+            AppendDiagnosticEntry("Overlay", $"Loaded {allCurves.Count} curves from cache");
+            
+            foreach (var (modelName, curve) in allCurves)
+            {
+                AppendDiagnosticEntry("Overlay", $"Model: {modelName}, Points: {curve.Points.Count}, ContextLimit: {curve.ContextLimit}");
+                var item = new OverlayCurveItem
+                {
+                    ModelName = modelName,
+                    ContextLimit = curve.ContextLimit,
+                    Points = curve.Points.ToList()
+                };
+                item.SetLegendColor(OverlayCurves.Count);
+                OverlayCurves.Add(item);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendDiagnosticEntry("Overlay", $"Error loading curves: {ex.Message}");
+            // Best-effort: if loading fails, just show empty overlay
+        }
+    }
+
+    /// <summary>
+    /// Represents a single model's curve in the overlay chart.
+    /// </summary>
+    public class OverlayCurveItem
+    {
+        public string ModelName { get; set; } = string.Empty;
+        public int ContextLimit { get; set; } = 0;
+        public List<LearnedModelCurve.CurvePoint> Points { get; set; } = new();
+        
+        private static readonly string[] LegendColors = { "#00E5FF", "#FF5252", "#FFD740", "#69F0AE", "#E040FB" };
+        public global::Avalonia.Media.SolidColorBrush LegendBrush { get; set; } = new(global::Avalonia.Media.Colors.Cyan);
+        
+        public void SetLegendColor(int index)
+        {
+            if (index >= 0 && index < LegendColors.Length)
+            {
+                LegendBrush = new global::Avalonia.Media.SolidColorBrush(
+                    global::Avalonia.Media.Color.Parse(LegendColors[index]));
+            }
+        }
+    }
 
     /// <summary>
     /// True when the RUNNING local profile says "Context compaction controlled by: the Client app"
@@ -2741,6 +2857,25 @@ public partial class MainViewModel : ViewModelBase
 
     [ObservableProperty]
     public partial bool CanValidateActiveLocalProfile { get; set; }
+
+    [ObservableProperty]
+    public partial bool CanCalibrateLocalProfile { get; set; }
+    = false;
+
+    /// <summary>
+    /// Tracks the running calibration process so the stop button can abort it.
+    /// First press: gracefully exits the sweep, reactivates chat, leaves model running.
+    /// Second press (while calibration is still shutting down): kills the server, leaving it ready to load another model.
+    /// </summary>
+    private System.Diagnostics.Process? _calibrationProcess;
+    private CancellationTokenSource? _calibrationCts;
+    private bool _calibrationStopRequested;
+    
+    /// <summary>
+    /// True when a calibration sweep is running. Used to suppress prefill/generation
+    /// notices that would otherwise trigger the phantom "generating" state.
+    /// </summary>
+    private bool _calibrationRunning;
 
     [ObservableProperty]
     public partial bool CanEditLocalVariantSettings { get; set; }
@@ -6151,6 +6286,10 @@ public partial class MainViewModel : ViewModelBase
         // fresh prefill timer. While this flag is true, rapid prefill notices (Cline's agentic
         // loop) do NOT reset the bar — they just update the estimate and let the bar continue.
         _prefillCycleActive = false;
+        
+        // Clean up the delayed-show timer if it's still running
+        _prefillNoticeTimer?.Dispose();
+        _prefillNoticeTimer = null;
     }
 
     private bool _approvingChosenCloud;
@@ -12218,6 +12357,11 @@ public partial class MainViewModel : ViewModelBase
 
     private async Task RunLocalRouteAsync(string slotLabel, string model, string variant, bool restart)
     {
+        // Model change is a universal trigger to reset telemetry graphs.
+        // Old telemetry data belongs to the previous model and is not comparable.
+        TelemetryGraph.Clear();
+        TelemetryGraphThroughput.Clear();
+
         SaveCurrentSelections();
         var sameLocalProfileAlreadyRunning = !restart
             && _runtimeService.IsManagedLocalProfileLive(model, variant);
@@ -13618,7 +13762,15 @@ public partial class MainViewModel : ViewModelBase
 
     [RelayCommand]
     private async Task StopLocalAsync()
-        => await StopLocalRouteAsync("Active local slot");
+    {
+        // If calibration is running, delegate to the two-stage calibration stop
+        if (_calibrationCts is not null)
+        {
+            StopCalibration();
+            return;
+        }
+        await StopLocalRouteAsync("Active local slot");
+    }
 
     [RelayCommand]
     private async Task StopSelection1LocalAsync() => await StopLocalRouteAsync("Selection 1");
@@ -13677,6 +13829,10 @@ public partial class MainViewModel : ViewModelBase
 
     private async Task StopLocalRouteAsync(string slotLabel)
     {
+        // Model stop is a universal trigger to reset telemetry graphs.
+        TelemetryGraph.Clear();
+        TelemetryGraphThroughput.Clear();
+
         CancelLocalRuntimeMonitors();
         // Cancel any in-progress launch so the Stop button works even when the model is
         // still loading (not yet alive). Without this, the launch would continue running
@@ -16374,6 +16530,325 @@ public partial class MainViewModel : ViewModelBase
             // (a Stop during this run leaves it cancelled).
             _localValidateCts?.Dispose();
             _localValidateCts = null;
+        }
+    }
+
+    [RelayCommand(CanExecute = nameof(CanCalibrateLocalProfile))]
+    private async Task CalibrateLocalProfile(CloudVariantTreeItemViewModel? profile)
+    {
+        var intended = SelectedLocalVariantItem;
+        AdoptExpandedLocalEditorSelection();
+        if (intended is { IsExpanded: true }
+            && !ReferenceEquals(SelectedLocalVariantItem, intended))
+        {
+            SelectedLocalVariantItem = intended;
+        }
+
+        var targetItem = ResolveActiveLocalEditorItem() ?? profile ?? SelectedLocalVariantItem;
+        var targetModel = FirstNonEmpty(targetItem?.ModelName, SelectedLocalProfile);
+        var targetVariant = ProfileConfigVariantName(targetItem?.Name ?? SelectedLocalVariant);
+
+        if (string.IsNullOrWhiteSpace(targetModel))
+        {
+            StatusMessage = "No model selected for calibration.";
+            return;
+        }
+
+        // Check if the model file exists using the same method as ValidateLocalProfileToEndpoint
+        if (IsLocalGgufMissing(targetModel))
+        {
+            StatusMessage = $"Model file not found: {targetModel}. Restore the local model, or delete this profile from AI-FluxMux.";
+            return;
+        }
+
+        // Check if bench_overlay.py exists
+        var scriptPath = Path.Combine(AppContext.BaseDirectory, "bench_overlay.py");
+        if (!File.Exists(scriptPath))
+        {
+            StatusMessage = "Calibration script not found. Please ensure bench_overlay.py is in the application directory.";
+            return;
+        }
+
+        // Reset cancellation state
+        _calibrationStopRequested = false;
+        _calibrationCts?.Dispose();
+        _calibrationCts = new CancellationTokenSource();
+        var ct = _calibrationCts.Token;
+
+        try
+        {
+            // Determine the endpoint URL
+            var endpointUrl = $"http://127.0.0.1:{OrchestratorPort}/v1";
+            var csvPath = Path.Combine(Path.GetTempPath(), $"fluxmux_calibration_{DateTime.UtcNow:yyyyMMdd_HHmmss}.csv");
+
+            // Check if the model is already loaded and ready
+            var managedIdentity = _runtimeService.GetManagedLocalIdentity();
+            var sameLocalModel = _runtimeService.IsManagedLocalAlive()
+                && managedIdentity.Model.Equals(targetModel, StringComparison.OrdinalIgnoreCase);
+
+            if (!sameLocalModel)
+            {
+                StatusMessage = $"Loading {targetModel} for calibration...";
+                ReportTuneProgress($"Loading {targetModel} before calibration sweep.");
+                await FlushUiAsync();
+
+                // Force-stop any existing servers first to avoid stale processes
+                // (e.g., orphaned basalt from a previous calibration)
+                await _runtimeService.ForceStopLocalAsync();
+                await FlushUiAsync();
+
+                // Read the profile's vision/projector settings instead of hardcoding
+                var visionEnabled = LocalVariantVisionEnabled.Equals("Enabled", StringComparison.OrdinalIgnoreCase);
+                var projectorPath = LocalVariantVisionProjectorPath ?? string.Empty;
+                var maxImageEdge = (int)LocalVariantVisionMaxImageEdge;
+
+                var loadResult = await _runtimeService.RestartLocalAsync(
+                    targetModel, targetVariant, LocalModelDirectory, (int)OrchestratorPort,
+                    visionEnabled, projectorPath, maxImageEdge, ct);
+
+                if (!loadResult.IsLocalRouteReady)
+                {
+                    StatusMessage = $"Failed to load {targetModel} for calibration: {loadResult.Details}";
+                    return;
+                }
+            }
+
+            // Health check: verify the model is actually responding before starting the sweep
+            // Send directly to the backend (port 5002) to avoid triggering the gateway's
+            // prefill/generation state machine, which would cause a phantom "generating" state
+            StatusMessage = $"Verifying {targetModel} is responding...";
+            await FlushUiAsync();
+
+            try
+            {
+                using var healthClient = new System.Net.Http.HttpClient();
+                healthClient.Timeout = TimeSpan.FromSeconds(30);
+                var healthPayload = new { model = targetModel, messages = new[] { new { role = "user", content = "Hi" } }, max_tokens = 1, stream = false };
+                var healthContent = new System.Net.Http.StringContent(System.Text.Json.JsonSerializer.Serialize(healthPayload), System.Text.Encoding.UTF8, "application/json");
+                
+                // Send directly to the backend (Basalt on port 5002), not through the gateway
+                var backendUrl = $"http://127.0.0.1:5002/v1/chat/completions";
+                var healthResponse = await healthClient.PostAsync(backendUrl, healthContent, ct);
+                if (!healthResponse.IsSuccessStatusCode)
+                {
+                    StatusMessage = $"Model {targetModel} is not responding (HTTP {(int)healthResponse.StatusCode}). Aborting calibration.";
+                    return;
+                }
+            }
+            catch (OperationCanceledException) { StatusMessage = "Calibration cancelled."; return; }
+            catch (Exception ex)
+            {
+                StatusMessage = $"Model {targetModel} health check failed: {ex.Message}. Aborting calibration.";
+                return;
+            }
+
+            StatusMessage = $"Starting calibration sweep for {targetModel}...";
+            ReportTuneProgress($"Calibrating {targetModel} across context depths. This may take several minutes.");
+            
+            // Clear the telemetry graph so calibration requests don't pollute it
+            TelemetryGraph.Clear();
+            TelemetryGraphThroughput.Clear();
+            
+            // Suppress prefill/generation notices during calibration to prevent phantom "generating" state
+            _calibrationRunning = true;
+            
+            await FlushUiAsync();
+
+            // Determine the model's context limit and only test valid depths
+            var contextLimit = (int)LocalVariantContext;
+            var allDepths = new[] { 0, 32768, 65536, 131072, 262144, 524288 };
+            var validDepths = allDepths.Where(d => d <= contextLimit).ToArray();
+            
+            if (validDepths.Length == 0)
+            {
+                StatusMessage = $"Model {targetModel} has context limit {contextLimit}, which is too small for calibration (minimum 32768).";
+                return;
+            }
+            
+            // Build the depths argument string
+            var depthsArgs = validDepths.Select(d => d.ToString()).ToArray();
+
+            // Build the command arguments
+            var arguments = new List<string>
+            {
+                "bench_overlay.py",
+                "--url", endpointUrl,
+                "--model", targetModel,
+                "--depths"
+            };
+            arguments.AddRange(depthsArgs);
+            arguments.AddRange(new[]
+            {
+                "--tg", "1024",
+                "--temperature", "0.3",
+                "--csv", csvPath,
+                "--no-overlay"
+            });
+
+            // Start the process
+            var startInfo = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "python",
+                Arguments = string.Join(" ", arguments),
+                WorkingDirectory = AppContext.BaseDirectory,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            _calibrationProcess = System.Diagnostics.Process.Start(startInfo);
+            if (_calibrationProcess is null)
+            {
+                StatusMessage = "Failed to start calibration process.";
+                return;
+            }
+
+            // Read output asynchronously to avoid blocking the UI thread
+            var outputTask = _calibrationProcess.StandardOutput.ReadToEndAsync();
+            var errorsTask = _calibrationProcess.StandardError.ReadToEndAsync();
+            var exitTask = _calibrationProcess.WaitForExitAsync(ct);
+
+            // Wait for the process to complete, or cancellation
+            try
+            {
+                await Task.WhenAny(exitTask, Task.Delay(Timeout.Infinite, ct));
+                if (ct.IsCancellationRequested)
+                {
+                    try { if (!_calibrationProcess.HasExited) _calibrationProcess.Kill(entireProcessTree: true); } catch { }
+                    StatusMessage = "Calibration stopped. Model is still running.";
+                    ReportTuneProgress("Calibration aborted by user. The model remains loaded and ready for chat.");
+                    return;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                try { if (!_calibrationProcess.HasExited) _calibrationProcess.Kill(entireProcessTree: true); } catch { }
+                StatusMessage = "Calibration stopped. Model is still running.";
+                ReportTuneProgress("Calibration aborted by user. The model remains loaded and ready for chat.");
+                return;
+            }
+
+            var output = await outputTask;
+            var errors = await errorsTask;
+
+            if (_calibrationProcess.ExitCode != 0)
+            {
+                StatusMessage = $"Calibration failed: {errors}";
+                ReportTuneProgress($"Calibration failed for {targetModel}. Check the diagnostics log for details.");
+                return;
+            }
+
+            // Parse the CSV output
+            if (!File.Exists(csvPath))
+            {
+                StatusMessage = "Calibration completed but no output file was created.";
+                return;
+            }
+
+            var curvePoints = new List<LearnedModelCurve.CurvePoint>();
+            var lines = await File.ReadAllLinesAsync(csvPath);
+            foreach (var line in lines.Skip(1)) // Skip header
+            {
+                var parts = line.Split(',');
+                if (parts.Length >= 10)
+                {
+                    // CSV columns: target_depth, actual_prompt_tokens, completion_tokens,
+                    // ttft_ms, pp_tps, tg_tps, vram_used_gb, vram_total_gb, ram_used_gb, ram_total_gb
+                    curvePoints.Add(new LearnedModelCurve.CurvePoint(
+                        ContextDepth: int.Parse(parts[0], CultureInfo.InvariantCulture),
+                        TgTps: double.Parse(parts[5], CultureInfo.InvariantCulture),
+                        VramUsedGb: double.Parse(parts[6], CultureInfo.InvariantCulture),
+                        RamUsedGb: double.Parse(parts[8], CultureInfo.InvariantCulture),
+                        PpTps: double.Parse(parts[4], CultureInfo.InvariantCulture),
+                        TtftMs: (long)double.Parse(parts[3], CultureInfo.InvariantCulture)
+                    ));
+                }
+            }
+
+            if (curvePoints.Count == 0)
+            {
+                StatusMessage = "Calibration completed but no data points were parsed.";
+                return;
+            }
+
+            // Cache the curve
+            // Note: Engine build detection is simplified for now. In a full implementation,
+            // this would detect the actual engine build to ensure curves are only used with
+            // the same engine version.
+            var engineBuild = string.Empty;
+            
+            // Resolve the model path using the same method as other commands
+            var modelPath = ResolveLocalModelPath(targetModel);
+            if (string.IsNullOrWhiteSpace(modelPath))
+            {
+                StatusMessage = $"Could not resolve model path for {targetModel}.";
+                return;
+            }
+            
+            _runtimeService.RecordModelCurve(modelPath, engineBuild, curvePoints, (int)LocalVariantContext);
+
+            StatusMessage = $"Calibration complete for {targetModel}. Curve cached with {curvePoints.Count} data points.";
+            ReportTuneProgress($"Calibration complete for {targetModel}. The curve is now available for the multi-model overlay chart.");
+
+            // Clean up the temporary CSV file
+            try
+            {
+                File.Delete(csvPath);
+            }
+            catch
+            {
+                // Best-effort cleanup
+            }
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Calibration failed: {ex.Message}";
+            ReportTuneProgress($"Calibration failed for {targetModel}: {ex.Message}");
+        }
+        finally
+        {
+            _calibrationProcess = null;
+            _calibrationCts?.Dispose();
+            _calibrationCts = null;
+            _calibrationStopRequested = false;
+            _calibrationRunning = false;
+        }
+    }
+
+    /// <summary>
+    /// Two-stage stop for calibration:
+    /// First press: gracefully cancels the sweep, leaves model running.
+    /// Second press (while still shutting down): kills the server, leaving it ready to load another model.
+    /// </summary>
+    public void StopCalibration()
+    {
+        if (_calibrationCts is null) return;
+
+        if (!_calibrationStopRequested)
+        {
+            // First press: cancel the sweep gracefully
+            _calibrationStopRequested = true;
+            _calibrationCts.Cancel();
+            StatusMessage = "Stopping calibration... Press stop again to kill the server.";
+        }
+        else
+        {
+            // Second press: kill the server process
+            try
+            {
+                if (_calibrationProcess is { HasExited: false })
+                {
+                    _calibrationProcess.Kill(entireProcessTree: true);
+                }
+                // Also stop the local server to leave it ready for another model
+                _ = _runtimeService.ForceStopLocalAsync();
+                StatusMessage = "Calibration stopped and server killed. Ready to load another model.";
+            }
+            catch
+            {
+                StatusMessage = "Calibration stopped.";
+            }
         }
     }
 
@@ -24885,6 +25360,9 @@ public partial class MainViewModel : ViewModelBase
         CanDeleteActiveCloudProfile = activeCloud is not null
             && (activeCloud.IsEditable || string.IsNullOrWhiteSpace(activeCloud.ModelName));
         CanValidateActiveLocalProfile = activeLocal is not null;
+        CanCalibrateLocalProfile = activeLocal is not null
+            && !string.IsNullOrWhiteSpace(activeLocal.ModelName)
+            && !IsLocalGgufMissing(activeLocal.ModelName);
         CanEditLocalVariantSettings = IsLocalVariantEditable
             || (IsLocalProfileEditorVisible && SelectedProfileTemplateSource is not null);
         ShowCloudCreateProfileTip = SelectedCloudVariantItem is { IsBase: true, IsUnlocked: false };

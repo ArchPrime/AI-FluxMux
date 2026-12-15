@@ -9093,6 +9093,12 @@ public sealed class FluxMuxRuntimeService
 	// recently-measured speed for another model the user has, instead of a guess.)
 	private string LearnedModelSpeedsPath => Path.Combine(_logDirectory, "learned_model_speeds.json");
 
+	// (12/15: measured per-model performance curves across context depths, learned from calibration
+	// sweeps. Lets the multi-model overlay chart and predictive warnings use real measured data.)
+	private string LearnedModelCurvesPath => Path.Combine(_logDirectory, "learned_model_curves.json");
+
+	private readonly object _learnedCurveLock = new();
+
 	private readonly object _learnedSpeedLock = new();
 
 	/// <summary>
@@ -9144,6 +9150,76 @@ public sealed class FluxMuxRuntimeService
 		catch
 		{
 			return new System.Collections.Generic.Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+		}
+	}
+
+	/// <summary>
+	/// Records a measured performance curve for <paramref name="modelPath"/> in the learned-curves
+	/// store (<see cref="LearnedModelCurve"/>). Called after a calibration sweep completes.
+	/// Best-effort: never throws.
+	/// </summary>
+	public void RecordModelCurve(string modelPath, string engineBuild, System.Collections.Generic.IReadOnlyList<LearnedModelCurve.CurvePoint> points, int contextLimit = 0)
+	{
+		try
+		{
+			if (string.IsNullOrWhiteSpace(modelPath) || points.Count == 0)
+			{
+				return;
+			}
+
+			lock (_learnedCurveLock)
+			{
+				JsonObject store = File.Exists(LearnedModelCurvesPath) ? LoadJson(LearnedModelCurvesPath) : new JsonObject();
+				if (LearnedModelCurve.Record(store, modelPath, engineBuild, points, DateTime.UtcNow, contextLimit))
+				{
+					File.WriteAllText(LearnedModelCurvesPath, store.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+					LogLaunchMonitor("learned model curve: " + Path.GetFileName(modelPath) + " (" + points.Count + " points)");
+				}
+			}
+		}
+		catch
+		{
+			// Best-effort: a curve-store failure must not break the calibration sweep.
+		}
+	}
+
+	/// <summary>
+	/// The last measured curve for <paramref name="modelPath"/> on engine build
+	/// <paramref name="engineBuild"/>, or null when there is no same-build record.
+	/// </summary>
+	public LearnedModelCurve.ModelCurve? GetLearnedModelCurve(string modelPath, string engineBuild)
+	{
+		try
+		{
+			lock (_learnedCurveLock)
+			{
+				JsonObject store = File.Exists(LearnedModelCurvesPath) ? LoadJson(LearnedModelCurvesPath) : new JsonObject();
+				return LearnedModelCurve.GetCurve(store, modelPath, engineBuild);
+			}
+		}
+		catch
+		{
+			return null;
+		}
+	}
+
+	/// <summary>
+	/// Every model with a same-engine-build measured curve, keyed by file name.
+	/// Used by the multi-model overlay chart to find curves to display.
+	/// </summary>
+	public System.Collections.Generic.Dictionary<string, LearnedModelCurve.ModelCurve> GetAllLearnedModelCurves(string engineBuild)
+	{
+		try
+		{
+			lock (_learnedCurveLock)
+			{
+				JsonObject store = File.Exists(LearnedModelCurvesPath) ? LoadJson(LearnedModelCurvesPath) : new JsonObject();
+				return LearnedModelCurve.AllCurves(store, engineBuild);
+			}
+		}
+		catch
+		{
+			return new System.Collections.Generic.Dictionary<string, LearnedModelCurve.ModelCurve>(StringComparer.OrdinalIgnoreCase);
 		}
 	}
 

@@ -1057,6 +1057,364 @@ public partial class MainWindow : Window
     {
     }
 
+    private bool _isOverlayMode = false;
+    private bool _overlayUseGB = false;
+    private bool _overlayUseMemory = false;
+
+    private void OnOverlayToggleTokensClick(object? sender, global::Avalonia.Input.PointerPressedEventArgs e)
+    {
+        _overlayUseGB = false;
+        UpdateOverlayToggleVisuals();
+        if (DataContext is MainViewModel vm && _isOverlayMode) RenderOverlayCurve(vm);
+    }
+
+    private void OnOverlayToggleGBClick(object? sender, global::Avalonia.Input.PointerPressedEventArgs e)
+    {
+        _overlayUseGB = true;
+        UpdateOverlayToggleVisuals();
+        if (DataContext is MainViewModel vm && _isOverlayMode) RenderOverlayCurve(vm);
+    }
+
+    private void OnOverlayToggleAlignedClick(object? sender, global::Avalonia.Input.PointerPressedEventArgs e)
+    {
+        _overlayUseMemory = false;
+        UpdateOverlayToggleVisuals();
+        if (DataContext is MainViewModel vm && _isOverlayMode) RenderOverlayCurve(vm);
+    }
+
+    private void OnOverlayTogglePinnedClick(object? sender, global::Avalonia.Input.PointerPressedEventArgs e)
+    {
+        _overlayUseMemory = true;
+        UpdateOverlayToggleVisuals();
+        if (DataContext is MainViewModel vm && _isOverlayMode) RenderOverlayCurve(vm);
+    }
+
+    private void UpdateOverlayToggleVisuals()
+    {
+        // Y-axis toggles
+        if (OverlayToggleTokens != null && OverlayToggleGB != null)
+        {
+            OverlayToggleTokens.Background = _overlayUseGB ? global::Avalonia.Media.Brushes.Transparent : new global::Avalonia.Media.SolidColorBrush(global::Avalonia.Media.Color.Parse("#1E3A5F"));
+            OverlayToggleGB.Background = _overlayUseGB ? new global::Avalonia.Media.SolidColorBrush(global::Avalonia.Media.Color.Parse("#1E3A5F")) : global::Avalonia.Media.Brushes.Transparent;
+            if (OverlayToggleTokens.Child is global::Avalonia.Controls.TextBlock t1)
+                t1.Foreground = _overlayUseGB ? new global::Avalonia.Media.SolidColorBrush(global::Avalonia.Media.Color.Parse("#6B7280")) : new global::Avalonia.Media.SolidColorBrush(global::Avalonia.Media.Color.Parse("#E4E7EC"));
+            if (OverlayToggleGB.Child is global::Avalonia.Controls.TextBlock t2)
+                t2.Foreground = _overlayUseGB ? new global::Avalonia.Media.SolidColorBrush(global::Avalonia.Media.Color.Parse("#E4E7EC")) : new global::Avalonia.Media.SolidColorBrush(global::Avalonia.Media.Color.Parse("#6B7280"));
+        }
+        // X-axis toggles
+        if (OverlayToggleAligned != null && OverlayTogglePinned != null)
+        {
+            OverlayToggleAligned.Background = _overlayUseMemory ? global::Avalonia.Media.Brushes.Transparent : new global::Avalonia.Media.SolidColorBrush(global::Avalonia.Media.Color.Parse("#1E3A5F"));
+            OverlayTogglePinned.Background = _overlayUseMemory ? new global::Avalonia.Media.SolidColorBrush(global::Avalonia.Media.Color.Parse("#1E3A5F")) : global::Avalonia.Media.Brushes.Transparent;
+            if (OverlayToggleAligned.Child is global::Avalonia.Controls.TextBlock t3)
+                t3.Foreground = _overlayUseMemory ? new global::Avalonia.Media.SolidColorBrush(global::Avalonia.Media.Color.Parse("#6B7280")) : new global::Avalonia.Media.SolidColorBrush(global::Avalonia.Media.Color.Parse("#E4E7EC"));
+            if (OverlayTogglePinned.Child is global::Avalonia.Controls.TextBlock t4)
+                t4.Foreground = _overlayUseMemory ? new global::Avalonia.Media.SolidColorBrush(global::Avalonia.Media.Color.Parse("#E4E7EC")) : new global::Avalonia.Media.SolidColorBrush(global::Avalonia.Media.Color.Parse("#6B7280"));
+        }
+    }
+
+    private void OnOverlaysToggleClick(object? sender, RoutedEventArgs e)
+    {
+        _isOverlayMode = !_isOverlayMode;
+        
+        if (DataContext is MainViewModel vm)
+        {
+            vm.ToggleOverlayMode();
+            
+            // Render the curve after toggling, with a delay to ensure layout is complete
+            if (_isOverlayMode)
+            {
+                Dispatcher.UIThread.Post(async () => 
+                {
+                    await Task.Delay(200); // Wait for layout to complete
+                    RenderOverlayCurve(vm);
+                });
+                
+                // Hook toggle controls to re-render when changed
+                // Note: RadioButton in Avalonia doesn't have a Checked event, so we rely on
+                // the SizeChanged handler and manual re-render calls
+                
+                // Also hook SizeChanged to re-render when canvas gets its actual size
+                if (OverlayChartCanvas != null)
+                {
+                    void OnCanvasSizeChanged(object? s, SizeChangedEventArgs args)
+                    {
+                        if (_isOverlayMode && DataContext is MainViewModel vm2)
+                        {
+                            RenderOverlayCurve(vm2);
+                        }
+                    }
+                    OverlayChartCanvas.SizeChanged += OnCanvasSizeChanged;
+                }
+            }
+        }
+    }
+
+    private void RenderOverlayCurve(MainViewModel vm)
+    {
+        var curves = vm.OverlayCurves;
+        
+        // Clear all paths first
+        var paths = new[] { OverlayCurvePath0, OverlayCurvePath1, OverlayCurvePath2, OverlayCurvePath3, OverlayCurvePath4 };
+        foreach (var path in paths)
+        {
+            if (path != null) path.Data = null;
+        }
+        
+        if (curves.Count == 0) return;
+        
+        // Check which Y-axis unit is selected
+        bool useGB = _overlayUseGB;
+        bool useMemory = _overlayUseMemory;
+        
+        // Update Y-axis unit label
+        if (OverlayYUnit != null)
+        {
+            OverlayYUnit.Text = useGB ? "GB" : "tok/s";
+        }
+        
+        // Update X-axis unit label
+        if (OverlayXUnit != null)
+        {
+            OverlayXUnit.Text = useMemory ? "Memory (GB)" : "Context (K tokens)";
+        }
+        
+        // Get the canvas size
+        double canvasWidth = OverlayChartCanvas?.Bounds.Width ?? 600;
+        double canvasHeight = OverlayChartCanvas?.Bounds.Height ?? 300;
+        
+        // Chart margins
+        const double marginLeft = 30;
+        const double marginRight = 8;
+        const double marginTop = 8;
+        const double marginBottom = 28;
+        
+        double chartWidth = canvasWidth - marginLeft - marginRight;
+        double chartHeight = canvasHeight - marginTop - marginBottom;
+        
+        // Find global min/max across all curves for consistent scaling
+        double globalMaxDepth = 0;
+        double globalMaxTps = 0;
+        double globalMinTps = double.MaxValue;
+        
+        foreach (var curve in curves)
+        {
+            if (curve.Points.Count == 0) continue;
+            
+            // Filter points up to the model's context limit (if set)
+            // Also filter out invalid data points (tgTps == 0 indicates server truncated the prompt)
+            var filteredPoints = curve.Points
+                .Where(p => curve.ContextLimit <= 0 || p.ContextDepth <= curve.ContextLimit)
+                .Where(p => p.TgTps > 0)  // Skip invalid data points
+                .ToList();
+            
+            if (filteredPoints.Count == 0) continue;
+            
+            if (useMemory)
+            {
+                // Use VRAM + RAM for X-axis
+                foreach (var p in filteredPoints)
+                {
+                    double totalGB = p.VramUsedGb + p.RamUsedGb;
+                    globalMaxDepth = Math.Max(globalMaxDepth, totalGB);
+                }
+            }
+            else
+            {
+                // Use context depth for X-axis
+                globalMaxDepth = Math.Max(globalMaxDepth, filteredPoints.Max(p => p.ContextDepth));
+            }
+            
+            if (useGB && !useMemory)
+            {
+                // Use VRAM + RAM for Y-axis (only when NOT in memory X-axis mode)
+                foreach (var p in filteredPoints)
+                {
+                    double totalGB = p.VramUsedGb + p.RamUsedGb;
+                    globalMaxTps = Math.Max(globalMaxTps, totalGB);
+                    globalMinTps = Math.Min(globalMinTps, totalGB);
+                }
+            }
+            else
+            {
+                // Use TG tok/s for Y-axis (default, and always when in memory X-axis mode)
+                globalMaxTps = Math.Max(globalMaxTps, filteredPoints.Max(p => p.TgTps));
+                globalMinTps = Math.Min(globalMinTps, filteredPoints.Min(p => p.TgTps));
+            }
+        }
+        
+        if (globalMaxDepth <= 0 || globalMinTps == double.MaxValue) return;
+        
+        // Add some padding to the Y range
+        double tpsRange = globalMaxTps - globalMinTps;
+        if (tpsRange < 10) tpsRange = 10;
+        double yMin = Math.Max(0, globalMinTps - tpsRange * 0.1);
+        double yMax = globalMaxTps + tpsRange * 0.1;
+        
+        // Position axis lines
+        if (OverlayAxisY != null)
+        {
+            var yAxisGeometry = new global::Avalonia.Media.PathGeometry();
+            using (var ctx = yAxisGeometry.Open())
+            {
+                ctx.BeginFigure(new global::Avalonia.Point(marginLeft, marginTop), false);
+                ctx.LineTo(new global::Avalonia.Point(marginLeft, marginTop + chartHeight));
+            }
+            OverlayAxisY.Data = yAxisGeometry;
+        }
+        if (OverlayAxisX != null)
+        {
+            var xAxisGeometry = new global::Avalonia.Media.PathGeometry();
+            using (var ctx = xAxisGeometry.Open())
+            {
+                ctx.BeginFigure(new global::Avalonia.Point(marginLeft, marginTop + chartHeight), false);
+                ctx.LineTo(new global::Avalonia.Point(marginLeft + chartWidth, marginTop + chartHeight));
+            }
+            OverlayAxisX.Data = xAxisGeometry;
+        }
+        
+        // Position axis labels
+        if (OverlayYLabelTop != null)
+        {
+            OverlayYLabelTop.Text = useGB ? $"{yMax:0.0}" : $"{yMax:0}";
+            Canvas.SetLeft(OverlayYLabelTop, 2);
+            Canvas.SetTop(OverlayYLabelTop, marginTop - 6);
+        }
+        if (OverlayYLabelMid != null)
+        {
+            OverlayYLabelMid.Text = useGB ? $"{(yMin + yMax) / 2:0.0}" : $"{(yMin + yMax) / 2:0}";
+            Canvas.SetLeft(OverlayYLabelMid, 2);
+            Canvas.SetTop(OverlayYLabelMid, marginTop + chartHeight / 2 - 6);
+        }
+        if (OverlayYLabelBot != null)
+        {
+            OverlayYLabelBot.Text = useGB ? $"{yMin:0.0}" : $"{yMin:0}";
+            Canvas.SetLeft(OverlayYLabelBot, 2);
+            Canvas.SetTop(OverlayYLabelBot, marginTop + chartHeight - 6);
+        }
+        if (OverlayXLabelLeft != null)
+        {
+            if (useMemory)
+            {
+                // Find the minimum memory value across all curves
+                double minMem = double.MaxValue;
+                foreach (var c in curves)
+                    foreach (var p in c.Points)
+                        minMem = Math.Min(minMem, p.VramUsedGb + p.RamUsedGb);
+                OverlayXLabelLeft.Text = minMem < double.MaxValue ? $"{minMem:0.0}" : "0";
+            }
+            else
+            {
+                OverlayXLabelLeft.Text = "0";
+            }
+            Canvas.SetLeft(OverlayXLabelLeft, marginLeft);
+            Canvas.SetTop(OverlayXLabelLeft, marginTop + chartHeight + 2);
+        }
+        if (OverlayXLabelMid != null)
+        {
+            if (useMemory)
+            {
+                OverlayXLabelMid.Text = $"{globalMaxDepth / 2:0.0}";
+            }
+            else
+            {
+                // Show the midpoint of the maximum depth across all curves
+                OverlayXLabelMid.Text = $"{globalMaxDepth / 2 / 1024:0}K";
+            }
+            Canvas.SetLeft(OverlayXLabelMid, marginLeft + chartWidth / 2 - 10);
+            Canvas.SetTop(OverlayXLabelMid, marginTop + chartHeight + 2);
+        }
+        if (OverlayXLabelRight != null)
+        {
+            if (useMemory)
+            {
+                OverlayXLabelRight.Text = $"{globalMaxDepth:0.0}";
+            }
+            else
+            {
+                // Show the maximum depth across all curves (not just the last curve)
+                OverlayXLabelRight.Text = $"{globalMaxDepth / 1024:0}K";
+            }
+            Canvas.SetLeft(OverlayXLabelRight, marginLeft + chartWidth - 20);
+            Canvas.SetTop(OverlayXLabelRight, marginTop + chartHeight + 2);
+        }
+        if (OverlayXUnit != null)
+        {
+            Canvas.SetLeft(OverlayXUnit, marginLeft + chartWidth / 2 - 40);
+            Canvas.SetTop(OverlayXUnit, marginTop + chartHeight + 14);
+        }
+        
+        // Render each curve
+        for (int i = 0; i < Math.Min(curves.Count, paths.Length); i++)
+        {
+            var curve = curves[i];
+            var path = paths[i];
+            if (path == null || curve.Points.Count == 0) continue;
+            
+            // Filter points: context limit + skip invalid data (tgTps == 0)
+            var filteredPoints = curve.Points
+                .Where(p => curve.ContextLimit <= 0 || p.ContextDepth <= curve.ContextLimit)
+                .Where(p => p.TgTps > 0)
+                .ToList();
+            
+            if (filteredPoints.Count == 0) continue;
+            
+            var points = new System.Collections.Generic.List<global::Avalonia.Point>();
+            for (int pointIndex = 0; pointIndex < filteredPoints.Count; pointIndex++)
+            {
+                var point = filteredPoints[pointIndex];
+                double xValue;
+                double yValue;
+                
+                if (useMemory)
+                {
+                    // X-axis: VRAM + RAM (memory usage)
+                    xValue = point.VramUsedGb + point.RamUsedGb;
+                }
+                else
+                {
+                    // X-axis: use actual context depth, normalized against globalMaxDepth
+                    // This ensures all curves share the same X scale — a model that only
+                    // goes to 64K will have its curve end at 64K/524K of the chart width
+                    xValue = point.ContextDepth;
+                }
+                
+                if (useGB && !useMemory)
+                {
+                    // Y-axis: VRAM + RAM (only when NOT in memory X-axis mode)
+                    yValue = point.VramUsedGb + point.RamUsedGb;
+                }
+                else
+                {
+                    // Y-axis: TG tok/s (default, and always when in memory X-axis mode)
+                    yValue = point.TgTps;
+                }
+                
+                // X coordinate: normalized against globalMaxDepth for consistent scaling
+                double x = marginLeft + (xValue / globalMaxDepth) * chartWidth;
+                
+                double y = marginTop + chartHeight - ((yValue - yMin) / (yMax - yMin)) * chartHeight;
+                points.Add(new global::Avalonia.Point(x, y));
+            }
+            
+            // Create a PathGeometry from the points
+            var geometry = new global::Avalonia.Media.PathGeometry();
+            using (var context = geometry.Open())
+            {
+                if (points.Count > 0)
+                {
+                    context.BeginFigure(points[0], false);
+                    for (int j = 1; j < points.Count; j++)
+                    {
+                        context.LineTo(points[j]);
+                    }
+                }
+            }
+            
+            path.Data = geometry;
+        }
+    }
+
     private void OnVmPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName == nameof(MainViewModel.UiScaleFactor) && sender is MainViewModel vm)

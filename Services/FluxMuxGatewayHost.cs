@@ -2579,7 +2579,14 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 // firing PrefillStartedNotice for it would show a misleading "Reading a large
                 // conversation (~59 tokens)" line at launch time, before the model is even ready
                 // to prefill the user's actual (much larger) conversation.
-                if (!isProbeRequest)
+                //
+                // Also do NOT fire for non-streaming requests. User messages are typically
+                // streaming (Accept: text/event-stream), while background requests from Cline
+                // (autocomplete, summarization) are often non-streaming. This prevents the
+                // phantom "generating" state from background requests that arrive during model
+                // load but never complete until the user submits their first message.
+                bool isStreaming = payload["stream"]?.GetValue<bool>() ?? false;
+                if (!isProbeRequest && isStreaming)
                 {
                     ReportPrefillStarted?.Invoke(measuredPromptTokens ?? 0);
                 }
@@ -2752,9 +2759,13 @@ public sealed class FluxMuxGatewayHost : IDisposable
             // prefill/first-byte notices here too so the bottom-bar indicator shows activity
             // instead of sitting idle. (The streaming path fires these earlier.)
             // Do NOT fire for probe requests (same reason as the streaming path above).
+            // Do NOT fire for non-streaming requests either — they are typically background
+            // requests from Cline (autocomplete, summarization) that should not trigger the
+            // bottom bar. Only streaming requests (user messages) should show the animation.
             if (!isProbeRequest)
             {
-                ReportPrefillStarted?.Invoke(measuredPromptTokens ?? 0);
+                // Non-streaming requests do not fire ReportPrefillStarted — they are background
+                // requests that should not trigger the bottom bar.
             }
             var nonStreamStopwatch = Stopwatch.StartNew();
             var bytes = await response.Content.ReadAsByteArrayAsync(timeoutCts.Token).ConfigureAwait(false);

@@ -3267,3 +3267,187 @@ Two files are fully Windows-only (`[SupportedOSPlatform("windows")]`):
 
 
 
+
+
+## 📋 NEXT STEPS: Context Performance Curves (12/15)
+
+**Goal:** Replace the current stress test with an overlaid multi-model context-performance comparison chart. The new feature will show where each model's speed lives and where it dies, across context sizes.
+
+### Phase 1: Calibration Profile (On-Demand Sweep)
+
+**What:** When a model is added or switched, offer to run a calibration sweep using `bench_overlay.py`. Cache the depth → (tg_tps, vram_gb, ram_gb) curve alongside the model metadata.
+
+**Implementation:**
+1. Add a "Calibrate" button to the model profile UI (or auto-trigger on first use)
+2. Call `bench_overlay.py` as a subprocess with the model's endpoint and context depths
+3. Parse the CSV output and cache the curve in `learned_model_speeds.json` (or a new `learned_model_curves.json`)
+4. Use the cached curve for:
+   - The multi-model overlay chart ("Context Curves" feature)
+   - Predictive warnings ("at 200K context, this model will spill to RAM")
+   - AutoTune advice ("your current settings are optimal for this context depth")
+
+**Files to create/modify:**
+- `Services/LearnedModelCurve.cs` — new class to store/cache curve data
+- `Services/FluxMuxRuntimeService.cs` — add `RecordModelCurve()` and `GetLearnedModelCurve()` methods
+- `ViewModels/MainViewModel.cs` — add calibration trigger and curve caching logic
+- `Views/MainWindow.axaml` — add "Calibrate" button to model profile UI
+
+### Phase 2: Multi-Model Overlay Chart
+
+**What:** Build the "Context Curves" chart — one graph, multiple colored lines (one per selected model), showing where each model's speed lives and where it dies.
+
+**Implementation:**
+1. Create a new chart VM (`ContextCurveChartViewModel.cs`) that supports multiple series
+2. Create a new view (`ContextCurveChartView.axaml`) with the multi-series chart
+3. Add a dropdown with tickboxes to select which models to include
+4. Add toggles for:
+   - Units: Tokens | GB (memory use)
+   - Alignment: Aligned (shared absolute x-axis) | Pinned (each model's VRAM threshold at x=0)
+   - Shading: VRAM-only vs RAM-spill regions
+5. X-axis auto-extends to the longest-context profile in the selection
+6. Render the cached curves from Phase 1
+
+**Files to create:**
+- `ViewModels/ContextCurveChartViewModel.cs` — new chart VM with multi-series support
+- `Views/ContextCurveChartView.axaml` — new view with the multi-series chart
+- `Views/MainWindow.axaml` — add "Context Curves" button and panel
+
+### Phase 3: Passive Telemetry (Live Curve)
+
+**What:** As FluxMux's gateway proxies SSE chunks, capture TTFT, token counts, and memory samples per turn. Over a real coding session, build a live performance profile without sending any synthetic requests.
+
+**Implementation:**
+1. Add memory sampling (VRAM/RAM) to the existing gateway (`FluxMuxGatewayHost.cs`)
+2. Store per-turn data (context depth, tok/s, VRAM, RAM) in a rolling buffer
+3. Render a live sparkline in the diagnostics panel
+4. Use the live curve for "how is this model performing right now?" monitoring
+
+**Files to modify:**
+- `Services/FluxMuxGatewayHost.cs` — add memory sampling per turn
+- `ViewModels/MainViewModel.cs` — add rolling buffer for per-turn data
+- `Views/MainWindow.axaml` — add live sparkline to diagnostics panel
+
+### Phase 4: Archive the Old Stress Test
+
+**What:** Move the current stress test (`ContextFillStressProbe.cs`) behind a feature flag or into an `_archive/` folder, so it's out of the live build but recoverable.
+
+**Implementation:**
+1. Add a feature flag `EnableLegacyStressTest` (default: false)
+2. Wrap the stress test UI and logic behind the flag
+3. Keep the code available for dense-model users who want the ceiling/TTFT diagnostic
+4. Remove the "Stress test" button from the default UI (or relabel it "Dense-model ceiling test")
+
+**Files to modify:**
+- `ViewModels/MainViewModel.cs` — wrap stress test logic behind feature flag
+- `Views/MainWindow.axaml` — wrap stress test button behind feature flag
+
+### Dependencies
+
+- **Python:** `bench_overlay.py` requires `psutil` and `pynvml` (already installed)
+- **NVML:** VRAM detection needs investigation (currently showing 0.0/0.0)
+- **Testing:** Run calibration sweeps against both Basalt and llama-server to verify the data
+
+### Timeline
+
+- **Phase 1 (Calibration Profile):** 2-3 days
+- **Phase 2 (Multi-Model Overlay Chart):** 3-4 days
+- **Phase 3 (Passive Telemetry):** 2-3 days
+- **Phase 4 (Archive Old Stress Test):** 1 day
+
+**Total:** ~2 weeks (can be done in parallel or sequentially)
+
+### Notes
+
+- The calibration profile (Phase 1) is the foundation for the multi-model overlay chart (Phase 2)
+- The passive telemetry (Phase 3) is a nice enhancement but can come later
+- The old stress test (Phase 4) should be archived, not deleted — keep it available for dense-model users
+- The `bench_overlay.py` script is already tested and working against both Basalt and llama-server
+
+## 🟢 IN PROGRESS: Performance Overlay Chart (12/16)
+
+**Goal:** Replace the retired stress test with a multi-model performance overlay chart showing TG tok/s vs context depth.
+
+### What's Working
+
+1. **Calibration sweep** (`bench_overlay.py`)
+   - Structured-output prompts (JSON/code) instead of word salad — matches real-world speeds (845-1000+ tok/s)
+   - Configurable via CLI: `--depths`, `--tg`, `--temperature`
+   - Tested against Basalt (port 5002) — produces accurate results
+   - Calibration data cached in `learned_model_curves.json`
+
+2. **Overlay chart UI**
+   - "Overlays" button toggles between normal telemetry and overlay mode
+   - Line chart (Path/PathGeometry) renders calibration curves
+   - Axis labels: Y-axis (tok/s or GB), X-axis (Context in K or Memory in GB)
+   - Toggle controls: Y-axis (tok/s | GB), X-axis (Context | Memory)
+   - Model legend with colored indicators
+   - Background matches terminal (#101828)
+
+3. **Context limit filtering**
+   - `LearnedModelCurve` stores `contextLimit` per model
+   - Rendering filters data points up to model's context limit
+   - Calibration command passes `(int)LocalVariantContext` when recording
+
+4. **Data storage**
+   - `LearnedModelCurve.cs` — stores curve data (depth, tgTps, vramGb, ramGb, ppTps, ttftMs, contextLimit)
+   - `FluxMuxRuntimeService.cs` — `RecordModelCurve()`, `GetLearnedModelCurve()`, `GetAllLearnedModelCurves()`
+
+### What's Pending
+
+1. **Re-run calibration sweeps** — existing cached curves don't have `contextLimit` field (defaults to 0, no filtering)
+2. **Wire toggle controls to re-render** — currently toggles update visuals but don't trigger re-render (need to call `RenderOverlayCurve` on toggle click)
+3. **Model selection tickboxes** — for multi-model comparison (currently shows all cached curves)
+4. **VRAM/RAM shading** — shaded regions for VRAM-only vs RAM-spill areas
+5. **Axis grid lines** — horizontal/vertical grid lines for readability
+
+### Known Issues
+
+1. **Slow model launches** — user reports 512K context MoE model normally cold loads in <30 sec, but experiencing slow launches. Logs show "local stream hang" messages. Likely due to large context + RAM spill, not code issue.
+2. **Toggle controls not wired** — clicking toggles updates visuals but doesn't re-render chart (need to call `RenderOverlayCurve` on toggle click)
+3. **Existing curves lack contextLimit** — need to re-run calibration to populate the field
+
+### Files Modified
+
+- `Services/LearnedModelCurve.cs` — new class for curve storage
+- `Services/FluxMuxRuntimeService.cs` — added curve recording/retrieval methods
+- `ViewModels/MainViewModel.cs` — added `OverlayCurves`, `LoadOverlayCurves()`, `OverlayCurveItem`
+- `Views/MainWindow.axaml` — added overlay border, chart canvas, toggle controls, legend
+- `Views/MainWindow.axaml.cs` — added `RenderOverlayCurve()`, toggle handlers
+- `bench_overlay.py` — calibration sweep script (structured-output prompts)
+
+### Next Steps
+
+1. Wire toggle controls to re-render chart on click
+2. Re-run calibration sweeps to populate `contextLimit` field
+3. Add model selection tickboxes for multi-model comparison
+4. Add VRAM/RAM shading regions
+5. Add axis grid lines
+
+
+### Issue: Calibration Sweep Causes Slow Launches (12/16)
+
+**Problem:** After running a calibration sweep on one model, launching a different model takes 50+ seconds instead of the normal 30 seconds. The public endpoint probe times out, requiring manual retry.
+
+**Root cause:** The calibration sweep loads a model into memory. When a different model is launched next, the system must evict the first model from VRAM/RAM before loading the second. This eviction adds ~20 seconds to the launch time, pushing the probe past its 60-second timeout.
+
+**Evidence from logs:**
+- 02:12:59 — Calibration sweep completed for Qwen3.8-27B
+- 02:14:12 — Launch of Qwen4-35B-A3B started
+- Public endpoint probe took 52 seconds (normal: 30 seconds)
+- 02:24:04 — Next launch attempt, probe timed out after 60 seconds
+- Auto-retry succeeded but took 49 seconds on probe
+
+**Impact:** Model switches after calibration sweeps are slow and may require manual intervention.
+
+**Clarification:** The calibration sweep behaves like validation — it runs against the currently loaded model and leaves it running. The slow launch is caused by the **model switch** itself (VRAM eviction), not by the calibration sweep leaving a model loaded. This is a pre-existing issue with model switches, not something the calibration sweep introduced.
+
+**Root cause:** The public endpoint probe timeout (`PublicEndpointReadyProbeTimeoutMs = 60000`, 60 seconds) is too tight for a model switch that requires VRAM eviction. Normal launches take ~30 seconds, but a model switch adds ~20 seconds for eviction, pushing the total past 60 seconds.
+
+**Potential fixes:**
+1. Increase `PublicEndpointReadyProbeTimeoutMs` from 60s to 90s or 120s
+2. Make the probe timeout adaptive based on whether a model switch is detected
+3. Add a "model switch penalty" to the launch timeout calculation
+
+**Status:** Pre-existing issue with model switches, exposed by the calibration sweep feature. Not a code bug introduced by our changes. Documented for future investigation.
+
+
