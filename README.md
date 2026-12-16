@@ -52,7 +52,7 @@ Desktop router for local and cloud models. Designed for any OpenAI-compatible Cl
 2. Unzip it. You get a folder of files (no nested subfolder). Move or open that folder somewhere you own (for example `C:\AI-FluxMux`). Do not use Program Files — Help updates write next to the program, and Windows will refuse that there.
 3. Double-click `FluxMux.Avalonia.exe` **inside that unzipped folder**. If Windows SmartScreen appears, choose **More info**, then **Run anyway**. This build is not code-signed.
 4. Open the **Help** tab in AI-FluxMux and follow the instructions there. In a nutshell:
-   - Install the latest `llama-server` version for your GPU (don't forget the CUDA DLLs if applicable). For Basalt models, install the Basalt engine instead of llama-server (minimum version 0.8 — earlier versions lack the changes required for reliable launch).
+   - Install the latest `llama-server` version for your GPU (don't forget the CUDA DLLs if applicable). For Basalt models, the Basalt engine is required (minimum version 0.8 — earlier versions lack the changes required for reliable launch). You can have both installed; AI-FluxMux uses the correct engine per model.
    - Nominate your local GGUF models folder.
    - Point your Client app at `http://127.0.0.1:5001` (or whatever free port you prefer), model id `local`, API key `""`.
    - Do **not** point it at llama-server directly, or at a Harness web port (often 3080).
