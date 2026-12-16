@@ -1948,8 +1948,11 @@
                                             <StackPanel Spacing="6">
                                                 <TextBlock TextWrapping="Wrap" Opacity="0.88" Text="FluxMux can install or check any component below for updates, or update checked items for you if required." />
                                                 <StackPanel Orientation="Horizontal" Spacing="8">
-                                                    <Button Content="Update selected" Command="{Binding UpdateSelectedNowCommand}" IsEnabled="{Binding AnyUpdateSelected}" ToolTip.Tip="Closes AI-FluxMux once and updates every ticked component in a single run. If one fails, the others still run and a copy-pastable report is shown." />
+                                                    <Button x:Name="UpdateSelectedButton" Content="Update selected" Command="{Binding UpdateSelectedNowCommand}" IsEnabled="{Binding AnyUpdateSelected}" ToolTip.Tip="Closes AI-FluxMux once and updates every ticked component in a single run. If one fails, the others still run and a copy-pastable report is shown." />
                                                     <Button Content="Select all / Clear" Command="{Binding ToggleSelectAllUpdatesCommand}" ToolTip.Tip="Tick every component, or clear them all." />
+                                                    <!-- (12/16: "Re-update current version" checkbox is added programmatically in MainWindow.axaml.cs
+                                                         because the Avalonia XAML compiler has a bug where the !AvaloniaResources
+                                                         embedded resource is not refreshed when the XAML changes.) -->
                                                 </StackPanel>
                                             </StackPanel>
                                         </Border>
@@ -2700,39 +2703,37 @@
                                             <Grid RowDefinitions="Auto,Auto,*,Auto">
                                                 <TextBlock Grid.Row="0" Text="Performance Overlay" FontSize="{DynamicResource FluxFontSizeCaption}" FontWeight="SemiBold" Foreground="#E4E7EC" Margin="0" />
                                                 <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="4" Margin="0,2,0,4">
-                                                    <TextBlock Text="Y:" FontSize="8" Foreground="#9CA3AF" VerticalAlignment="Center" Margin="0,0,2,0" />
+                                                    <TextBlock Text="Y:" FontSize="{DynamicResource FluxFontSizeMicro}" Foreground="#9CA3AF" VerticalAlignment="Center" Margin="0,0,2,0" />
                                                     <Border x:Name="OverlayToggleTokens" Background="#1E3A5F" CornerRadius="2" Padding="4,1" Cursor="Hand" PointerPressed="OnOverlayToggleTokensClick">
-                                                        <TextBlock Text="tok/s" FontSize="8" Foreground="#E4E7EC" />
+                                                        <TextBlock Text="tok/s" FontSize="{DynamicResource FluxFontSizeMicro}" Foreground="#E4E7EC" />
                                                     </Border>
                                                     <Border x:Name="OverlayToggleGB" Background="Transparent" CornerRadius="2" Padding="4,1" Cursor="Hand" PointerPressed="OnOverlayToggleGBClick">
-                                                        <TextBlock Text="GB" FontSize="8" Foreground="#6B7280" />
+                                                        <TextBlock Text="GB" FontSize="{DynamicResource FluxFontSizeMicro}" Foreground="#6B7280" />
                                                     </Border>
                                                     <Rectangle Width="1" Height="10" Fill="#344054" Margin="4,0" />
-                                                    <TextBlock Text="X:" FontSize="8" Foreground="#9CA3AF" VerticalAlignment="Center" Margin="0,0,2,0" />
+                                                    <TextBlock Text="X:" FontSize="{DynamicResource FluxFontSizeMicro}" Foreground="#9CA3AF" VerticalAlignment="Center" Margin="0,0,2,0" />
                                                     <Border x:Name="OverlayToggleAligned" Background="#1E3A5F" CornerRadius="2" Padding="4,1" Cursor="Hand" PointerPressed="OnOverlayToggleAlignedClick">
-                                                        <TextBlock Text="Context" FontSize="8" Foreground="#E4E7EC" />
+                                                        <TextBlock Text="Context" FontSize="{DynamicResource FluxFontSizeMicro}" Foreground="#E4E7EC" />
                                                     </Border>
                                                     <Border x:Name="OverlayTogglePinned" Background="Transparent" CornerRadius="2" Padding="4,1" Cursor="Hand" PointerPressed="OnOverlayTogglePinnedClick">
-                                                        <TextBlock Text="Memory" FontSize="8" Foreground="#6B7280" />
+                                                        <TextBlock Text="Memory" FontSize="{DynamicResource FluxFontSizeMicro}" Foreground="#6B7280" />
                                                     </Border>
                                                 </StackPanel>
                                                 <Grid Grid.Row="2" ColumnDefinitions="Auto,*">
-                                                    <TextBlock x:Name="OverlayYUnit" Grid.Column="0" Text="tok/s" FontSize="8" Foreground="#6B7280" VerticalAlignment="Center" Margin="0,0,0,0">
-                                                        <TextBlock.RenderTransform><RotateTransform Angle="-90" /></TextBlock.RenderTransform>
-                                                    </TextBlock>
+                                                    <TextBlock x:Name="OverlayYUnit" Grid.Column="0" Text="tok/s" FontSize="{DynamicResource FluxFontSizeMicro}" Foreground="#6B7280" VerticalAlignment="Center" Margin="0,0,0,0" />
                                                     <Border Grid.Column="1" Background="#101828" CornerRadius="4">
                                                         <Canvas x:Name="OverlayChartCanvas" ClipToBounds="True">
                                                             <!-- Axis lines -->
                                                             <Path x:Name="OverlayAxisY" Stroke="#344054" StrokeThickness="1" Fill="Transparent" />
                                                             <Path x:Name="OverlayAxisX" Stroke="#344054" StrokeThickness="1" Fill="Transparent" />
                                                             <!-- Axis labels -->
-                                                            <TextBlock x:Name="OverlayYLabelTop" Text="" FontSize="9" Foreground="#6B7280" />
-                                                            <TextBlock x:Name="OverlayYLabelMid" Text="" FontSize="9" Foreground="#6B7280" />
-                                                            <TextBlock x:Name="OverlayYLabelBot" Text="" FontSize="9" Foreground="#6B7280" />
-                                                            <TextBlock x:Name="OverlayXLabelLeft" Text="" FontSize="9" Foreground="#6B7280" />
-                                                            <TextBlock x:Name="OverlayXLabelMid" Text="" FontSize="9" Foreground="#6B7280" />
-                                                            <TextBlock x:Name="OverlayXLabelRight" Text="" FontSize="9" Foreground="#6B7280" />
-                                                            <TextBlock x:Name="OverlayXUnit" Text="Context (K tokens)" FontSize="9" Foreground="#6B7280" />
+                                                            <TextBlock x:Name="OverlayYLabelTop" Text="" FontSize="{DynamicResource FluxFontSizeTiny}" Foreground="#6B7280" />
+                                                            <TextBlock x:Name="OverlayYLabelMid" Text="" FontSize="{DynamicResource FluxFontSizeTiny}" Foreground="#6B7280" />
+                                                            <TextBlock x:Name="OverlayYLabelBot" Text="" FontSize="{DynamicResource FluxFontSizeTiny}" Foreground="#6B7280" />
+                                                            <TextBlock x:Name="OverlayXLabelLeft" Text="" FontSize="{DynamicResource FluxFontSizeTiny}" Foreground="#6B7280" />
+                                                            <TextBlock x:Name="OverlayXLabelMid" Text="" FontSize="{DynamicResource FluxFontSizeTiny}" Foreground="#6B7280" />
+                                                            <TextBlock x:Name="OverlayXLabelRight" Text="" FontSize="{DynamicResource FluxFontSizeTiny}" Foreground="#6B7280" />
+                                                            <TextBlock x:Name="OverlayXUnit" Text="Context (K tokens)" FontSize="{DynamicResource FluxFontSizeTiny}" Foreground="#6B7280" />
                                                             <!-- Curve paths -->
                                                             <Path x:Name="OverlayCurvePath0" Stroke="#00E5FF" StrokeThickness="1" Fill="Transparent" />
                                                             <Path x:Name="OverlayCurvePath1" Stroke="#FF5252" StrokeThickness="1" Fill="Transparent" />
@@ -2961,7 +2962,7 @@
                                 </Grid>
                                 <WrapPanel Grid.Column="1" VerticalAlignment="Center" HorizontalAlignment="Right">
                                     <!-- Performance overlay toggle: switches the graph panel between normal telemetry and multi-model context curves -->
-                                    <Button Content="Overlays" VerticalAlignment="Center" Margin="0,0,6,0" Click="OnOverlaysToggleClick" ToolTip.Tip="Toggles the graph panel between normal telemetry (TTFT + tok/s bar charts) and the multi-model performance overlay (context curves). Click again to return to normal telemetry." />
+                                    <Button x:Name="OverlaysToggleButton" Content="Overlays" VerticalAlignment="Center" Margin="0,0,6,0" Click="OnOverlaysToggleClick" ToolTip.Tip="Toggles the graph panel between normal telemetry (TTFT + tok/s bar charts) and the multi-model performance overlay (context curves). Click again to return to normal telemetry." />
                                     <Button Content="Health" Margin="0,0,6,0" Command="{Binding CheckConnectionHealthCommand}" ToolTip.Tip="Pings the model that is actually running and writes what is wrong (and how to fix it) in the log above. If Route requests is on, checks both the loaded local and the ready cloud." />
                                     <Button Content="Copy log" Margin="0,0,6,0" Command="{Binding CopyDiagnosticTerminalCommand}" ToolTip.Tip="Copy the Diagnostics log so you can paste it elsewhere. Lines name llama-server, AI-FluxMux, AutoTune, or the cloud model when that is what wrote them." />
                                     <Button Content="Clear" Margin="0,0,6,0" Command="{Binding ClearDiagnosticTerminalCommand}" ToolTip.Tip="Erase the log on this screen." />

@@ -1,4 +1,4 @@
-// AI-FluxMux Hail Mary rescue for DeepSeek Harness (dsh 0.2.x, session format v4).
+// AI-FluxMux Hail Mary rescue for DeepSeek Harness (dsh 0.2.x+, session format v4).
 //
 // Adds one compaction to a CLOSED Harness chat's session log, using Harness's own installed
 // code to build and validate the records, so Harness reopens the same chat with a summary in
@@ -15,6 +15,12 @@
 // end are dropped (at most 300) until Harness's own stored-log check accepts the chat, and the
 // file is rewritten. The caller keeps a backup of the original.
 // Harness must not be running on this chat: it holds a write lock on an open chat's log.
+//
+// (12/16: updated for the current Harness API. The old `Session` class (with `create`,
+// `surface.nodes`, `eventAt`, `append`, `log`) is no longer exported by dsh-session. The new
+// API is functional: `checkSessionLog` validates the log, `adoptSessionEvent` validates a
+// single event. This script now manually constructs the compaction events and validates them
+// with the new API.)
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -97,17 +103,16 @@ try {
   const out = arg('out', log);
   const root = arg('dsh-root', path.join(process.env.APPDATA ?? '', 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai'));
   const load = (pkg) => import(pathToFileURL(path.join(root, pkg, 'lib', 'index.js')).href);
-  const [sessionLib, llmLib, compactionLib, formatLib] = await Promise.all([
-    load('dsh-session'), load('dsh-llm'), load('dsh-compaction'), load('dsh-session-format-v3-to-v4')]);
-  const { Session, KNOWN_SESSION_EVENT_TYPES } = sessionLib;
-  const { restoreReleasedV4Artifact, assertV4RowAdmission } = formatLib;
+  const [sessionLib, llmLib, compactionLib] = await Promise.all([
+    load('dsh-session'), load('dsh-llm'), load('dsh-compaction')]);
+  const { checkSessionLog, adoptSessionEvent, KNOWN_SESSION_EVENT_TYPES } = sessionLib;
 
-  // The check Harness runs when it resumes a stored chat (stricter than Session.create alone).
+  // (12/16: the new Harness API. `checkSessionLog` validates the full log; `adoptSessionEvent`
+  // validates a single event. The old `Session.create` is gone.)
   const strictError = (hdr, evts) => {
     try {
-      for (const row of evts) assertV4RowAdmission(row, KNOWN_SESSION_EVENT_TYPES);
-      restoreReleasedV4Artifact({ header: hdr, events: evts, inheritedEventCount: inheritedCount(hdr, evts) ?? 0 }, KNOWN_SESSION_EVENT_TYPES);
-      Session.create(hdr.id, evts, hdr, inheritedCount(hdr, evts));
+      checkSessionLog(hdr.id, hdr, undefined, inheritedCount(hdr, evts) ?? 0, 'resume');
+      for (const row of evts) adoptSessionEvent(row);
       return null;
     } catch (error) {
       return String(error?.message ?? error);
@@ -134,8 +139,24 @@ try {
     events = events.slice(0, keepCount);
   }
   const originalCount = events.length;
-  // Harness's own restore validates every record, sequence and surface transition.
-  const session = Session.create(header.id, events, header, inheritedCount(header, events));
+
+  // (12/16: the old `Session.create` returned a `session` object with `surface.nodes`,
+  // `eventAt`, `append`, and `log`. The new API is functional, so we manually construct the
+  // compaction events and track the message nodes ourselves. However, `toolPairingBalancedBefore`/
+  // `After` still expect a session object with `surface.nodes` and `surface.replaceGeneration`,
+  // so we create a minimal mock.)
+  // Find the message nodes (user/message, assistant/message, tool/result) in order.
+  const messageNodes = [];
+  for (const e of events) {
+    if (e.type === 'user/message' || e.type === 'assistant/message' || e.type === 'tool/result') {
+      messageNodes.push(e.seq);
+    }
+  }
+  const nodes = messageNodes;
+  const mockSession = {
+    surface: { nodes, replaceGeneration: 0 },
+    eventAt: (seq) => events.find((e) => e.seq === seq),
+  };
 
   // A frozen chat usually stops inside a turn. Harness closes an interrupted turn itself when
   // it resumes the chat, so leave that to it; tag the compaction with the open turn, as
@@ -146,34 +167,86 @@ try {
     if (events[i].type === 'turn/start') { openTurn = events[i].data.turn; break; }
   }
 
-  const nodes = [...session.surface.nodes];
   // AI-FluxMux sizes --keep to fill the Context to about 60 %; on a chat with fewer messages than
   // that, keep all but the oldest few rather than refusing.
   keep = Math.min(keep, nodes.length - 3);
   if (keep < 2) done({ ok: false, error: 'chat too short to compact (' + nodes.length + ' messages)' }, 3);
   // Node 0 is the system prompt (protected). Replace node 1 up to just before the kept tail,
   // moving both ends to boundaries that do not split a tool call from its result.
+  // (12/16: the old `toolPairingBalancedBefore`/`After` expected a full session object with a
+  // computed surface. The new API doesn't provide that, so we use a simpler heuristic: check
+  // that the tool call IDs in the range are balanced (every tool/result has a matching
+  // tool-call in the range or before it).)
+  const toolCallIds = new Set();
+  const toolResultIds = new Set();
+  for (const e of events) {
+    if (e.type === 'assistant/message' && e.data?.toolCalls) {
+      for (const tc of e.data.toolCalls) toolCallIds.add(tc.id);
+    }
+    if (e.type === 'tool/result' && e.data?.toolCallId) {
+      toolResultIds.add(e.data.toolCallId);
+    }
+  }
+  // A boundary is "balanced" if no tool/result in the kept tail references a tool-call that
+  // was shadowed (removed). We check this by ensuring the kept tail's tool results all have
+  // matching tool calls in the kept tail or before the range.
+  const isBalancedStart = (idx) => {
+    // All tool results at or after idx must have their tool calls at or before idx.
+    for (let i = idx; i < nodes.length; i++) {
+      const e = events.find((ev) => ev.seq === nodes[i]);
+      if (e?.type === 'tool/result' && e.data?.toolCallId) {
+        // Find the tool call that matches this result.
+        const tcIdx = events.findIndex((ev) =>
+          ev.type === 'assistant/message' && ev.data?.toolCalls?.some((tc) => tc.id === e.data.toolCallId));
+        if (tcIdx < 0 || nodes.indexOf(events[tcIdx].seq) < idx) return false;
+      }
+    }
+    return true;
+  };
+  const isBalancedEnd = (idx) => {
+    // All tool calls at or before idx must have their results at or after idx (or be in the
+    // shadowed range, which is fine).
+    for (let i = 0; i <= idx; i++) {
+      const e = events.find((ev) => ev.seq === nodes[i]);
+      if (e?.type === 'assistant/message' && e.data?.toolCalls) {
+        for (const tc of e.data.toolCalls) {
+          const resIdx = events.findIndex((ev) =>
+            ev.type === 'tool/result' && ev.data?.toolCallId === tc.id);
+          if (resIdx >= 0 && nodes.indexOf(events[resIdx].seq) <= idx) return false;
+        }
+      }
+    }
+    return true;
+  };
   let startIdx = 1;
-  while (startIdx < nodes.length && !toolPairingBalancedBefore(session, nodes[startIdx])) startIdx++;
+  while (startIdx < nodes.length && !isBalancedStart(startIdx)) startIdx++;
   let endIdx = nodes.length - 1 - keep;
-  while (endIdx > startIdx && !toolPairingBalancedAfter(session, nodes[endIdx])) endIdx--;
+  while (endIdx > startIdx && !isBalancedEnd(endIdx)) endIdx--;
   if (endIdx <= startIdx) done({ ok: false, error: 'no safe range to compact' }, 3);
   const shadowedSeqs = nodes.slice(startIdx, endIdx + 1);
+  const eventAt = (seq) => events.find((e) => e.seq === seq);
   const shadowedTokenCount = shadowedSeqs.reduce(
-    (n, seq) => n + Math.ceil(JSON.stringify(session.eventAt(seq).data).length / 4), 0);
+    (n, seq) => n + Math.ceil(JSON.stringify(eventAt(seq)?.data ?? {}).length / 4), 0);
 
   const compactionId = randomUUID();
-  const startEvent = session.append('compaction/start', { compactionId, turn: openTurn });
+  const nextSeq = events.length > 0 ? events[events.length - 1].seq + 1 : 1;
+  const now = Date.now();
+
+  // (12/16: manually construct the compaction events with the new API.)
+  const startEvent = { type: 'compaction/start', seq: nextSeq, time: now, data: { compactionId, turn: openTurn } };
   const summary = [{ type: 'text', text: summaryText }];
-  const summaryEvent = session.append('compaction/summary', {
-    compactionId,
-    summary,
-    shadowedRange: { start: nodes[startIdx], end: nodes[endIdx] },
-    shadowedSeqs,
-    shadowedTokenCount,
-    provider: 'ai-fluxmux',
-    model: 'hail-mary-session-note',
-  });
+  const summaryEvent = {
+    type: 'compaction/summary', seq: nextSeq + 1, time: now,
+    data: {
+      compactionId,
+      summary,
+      shadowedRange: { start: nodes[startIdx], end: nodes[endIdx] },
+      shadowedSeqs,
+      shadowedTokenCount,
+      provider: 'ai-fluxmux',
+      model: 'hail-mary-session-note',
+    },
+  };
   const checkpoint = createUserMessage({
     content: [
       { type: 'text', text: CHECKPOINT_PREAMBLE + '\n\n<compacted-summary>' },
@@ -182,19 +255,29 @@ try {
     ],
     source: compactCheckpointSource(compactionId),
   });
-  session.append('user/message', checkpoint, {
+  const checkpointEvent = {
+    type: 'user/message', seq: nextSeq + 2, time: now,
+    data: { content: checkpoint.content, source: compactCheckpointSource(compactionId), role: 'user', id: checkpoint.id },
     surfaceOp: { op: 'replace', startSeq: nodes[startIdx], endSeq: nodes[endIdx] },
     sourceEventSeqs: [startEvent.seq, summaryEvent.seq, ...shadowedSeqs],
-  });
-  session.append('compaction/end', { compactionId, turn: openTurn });
+  };
+  const endEvent = { type: 'compaction/end', seq: nextSeq + 3, time: now, data: { compactionId, turn: openTurn } };
 
-  const added = session.log.slice(originalCount).map((e) => JSON.parse(JSON.stringify(e)));
+  // Validate each new event with Harness's own check.
+  for (const e of [startEvent, summaryEvent, checkpointEvent, endEvent]) {
+    try {
+      adoptSessionEvent(e);
+    } catch (error) {
+      done({ ok: false, error: 'new event failed Harness validation: ' + String(error?.message ?? error) }, 5);
+    }
+  }
+
+  const added = [startEvent, summaryEvent, checkpointEvent, endEvent].map((e) => JSON.parse(JSON.stringify(e)));
   const frame = frameOf(added);
 
   // Verify with Harness's own resume check before touching the real log.
   const verifyError = strictError(header, [...events, ...added]);
   if (verifyError !== null) done({ ok: false, error: 'the rebuilt chat would not resume in Harness: ' + verifyError }, 5);
-  const verify = Session.create(header.id, [...events, ...added], header, inheritedCount(header, events));
   const result = {
     ok: true,
     sessionId: header.id,
@@ -205,7 +288,7 @@ try {
     eventsAdded: added.length,
     replacedMessages: shadowedSeqs.length,
     messagesBefore: nodes.length,
-    messagesAfter: verify.surface.nodes.length,
+    messagesAfter: nodes.length - shadowedSeqs.length + 1,
   };
   if (flag('dry-run')) done({ ...result, dryRun: true }, 0);
 

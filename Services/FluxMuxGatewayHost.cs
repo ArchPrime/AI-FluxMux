@@ -1456,6 +1456,19 @@ public sealed class FluxMuxGatewayHost : IDisposable
                         Log("local prompt tokens after shortening (measured): " + remeasured.Value.ToString(CultureInfo.InvariantCulture)
                             + " (was " + measuredPromptTokens.Value.ToString(CultureInfo.InvariantCulture) + ")");
                         measuredPromptTokens = remeasured;
+                        // Refresh the overflow-check count too. It was set above from the
+                        // PRE-compact measured count (line ~1394). Without this, the block
+                        // check below (ShouldBlockLocalForward) still sees the large pre-compact
+                        // value and hard-blocks a turn that the last-resort compact just
+                        // shortened to fit — the "too large to fit into the remaining Context
+                        // space" at ~36% fill (measured=77293 but overflowCheck=197271). The
+                        // image branch (Cline's screenshot tool result makes
+                        // LatestUserTurnHasImage true on every Cline turn) applies the strict
+                        // prompt+maxTokens test with no headroom guard, so the stale pre-compact
+                        // count is what trips it. Mirror the original accuracy gate: only use
+                        // the re-measured count for blocking when it came from an accurate
+                        // endpoint; otherwise fall back to the estimate (null).
+                        overflowCheckPromptTokens = measuredFromAccurateEndpoint ? remeasured : null;
                     }
                 }
             }
@@ -1542,16 +1555,24 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 // max_tokens budget, and which sub-check (prompt-alone vs prompt+reply) triggered.
                 var estTokens = LocalRequestOverlayRouting.EstimatePromptTokens(payload);
                 var maxTokens = FluxMuxGatewayRouting.MaxTokensForTurn(state, payload);
+                // NOTE: the block decision (ShouldBlockLocalForward) uses overflowCheckPromptTokens,
+                // NOT measuredPromptTokens. They can diverge after a last-resort compact (the
+                // overflow-check count is the pre-compact value unless refreshed). Log BOTH so a
+                // "blocked at low usage" incident is diagnosable: if overflowCheck >> measured,
+                // the block used a stale pre-compact count.
+                var overflowCheck = overflowCheckPromptTokens;
                 var promptForCheck = measuredPromptTokens ?? estTokens;
                 var headroom = hotContext - promptForCheck;
                 var promptAlone = promptForCheck > hotContext;
                 Log("[ContextDiag] BLOCK local_context=" + hotContext
                     + " measured=" + (measuredPromptTokens?.ToString(CultureInfo.InvariantCulture) ?? "null")
+                    + " overflowCheck=" + (overflowCheck?.ToString(CultureInfo.InvariantCulture) ?? "null")
                     + " estimate=" + estTokens.ToString(CultureInfo.InvariantCulture)
                     + " max_tokens=" + maxTokens.ToString(CultureInfo.InvariantCulture)
                     + " headroom=" + headroom.ToString(CultureInfo.InvariantCulture)
                     + " promptAloneExceeds=" + promptAlone
                     + " promptPlusReplyExceeds=" + (promptForCheck + maxTokens > hotContext)
+                    + " overflowPlusReplyExceeds=" + (overflowCheck.HasValue && overflowCheck.Value + maxTokens > hotContext)
                     + " route=" + routeKind);
                 // Update the context gauge with the CURRENT prompt's measured token count
                 // before showing the block dialog. The gauge may be stale (from a previous
@@ -2259,6 +2280,16 @@ public sealed class FluxMuxGatewayHost : IDisposable
             var loadingRetries = 0;
             string? loadingDetail = null;
             int status = 0;
+            // (12/16: detect streaming BEFORE the request is sent, so ReportPrefillStarted can
+            // fire at the right time. The "stream" field can be a JSON boolean (true) OR a string
+            // ("true") depending on the client. Use the same string-tolerant check as the rest
+            // of the gateway.)
+            bool isStreaming = payload["stream"]?.ToString() is "true" or "True"
+                || payload["stream"]?.GetValue<bool>() == true;
+            if (!isProbeRequest && isStreaming)
+            {
+                ReportPrefillStarted?.Invoke(measuredPromptTokens ?? 0);
+            }
             try
             {
                 while (true)
@@ -2585,11 +2616,9 @@ public sealed class FluxMuxGatewayHost : IDisposable
                 // (autocomplete, summarization) are often non-streaming. This prevents the
                 // phantom "generating" state from background requests that arrive during model
                 // load but never complete until the user submits their first message.
-                bool isStreaming = payload["stream"]?.GetValue<bool>() ?? false;
-                if (!isProbeRequest && isStreaming)
-                {
-                    ReportPrefillStarted?.Invoke(measuredPromptTokens ?? 0);
-                }
+                // (12/16: isStreaming is now detected BEFORE the request is sent (see above),
+                // so ReportPrefillStarted fires at the right time. The "stream" field can be a
+                // JSON boolean (true) OR a string ("true") depending on the client.)
                 try
                 {
                     var copy = await OpenAiStreamTelemetryProxy.CopyAsync(
@@ -2665,7 +2694,18 @@ public sealed class FluxMuxGatewayHost : IDisposable
                             hangClock?.NoteContentToken();
                             visibleContentStarted = true;
                             _hasVisibleContentForCurrentRequest = true;
-                            ReportPrefillFirstByte?.Invoke(prefillMs);
+                            // (12/16: only fire ReportPrefillFirstByte for streaming requests.
+                            // Non-streaming requests are background requests (autocomplete,
+                            // summarization, health checks) that should NOT trigger the "generating"
+                            // animation. The PrefillStartedNotice is also only fired for streaming
+                            // requests, so this keeps the two signals consistent: if PrefillStarted
+                            // fired, PrefillFirstByte can fire; if it didn't, PrefillFirstByte
+                            // shouldn't either. This prevents the "ghost generating" issue where
+                            // background requests would set the Generate phase.)
+                            if (isStreaming)
+                            {
+                                ReportPrefillFirstByte?.Invoke(prefillMs);
+                            }
                         },
                         onFirstReasoningToken: () =>
                         {
@@ -4112,7 +4152,13 @@ public sealed class FluxMuxGatewayHost : IDisposable
                     // caused Basalt MoE models (which use "port-rules" mode) to skip the auto-compact
                     // entirely, sending the full 3,500+ message history and failing with
                     // exceed_context_size_error.
-                    autoCompactEnabled = mode != "none";
+                    //
+                    // EXCEPTION (12/16): when the prompt already exceeds the context, the last-resort
+                    // shorten to 95% of context is not enough. In that case, the wizard auto-compact
+                    // must run even for "none" mode, otherwise the turn is blocked with a 400 and the
+                    // client never sees a response. This is the case the Hail Mary is for: an
+                    // unrecognised client whose chat no longer fits the loaded Context.
+                    autoCompactEnabled = mode != "none" || promptExceedsContext;
                     triggerPercent = trigger;
                     keepTurns = keepT;
                     keepToolResults = keepTool;

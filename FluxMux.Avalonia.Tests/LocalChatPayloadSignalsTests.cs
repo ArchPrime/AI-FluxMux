@@ -335,6 +335,9 @@ public sealed class LocalChatPayloadSignalsTests
         }
 
         var payload = new JsonObject { ["messages"] = messages };
+        // (12/8: MaxForwardedImages is now 1, and the PictureDropNote is no longer injected.)
+        // With 5 images (run0-run4) and maxImages=1: run4 is pinned (last user turn), run3 is kept
+        // (the one allowed from older turns), run0-run2 are dropped.
         Assert.Equal(3, LocalChatPayloadSignals.KeepMostRecentImages(payload));
         Assert.True(LocalChatPayloadSignals.LatestUserTurnHasImage(payload));
         var json = payload.ToJsonString();
@@ -344,7 +347,7 @@ public sealed class LocalChatPayloadSignalsTests
         Assert.DoesNotContain("data:image/png;base64,run1", json);
         Assert.DoesNotContain("data:image/png;base64,run0", json);
         Assert.Contains("run 0", json);
-        Assert.Contains(LocalChatPayloadSignals.PictureDropNote, json);
+        Assert.DoesNotContain(LocalChatPayloadSignals.PictureDropNote, json);
         Assert.DoesNotContain("Do not interrogate", json, StringComparison.Ordinal);
         Assert.DoesNotContain("new Cline task", json, StringComparison.Ordinal);
     }
@@ -387,6 +390,8 @@ public sealed class LocalChatPayloadSignalsTests
         var payload = new JsonObject { ["messages"] = messages };
         Assert.True(LocalChatPayloadSignals.PayloadHasImage(payload));
         Assert.True(LocalChatPayloadSignals.LatestUserTurnHasImage(payload));
+        // (12/8: MaxForwardedImages is now 1, and the PictureDropNote is no longer injected.)
+        // With 5 tool screenshots (shot0-shot4) and maxImages=1: shot4 is kept, shot0-shot3 are dropped.
         Assert.Equal(4, LocalChatPayloadSignals.KeepMostRecentImages(payload));
         var json = payload.ToJsonString();
         Assert.Contains("shot4", json);
@@ -396,8 +401,7 @@ public sealed class LocalChatPayloadSignalsTests
         Assert.DoesNotContain("\"data\":\"shot0\"", json);
         Assert.Contains("shot 0", json);
         Assert.Contains(LocalChatPayloadSignals.PictureOmittedMark, json);
-        Assert.Contains(LocalChatPayloadSignals.PictureDropNote, json);
-        Assert.Contains("Attach the picture", json);
+        Assert.DoesNotContain(LocalChatPayloadSignals.PictureDropNote, json);
         Assert.DoesNotContain("Do not interrogate", json, StringComparison.Ordinal);
     }
 
@@ -499,6 +503,9 @@ public sealed class LocalChatPayloadSignalsTests
         });
 
         var payload = new JsonObject { ["messages"] = messages };
+        // (12/8: MaxForwardedImages is now 1, and the PictureDropNote is no longer injected.)
+        // With 5 old tool images (old0-old4) + 1 user-attached (supplied) and maxImages=1:
+        // supplied is pinned (last user turn), old4 is kept, old0-old3 are dropped.
         Assert.Equal(4, LocalChatPayloadSignals.KeepMostRecentImages(payload));
         var json = payload.ToJsonString();
         Assert.Contains("supplied", json);
@@ -507,8 +514,7 @@ public sealed class LocalChatPayloadSignalsTests
         Assert.DoesNotContain("\"data\":\"old2\"", json);
         Assert.DoesNotContain("\"data\":\"old1\"", json);
         Assert.DoesNotContain("\"data\":\"old0\"", json);
-        Assert.Contains(LocalChatPayloadSignals.PictureDropNote, json);
-        Assert.Contains("This Client-app chat can continue", json);
+        Assert.DoesNotContain(LocalChatPayloadSignals.PictureDropNote, json);
     }
 
     [Fact]

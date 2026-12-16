@@ -363,10 +363,15 @@ public static class BasaltUpdateCheck
         var latestParsed = Version.TryParse(latestVersion, out var lv) ? lv : null;
         if (installedVersion is not null && latestParsed is not null && latestParsed <= installedVersion)
         {
+            // (12/17 fix: include the DownloadUrl even when up to date, so a forced
+            // re-download (--force) can work. Previously the URL was only set in the
+            // "newer available" branch, which meant --force would fail with
+            // "No download URL available" when the installation was already current.)
             return new BasaltUpdateResult
             {
                 InstalledVersion = installedLabel,
                 LatestVersion = latestVersion,
+                DownloadUrl = downloadUrl,
                 ReleaseUrl = releaseUrl,
                 StatusText = "Basalt is up to date (" + installedLabel + ")."
             };

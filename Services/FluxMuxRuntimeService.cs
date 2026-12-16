@@ -1137,6 +1137,44 @@ public sealed class FluxMuxRuntimeService
 		{
 		}
 
+		// (12/16 fix: detect a dead local process and downgrade the state from "ready" to
+		// "failed." After a failed launch, the state file may still say local_phase="ready"
+		// and the port may still be open (stale socket), so the gateway would forward
+		// requests to a dead port and hang. By checking the process handle here, we can
+		// catch this case early and return a 503 with a clear message instead of hanging.)
+		try
+		{
+			string? localPhase = state["local_phase"]?.ToString();
+			if (localPhase == "ready" && _localServerProcess != null)
+			{
+				bool processAlive;
+				try
+				{
+					processAlive = !_localServerProcess.HasExited;
+				}
+				catch
+				{
+					// Stale process handle: the process has exited and the handle has been
+					// released. Treat it as dead.
+					processAlive = false;
+				}
+
+				if (!processAlive)
+				{
+					state["local_phase"] = "failed";
+					state["local_error"] = "The local model process exited unexpectedly. "
+						+ "The gateway detected a stale 'ready' state and downgraded it to 'failed'. "
+						+ "Relaunch the model to recover.";
+					GatewayLogLine?.Invoke("[EnrichProxyRuntimeState] local_phase downgraded from 'ready' to 'failed': "
+						+ "local process is no longer alive.");
+				}
+			}
+		}
+		catch (Exception ex)
+		{
+			GatewayLogLine?.Invoke("[EnrichProxyRuntimeState] failed to check local process liveness: " + ex.Message);
+		}
+
 		return state;
 	}
 

@@ -112,9 +112,17 @@ public sealed class LearnedComputeBufferTests
     [Fact]
     public void With_Speed_first_the_micro_batch_is_kept_and_Context_lowered()
     {
+        // (12/15: the micro-batch is now ALWAYS halved first (down to SmallestFitUbatch=64),
+        // regardless of priority order. Context reduction is far more impactful on the user's
+        // experience than micro-batch reduction. So with Speed first, the micro-batch is still
+        // halved to 64, and then Context is lowered to fit.)
         var (ctx, ub, _) = LocalPrioritySettingsCalculator.FitToLearnedCompute(InklingOn32Gb(198.6), "668672", "512", "1024", "q8_0", contextOutranksSpeed: false);
-        Assert.Equal("512", ub);
-        Assert.InRange(int.Parse(ctx), 80_000, 110_000);
+        Assert.Equal(LocalPrioritySettingsCalculator.SmallestFitUbatch.ToString(), ub);
+        // KV plus compute must fit 92 % of the 12 GB budget.
+        var c = int.Parse(ctx);
+        var u = int.Parse(ub);
+        Assert.True(c * (16384 + 198.6 * u) <= 12.0 * 1073741824 * 0.92);
+        Assert.InRange(c, 300_000, 450_000);
     }
 
     [Fact]

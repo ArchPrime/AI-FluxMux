@@ -57,7 +57,7 @@ public sealed class HandoverBriefQualityTests
         };
         for (var i = 0; i < 30; i++)
         {
-            m.Add(User("redeployed " + i));
+            m.Add(User("redeployed the router module " + i + " and checked the logs"));
             m.Add(Assistant("Looking at module " + i + " of the router."));
         }
 

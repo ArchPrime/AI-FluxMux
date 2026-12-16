@@ -69,7 +69,7 @@ public sealed class LocalPrioritySettingsCalculatorTests
         var stability = Rank("Stability");
 
         var expectedCtx = speed == 0
-            ? Advice.ContextPriorityLower
+            ? Advice.ContextSafeDefault // (12/15: Speed-first now uses ContextSafeDefault, not ContextPriorityLower)
             : context == 0
                 ? Advice.ContextPriorityFirst
                 : context == 1
@@ -83,8 +83,10 @@ public sealed class LocalPrioritySettingsCalculatorTests
         Assert.Equal(expectedGpu, settings["LocalGpuOffloadMode"]);
         Assert.Equal(expectedGpu == "GPU only" ? "999" : "Auto", settings["GpuLayers"]);
 
-        Assert.Equal("q8_0", settings["LocalKvCacheTypeK"]);
-        Assert.Equal("q8_0", settings["LocalKvCacheTypeV"]);
+        // (12/15: when Fidelity is the top priority, the KV cache is f16 (best quality); otherwise q8_0.)
+        var expectedKv = fidelity == 0 ? "f16" : "q8_0";
+        Assert.Equal(expectedKv, settings["LocalKvCacheTypeK"]);
+        Assert.Equal(expectedKv, settings["LocalKvCacheTypeV"]);
         Assert.False(LocalPrioritySettingsCalculator.IsBelowMinimumKvCacheType(settings["LocalKvCacheTypeK"]));
         // No recommendation in this advice: 0.3, or 60 % of it (0.2) with Fidelity or Stability first; Speed does not change it.
         Assert.Equal(fidelity == 0 || stability == 0 ? "0.2" : "0.3", settings["LocalTemperature"]);
@@ -191,7 +193,8 @@ public sealed class LocalPrioritySettingsCalculatorTests
             "1344",
             "8",
             "8");
-        Assert.Equal(Advice.ContextPriorityLower.ToString(), settings["OverrideContext"]);
+        // (12/15: Speed-first now uses ContextSafeDefault, not ContextPriorityLower, regardless of context rank.)
+        Assert.Equal(Advice.ContextSafeDefault.ToString(), settings["OverrideContext"]);
     }
 
     [Fact]
@@ -569,8 +572,9 @@ public sealed class LocalPrioritySettingsCalculatorTests
             threadsBatch: "8",
             extendContextIntoRam: true);
 
-        // Context is rank 2 (third of six), so it uses the lower window (capped at native) and no YaRN.
-        Assert.Equal("16384", settings["OverrideContext"]);
+        // Context is rank 2 (third of six), but Speed is first. (12/15: Speed-first now uses
+        // ContextSafeDefault, not ContextPriorityLower, regardless of context rank.)
+        Assert.Equal("32768", settings["OverrideContext"]);
         Assert.Equal("Auto", settings["LocalRopeScaling"]);
         Assert.Equal("Auto", settings["LocalRopeScale"]);
     }

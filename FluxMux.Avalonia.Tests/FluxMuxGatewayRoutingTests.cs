@@ -372,7 +372,7 @@ public sealed class FluxMuxGatewayRoutingTests
         // (ShouldBlockLocalForward, blockOnEstimate: false) does NOT hard-block on
         // the estimate — a genuine overflow is caught by llama-server's real
         // exceed_context_size_error instead.
-        var filling = ChatPayloadWithToolHistory(new string('n', 500000));
+        var filling = ChatPayloadWithToolHistory(Text(500000));
         Assert.True(FluxMuxGatewayRouting.PromptFillsLocalContext(state, filling));
         var fillingRoute = FluxMuxGatewayRouting.DecideRoute(state, filling);
         Assert.Equal(FluxMuxGatewayRouting.CloudConsent, fillingRoute.Kind);
@@ -399,7 +399,7 @@ public sealed class FluxMuxGatewayRoutingTests
         // 3500 < 4096 (fits). The 2-char estimate no longer blocks, so this
         // half-full dense-tokenizer prompt stays local (compact will shorten
         // history) rather than prompting for cloud.
-        var payload = ChatPayload(new string('n', 14000));
+        var payload = ChatPayload(Text(14000));
 
         Assert.True(FluxMuxGatewayRouting.PromptFillsLocalContextForCompact(state, payload));
         Assert.False(FluxMuxGatewayRouting.PromptFillsLocalContext(state, payload));
@@ -422,7 +422,7 @@ public sealed class FluxMuxGatewayRoutingTests
     public void Filling_400_after_a_cloud_reply_names_the_cloud_not_the_local()
     {
         var state = HarnessDualReadyState();
-        var payload = ChatPayload(new string('n', 14000));
+        var payload = ChatPayload(Text(14000));
         var filling = FluxMuxGatewayRouting.FormatFillingBlockedMessage(
             state,
             payload,
@@ -614,7 +614,7 @@ public sealed class FluxMuxGatewayRoutingTests
         // 3500 < 4096 (fits). The 2-char estimate no longer blocks, so a
         // half-full dense-tokenizer prompt is not blocked even without an
         // explicit stay-local choice.
-        var payload = ChatPayload(new string('n', 14000));
+        var payload = ChatPayload(Text(14000));
 
         Assert.True(FluxMuxGatewayRouting.PromptFillsLocalContextForCompact(state, payload));
         Assert.False(FluxMuxGatewayRouting.PromptFillsLocalContext(state, payload));
@@ -648,7 +648,7 @@ public sealed class FluxMuxGatewayRoutingTests
         {
             new JsonObject { ["variant"] = "vision", ["max_tokens"] = 16384 }
         };
-        var payload = ChatPayload(new string('n', 190000));
+        var payload = ChatPayload(Text(190000));
         payload["max_tokens"] = 16384;
 
         Assert.False(FluxMuxGatewayRouting.PromptFillsLocalContext(state, payload));
@@ -675,7 +675,7 @@ public sealed class FluxMuxGatewayRoutingTests
         // estimate to offer a cloud hop. The *blocking* path (ShouldBlockLocalForward,
         // blockOnEstimate: false) does NOT hard-block on the estimate — a genuine overflow
         // is caught by llama-server's real exceed_context_size_error instead.
-        var payload = ChatPayload(new string('n', 500000));
+        var payload = ChatPayload(Text(500000));
 
         // Routing path: the estimate still triggers the filling classification.
         Assert.True(FluxMuxGatewayRouting.PromptFillsLocalContext(state, payload));
@@ -711,7 +711,7 @@ public sealed class FluxMuxGatewayRoutingTests
         };
         // ~600k raw chars: 2-chars estimate = 300k > 262144, but 4-chars
         // estimate = 150k, and 150k + 32768 = 182768 < 262144 (fits).
-        var payload = ChatPayload(new string('n', 600000));
+        var payload = ChatPayload(Text(600000));
         payload["max_tokens"] = 32768;
 
         Assert.False(FluxMuxGatewayRouting.PromptFillsLocalContext(state, payload));
@@ -738,7 +738,7 @@ public sealed class FluxMuxGatewayRoutingTests
         };
         // ~120k raw chars: 4-char estimate = 30k (~11% of 262144). 30k + 32768 = 62768,
         // far under the window, but the over-counting estimate must not block it.
-        var payload = ChatPayload(new string('n', 120000));
+        var payload = ChatPayload(Text(120000));
         payload["max_tokens"] = 32768;
 
         Assert.False(FluxMuxGatewayRouting.PromptFillsLocalContext(state, payload));
@@ -763,7 +763,7 @@ public sealed class FluxMuxGatewayRoutingTests
             new JsonObject { ["variant"] = "vision", ["max_tokens"] = 16384 }
         };
         // 500000 chars: 4-char estimate = 125000 (> 70% of 131072), +16384 = 141384 > 131072.
-        var payload = ChatPayload(new string('n', 500000));
+        var payload = ChatPayload(Text(500000));
         payload["max_tokens"] = 16384;
 
         // Routing path: the estimate still triggers the filling classification.
@@ -794,7 +794,7 @@ public sealed class FluxMuxGatewayRoutingTests
             new JsonObject { ["variant"] = "vision", ["max_tokens"] = 16384 }
         };
         // 500000 chars: 4-char estimate = 125000 (near the window, would block on estimate).
-        var payload = ChatPayload(new string('n', 500000));
+        var payload = ChatPayload(Text(500000));
         payload["max_tokens"] = 16384;
 
         // Routing path: the estimate still triggers the filling classification.
@@ -824,7 +824,7 @@ public sealed class FluxMuxGatewayRoutingTests
         {
             new JsonObject { ["variant"] = "vision", ["max_tokens"] = 16384 }
         };
-        var payload = ChatPayload(new string('n', 10000));
+        var payload = ChatPayload(Text(10000));
         payload["max_tokens"] = 16384;
 
         // Estimate (2500 tokens) is tiny, but the real count (120k) + reply budget (16384)
@@ -920,7 +920,7 @@ public sealed class FluxMuxGatewayRoutingTests
         };
         // 500000 chars: 4-char estimate = 125000, +16384 = 141384 > 131072. On the estimate
         // path this would have blocked before the fix. It must NOT block now.
-        var payload = ChatPayload(new string('n', 500000));
+        var payload = ChatPayload(Text(500000));
         payload["max_tokens"] = 16384;
 
         // Routing path: the estimate still triggers the filling classification.
@@ -949,7 +949,7 @@ public sealed class FluxMuxGatewayRoutingTests
         // 14000 chars: 2-char est = 7000 > 4096 (trips compact), 4-char est =
         // 3500 < 4096 (fits). The 2-char estimate no longer blocks, so this
         // half-full dense-tokenizer prompt is not blocked.
-        var payload = ChatPayload(new string('n', 14000));
+        var payload = ChatPayload(Text(14000));
 
         var route = FluxMuxGatewayRouting.DecideRoute(state, payload);
         Assert.Equal(FluxMuxGatewayRouting.Local, route.Kind);
@@ -1106,7 +1106,7 @@ public sealed class FluxMuxGatewayRoutingTests
         // 3500 < 4096 (fits). The 2-char estimate is a compact trigger, not a
         // blocking condition, so a half-full dense-tokenizer prompt must not
         // be routed to cloud on its own.
-        var payload = ChatPayload(new string('n', 14000));
+        var payload = ChatPayload(Text(14000));
 
         // Diagnostic: check what the function actually sees
         var hotContext = 4096; // We know this from the test setup
@@ -1187,6 +1187,26 @@ public sealed class FluxMuxGatewayRoutingTests
                 new JsonObject { ["role"] = "user", ["content"] = userText }
             }
         };
+
+    /// <summary>
+    /// Produces a plain-text string of exactly <paramref name="length"/> characters that will NOT be
+    /// misclassified as a base64 image blob by <c>LooksLikeImagePayload</c>. The old tests used
+    /// <c>new string('n', N)</c>, which is 100% base64 characters and therefore got counted as a
+    /// single 2048-token image instead of N/4 (or N/2) text tokens — silently breaking every
+    /// "prompt fills the context" assertion. Interleaving spaces keeps the length exact while
+    /// dropping the base64 ratio well under the 95% threshold.
+    /// </summary>
+    private static string Text(int length)
+    {
+        const string unit = "word "; // 5 chars: 4 letters + 1 space (space is not a base64 char)
+        var sb = new System.Text.StringBuilder(length);
+        while (sb.Length + unit.Length <= length)
+        {
+            sb.Append(unit);
+        }
+        sb.Append('n', length - sb.Length); // pad the remainder with letters
+        return sb.ToString();
+    }
 
     private static JsonObject ChatPayloadWithImage(string userText)
         => new()

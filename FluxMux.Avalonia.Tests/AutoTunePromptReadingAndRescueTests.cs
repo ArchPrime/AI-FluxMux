@@ -16,6 +16,23 @@ namespace FluxMux.Avalonia.Tests;
 /// </summary>
 public sealed class AutoTunePromptReadingAndRescueTests
 {
+    // The default priority order MainViewModel uses (Stability first). The scenarios below never
+    // set a context constraint or vary OverrideContext/OverrideKvCacheType in a way that trips the
+    // priority-chain check, so the default order is what the live call site would pass.
+    private static readonly IReadOnlyList<string> DefaultPriorityOrder =
+    [
+        "Stability",
+        "Speed",
+        "Fidelity",
+        "Context length",
+        "Reply length",
+        "Reasoning depth",
+    ];
+
+    private static (Dictionary<string, string> Settings, List<string> Chosen, MainViewModel.TuneTrialResult Baseline, MainViewModel.TuneTrialResult? BestGeneration, MainViewModel.TuneTrialResult? BestPrompt)?
+        Combine(IReadOnlyList<MainViewModel.TuneTrialResult> results)
+        => MainViewModel.CombineTuneResults(results, DefaultPriorityOrder);
+
     private static MainViewModel.TuneTrialResult Result(string label, Kind kind, double gen, double? prompt, params (string Key, string Value)[] changes)
     {
         var settings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -44,7 +61,7 @@ public sealed class AutoTunePromptReadingAndRescueTests
             Result("Draft length 4", Kind.Generation, 145, 3900, ("LocalSpecDraftNMax", "4")),
         };
 
-        var combined = MainViewModel.CombineTuneResults(results)!.Value;
+        var combined = Combine(results)!.Value;
 
         Assert.Equal("3", combined.Settings["LocalSpecDraftNMax"]);
         Assert.Equal("1024", combined.Settings["LocalUbatchSize"]);
@@ -60,7 +77,7 @@ public sealed class AutoTunePromptReadingAndRescueTests
             Result("Micro-batch 1024", Kind.PromptReading, 120, 5577, ("LocalUbatchSize", "1024")), // -11% generation
         };
 
-        var combined = MainViewModel.CombineTuneResults(results)!.Value;
+        var combined = Combine(results)!.Value;
 
         Assert.Equal("256", combined.Settings["LocalUbatchSize"]);
         Assert.Empty(combined.Chosen);
@@ -77,7 +94,7 @@ public sealed class AutoTunePromptReadingAndRescueTests
             Result("Draft length 3", Kind.Generation, 136, 3937, ("LocalSpecDraftNMax", "3")),   // +0.7%
         };
 
-        var combined = MainViewModel.CombineTuneResults(results)!.Value;
+        var combined = Combine(results)!.Value;
 
         Assert.Empty(combined.Chosen);
         Assert.Contains("no trial was clearly faster", MainViewModel.BuildCombinedTuneSummary(combined.Baseline, null, null));
@@ -86,7 +103,7 @@ public sealed class AutoTunePromptReadingAndRescueTests
     [Fact]
     public void No_measured_baseline_returns_null()
     {
-        Assert.Null(MainViewModel.CombineTuneResults([Result("Draft length 3", Kind.Generation, 152, null)]));
+        Assert.Null(Combine([Result("Draft length 3", Kind.Generation, 152, null)]));
     }
 
     [Fact]

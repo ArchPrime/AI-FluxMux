@@ -162,6 +162,11 @@ public sealed class UpdaterForm : Form
         var sidePad = Math.Max(24, (int)Math.Round(uiFont.Height * 0.8f));
         var topPad = Math.Max(16, (int)Math.Round(uiFont.Height * 0.6f));
         var bottomPad = Math.Max(12, (int)Math.Round(uiFont.Height * 0.5f));
+        // (12/16 fix: the form is given a fixed, generous width (see below) so the content
+        // block and the terminal can both use a symmetric side margin without the progress
+        // bar being cropped on the right. The terminal is wrapped in a Panel that honours
+        // this padding (a bare TextBox ignores Padding for its text area), giving it the
+        // same left inset as the title/status/progress block above it.)
         uiFont.Dispose();
 
         _progressBar.Width = contentWidth;
@@ -258,14 +263,24 @@ public sealed class UpdaterForm : Form
         };
 
         // Dock order matters: the bottom button panel and the top content wrapper are docked
-        // first, then the detail box is docked to FILL the remaining middle region. Because it
-        // fills the leftover space, it grows and shrinks with the dialog as the user resizes it.
+        // first, then the terminal panel is docked to FILL the remaining middle region. Because
+        // it fills the leftover space, it grows and shrinks with the dialog as the user resizes it.
+        //
+        // (12/16 fix: the terminal is wrapped in a Panel that carries the side padding. A bare
+        // TextBox ignores its Padding property for the text area, so the text sat flush against
+        // the left edge with no margin. The Panel's Padding gives the terminal the same left
+        // inset as the title/status/progress block above it.)
+        var terminalPanel = new Panel
+        {
+            Dock = DockStyle.Fill,
+            Padding = new Padding(sidePad, 0, sidePad, 0),
+        };
+        _detailBox.Dock = DockStyle.Fill;
+        terminalPanel.Controls.Add(_detailBox);
         Controls.Add(buttonPanel);
         contentWrapper.Controls.Add(content);
         Controls.Add(contentWrapper);
-        _detailBox.Dock = DockStyle.Fill;
-        _detailBox.Padding = new Padding(sidePad, 0, sidePad, 0);
-        Controls.Add(_detailBox);
+        Controls.Add(terminalPanel);
 
         // Let the form size to its content once the controls have measured.
         // Use GrowOnly so the form never shrinks below the width established by
@@ -275,9 +290,18 @@ public sealed class UpdaterForm : Form
         AcceptButton = _actionButton;
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowOnly;
-        // Floor the form width so it is at least as wide as the content area
-        // (progress bar + side padding) even before the first layout pass.
-        MinimumSize = new Size(contentWidth + sidePad * 2 + SystemInformation.FrameBorderSize.Width * 2, 0);
+        // (12/16 fix: give the form a fixed, generous client width so the content block
+        // (progress bar + symmetric side padding) and the terminal both fit with equal left
+        // and right margins. Previously the form's minimum width was derived from
+        // contentWidth + sidePad*2, but the content block's own padding made it wider than
+        // that, so the block was pushed toward the right edge and the progress bar was
+        // cropped. Setting the client width to the content block's full width (plus a small
+        // breathing margin) keeps everything centred. GrowOnly still lets the user widen the
+        // dialog to read long error text; it just never shrinks below this width.)
+        var frameBorder = SystemInformation.FrameBorderSize.Width * 2;
+        var desiredClientWidth = contentWidth + sidePad * 2 + 16;
+        ClientSize = new Size(desiredClientWidth, ClientSize.Height);
+        MinimumSize = new Size(desiredClientWidth + frameBorder, 0);
     }
 
     private void OnActionButtonClick(object? sender, EventArgs e)

@@ -113,6 +113,7 @@
                  an inline FontSize, so a change here (or a later text-size setting) applies
                  everywhere, and no control is tuned to one pixel size. Values are Avalonia's
                  device-independent units, so they already follow Windows display scaling. -->
+            <x:Double x:Key="FluxFontSizeMicro">8</x:Double>
             <x:Double x:Key="FluxFontSizeTiny">9</x:Double>
             <x:Double x:Key="FluxFontSizeSmall">10</x:Double>
             <x:Double x:Key="FluxFontSizeCaption">11</x:Double>

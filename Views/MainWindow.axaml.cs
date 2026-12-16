@@ -10,6 +10,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Documents;
+using Avalonia.Data;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Media;
@@ -97,6 +98,12 @@ public partial class MainWindow : Window
         HelpUiNotes.EnsureFromDisk();
         _uiScaleTransform = this.FindControl<LayoutTransformControl>("LayoutScaler")
             ?.LayoutTransform as ScaleTransform;
+
+        // (12/16 fix: the "Re-update current version" checkbox is added programmatically
+        // because the Avalonia XAML compiler has a bug where the !AvaloniaResources embedded
+        // resource is not refreshed when the XAML changes. Adding it in code-behind bypasses
+        // the stale-embedded-resource issue.)
+        AddForceReinstallCheckbox();
 
         DataContextChanged += OnDataContextChanged;
         Opened += OnWindowOpened;
@@ -210,6 +217,90 @@ public partial class MainWindow : Window
 
         e.Handled = true;
         vm.AbortActiveTest();
+    }
+
+    /// <summary>
+    /// (12/16) Adds the "Re-update current version" checkbox to the batch update UI.
+    /// This is done programmatically because the Avalonia XAML compiler has a bug where
+    /// the !AvaloniaResources embedded resource is not refreshed when the XAML changes.
+    /// </summary>
+    private void AddForceReinstallCheckbox()
+    {
+        // Find the "Update selected" button and its parent StackPanel.
+        var updateButton = this.FindControl<Button>("UpdateSelectedButton");
+        if (updateButton is null)
+        {
+            // The button might not have a name; find it by content.
+            FindUpdateSelectedButton(this, out updateButton);
+        }
+
+        if (updateButton is null)
+        {
+            return;
+        }
+
+        var parentPanel = updateButton.Parent as StackPanel;
+        if (parentPanel is null)
+        {
+            return;
+        }
+
+        // Check if the checkbox already exists (to avoid duplicates on re-initialization).
+        foreach (var child in parentPanel.Children)
+        {
+            if (child is CheckBox cb && cb.Content?.ToString() == "Re-update current version")
+            {
+                return;
+            }
+        }
+
+        var checkbox = new CheckBox
+        {
+            Content = "Re-update current version",
+            Margin = new Thickness(8, 0, 0, 0),
+        };
+        ToolTip.SetTip(
+            checkbox,
+            "Tick to re-download the current version even when the installed version matches the latest. Use this when an installation is broken (e.g. missing files) but the version number is unchanged, so the updater would otherwise say 'Nothing to do'.");
+
+        // Bind the checkbox to the ForceReinstall property on the ViewModel.
+        // (Avalonia 12: AvaloniaObject.Bind(AvaloniaProperty, BindingBase) — SetBinding was
+        // removed. Binding/BindingMode live in Avalonia.Data.)
+        var binding = new Binding("ForceReinstall")
+        {
+            Mode = BindingMode.TwoWay,
+        };
+        checkbox.Bind(CheckBox.IsCheckedProperty, binding);
+
+        parentPanel.Children.Add(checkbox);
+    }
+
+    /// <summary>
+    /// (12/16) Recursively finds the "Update selected" button by its content text.
+    /// </summary>
+    private void FindUpdateSelectedButton(AvaloniaObject parent, out Button? result)
+    {
+        result = null;
+        if (parent is not Control control)
+        {
+            return;
+        }
+
+        foreach (var child in control.GetVisualChildren())
+        {
+            if (child is Button btn && btn.Content?.ToString() == "Update selected")
+            {
+                result = btn;
+                return;
+            }
+
+            FindUpdateSelectedButton(child, out var found);
+            if (found is not null)
+            {
+                result = found;
+                return;
+            }
+        }
     }
 
     private void OnWindowClosing(object? sender, WindowClosingEventArgs e)
@@ -1116,6 +1207,14 @@ public partial class MainWindow : Window
     private void OnOverlaysToggleClick(object? sender, RoutedEventArgs e)
     {
         _isOverlayMode = !_isOverlayMode;
+        
+        // Update the button text to reflect the current mode:
+        // "Overlays" when in telemetry mode (click to switch to overlays)
+        // "Telemetry" when in overlay mode (click to switch back to telemetry)
+        if (OverlaysToggleButton != null)
+        {
+            OverlaysToggleButton.Content = _isOverlayMode ? "Telemetry" : "Overlays";
+        }
         
         if (DataContext is MainViewModel vm)
         {

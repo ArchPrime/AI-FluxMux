@@ -32,7 +32,11 @@ public sealed class CompactToFillTests
                 ["content"] = string.Empty,
                 ["tool_calls"] = new JsonArray { new JsonObject { ["id"] = "c" + i, ["type"] = "function", ["function"] = new JsonObject { ["name"] = "read_file", ["arguments"] = "{\"path\":\"m" + i + ".py\"}" } } },
             });
-            messages.Add(new JsonObject { ["role"] = "tool", ["tool_call_id"] = "c" + i, ["content"] = new string((char)('a' + i % 26), charsPerResult) + i });
+            // (12/16: the tool result used to be new string(letter, charsPerResult) — pure
+            // lowercase letters, which LooksLikeImagePayload misclassifies as a base64 image blob
+            // (2048 tokens) instead of text. Interleave spaces so it counts as text.)
+            var filler = new string((char)('a' + i % 26), charsPerResult / 2) + new string(' ', charsPerResult - charsPerResult / 2);
+            messages.Add(new JsonObject { ["role"] = "tool", ["tool_call_id"] = "c" + i, ["content"] = filler + i });
         }
 
         return new JsonObject { ["messages"] = messages };

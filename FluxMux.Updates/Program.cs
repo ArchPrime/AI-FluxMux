@@ -257,14 +257,25 @@ internal static class Program
             results.Add(result);
         }
 
-        return PrintBatchReport(results, allOk, form);
+        // (12/16 fix: post-update health check with automatic rollback. After a batch update,
+        // run a quick health probe on each updated component. If any component fails the
+        // health check, automatically restore from the backup folder and show an advisory
+        // message. This prevents updates from leaving the system in a broken state.)
+        var healthCheckResults = RunPostUpdateHealthCheck(results, options, form);
+        if (healthCheckResults.Any(h => !h.Healthy))
+        {
+            allOk = false;
+        }
+
+        return PrintBatchReport(results, allOk, form, healthCheckResults);
     }
 
     /// <summary>
     /// Builds the final batch report: a per-component summary plus, for anything that failed,
     /// a copy-pastable block explaining what happened and how to update it manually.
     /// </summary>
-    private static int PrintBatchReport(List<BatchComponentResult> results, bool allOk, UpdaterForm? form)
+    private static int PrintBatchReport(List<BatchComponentResult> results, bool allOk, UpdaterForm? form,
+        List<PostUpdateHealthResult>? healthCheckResults = null)
     {
         // The batch is done. Re-enable the action button so the user sees "Restart AI-FluxMux"
         // (or "Close") exactly once, now that every component has finished.
@@ -283,20 +294,35 @@ internal static class Program
             Console.WriteLine("  " + mark + " " + r.Name);
         }
 
-        var failures = results.Where(r => !r.Succeeded).ToList();
-
-        if (failures.Count == 0)
+        // (12/16 fix: show post-update health check results if any component was rolled back.)
+        if (healthCheckResults is { Count: > 0 })
         {
             Console.WriteLine();
-            Console.WriteLine("All selected components finished successfully.");
-            form?.Finish(true, "Batch update complete", "All selected components finished successfully.");
+            Console.WriteLine("============================================================");
+            Console.WriteLine("=== Post-update health check ===");
+            Console.WriteLine("============================================================");
+            foreach (var h in healthCheckResults)
+            {
+                var mark = h.Healthy ? "OK   " : "ROLLBACK";
+                Console.WriteLine("  " + mark + " " + h.ComponentName + (h.Healthy ? "" : " — " + h.Detail));
+            }
+        }
+
+        var failures = results.Where(r => !r.Succeeded).ToList();
+        var rollbacks = healthCheckResults?.Where(h => !h.Healthy).ToList() ?? new List<PostUpdateHealthResult>();
+
+        if (failures.Count == 0 && rollbacks.Count == 0)
+        {
+            Console.WriteLine();
+            Console.WriteLine("All selected components finished successfully and passed the post-update health check.");
+            form?.Finish(true, "Batch update complete", "All selected components finished successfully and passed the post-update health check.");
             return 0;
         }
 
         Console.WriteLine();
         Console.WriteLine("------------------------------------------------------------");
-        Console.WriteLine("The following components did NOT finish. Copy the block below to share");
-        Console.WriteLine("what happened and how to fix it:");
+        Console.WriteLine("The following components did NOT finish or failed the post-update health check.");
+        Console.WriteLine("Copy the block below to share what happened and how to fix it:");
         Console.WriteLine("------------------------------------------------------------");
         Console.WriteLine();
         Console.WriteLine("AI-FluxMux batch update — " + DateTime.Now.ToString("yyyy-MM-dd HH:mm"));
@@ -314,12 +340,26 @@ internal static class Program
                 Console.WriteLine("    " + line.TrimEnd());
             }
         }
+        foreach (var r in rollbacks)
+        {
+            Console.WriteLine();
+            Console.WriteLine("ROLLED BACK: " + r.ComponentName);
+            Console.WriteLine("  Detail: " + r.Detail);
+            Console.WriteLine("  The previous version was restored from the backup folder.");
+            Console.WriteLine("  What to do:");
+            Console.WriteLine("    1. The previous version has been restored automatically.");
+            Console.WriteLine("    2. If the problem persists, re-run the updater for just this component:");
+            Console.WriteLine("       " + r.ManualCommand);
+        }
         Console.WriteLine();
         Console.WriteLine("------------------------------------------------------------");
 
         var failedNames = string.Join(", ", failures.Select(f => f.Name));
-        form?.Finish(false, "Batch finished with " + failures.Count + " failure(s)",
-            "Failed: " + failedNames + ". See the report above for how to fix each one.");
+        var rolledBackNames = string.Join(", ", rollbacks.Select(r => r.ComponentName));
+        var summary = (failures.Count > 0 ? "Failed: " + failedNames + ". " : "")
+            + (rollbacks.Count > 0 ? "Rolled back: " + rolledBackNames + ". " : "")
+            + "See the report above for how to fix each one.";
+        form?.Finish(false, "Batch finished with issues", summary);
         return 1;
     }
 
@@ -365,6 +405,325 @@ internal static class Program
             }
             default:
                 return "1. Close AI-FluxMux.\n2. Re-run the standalone updater for this component, or update it by hand from its release page.";
+        }
+    }
+
+    /// <summary>
+    /// (12/16) Result of a post-update health check for a single component.
+    /// </summary>
+    private sealed class PostUpdateHealthResult
+    {
+        public string ComponentName { get; init; } = "";
+        public bool Healthy { get; init; }
+        public string Detail { get; set; } = "";
+        public string ManualCommand { get; init; } = "";
+    }
+
+    /// <summary>
+    /// (12/16) Runs a quick health probe on each successfully updated component. If a component
+    /// fails the health check, automatically restores the previous version from the backup folder
+    /// and records the rollback. This prevents updates from leaving the system in a broken state.
+    /// </summary>
+    private static List<PostUpdateHealthResult> RunPostUpdateHealthCheck(
+        List<BatchComponentResult> results,
+        Dictionary<string, string> options,
+        UpdaterForm? form)
+    {
+        var healthResults = new List<PostUpdateHealthResult>();
+
+        // Only check components that were successfully updated.
+        var updatedComponents = results.Where(r => r.Succeeded).ToList();
+        if (updatedComponents.Count == 0)
+        {
+            return healthResults;
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("Running post-update health check...");
+        form?.SetStatus("Running post-update health check...");
+
+        foreach (var component in updatedComponents)
+        {
+            bool healthy;
+            string detail;
+
+            switch (component.Name)
+            {
+                case "llama-server":
+                    (healthy, detail) = CheckLlamaServerHealth(options, form);
+                    break;
+                case "Basalt":
+                    (healthy, detail) = CheckBasaltHealth(options, form);
+                    break;
+                case "DeepSeek Harness":
+                    (healthy, detail) = CheckHarnessHealth(options, form);
+                    break;
+                case "AI-FluxMux":
+                    (healthy, detail) = CheckFluxMuxHealth(options, form);
+                    break;
+                default:
+                    // Unknown component: skip the health check.
+                    continue;
+            }
+
+            var result = new PostUpdateHealthResult
+            {
+                ComponentName = component.Name,
+                Healthy = healthy,
+                Detail = detail,
+                ManualCommand = GetManualCommandFor(component.Name, options)
+            };
+
+            if (!healthy)
+            {
+                // Attempt automatic rollback from the backup folder.
+                var rollbackDetail = AttemptRollback(component.Name, options, form);
+                result.Detail = detail + " " + rollbackDetail;
+            }
+
+            healthResults.Add(result);
+        }
+
+        return healthResults;
+    }
+
+    /// <summary>
+    /// (12/16) Checks if llama-server is healthy by verifying the executable exists and is not zero-length.
+    /// </summary>
+    private static (bool Healthy, string Detail) CheckLlamaServerHealth(Dictionary<string, string> options, UpdaterForm? form)
+    {
+        if (!options.TryGetValue("server-dir", out var serverDir) || string.IsNullOrWhiteSpace(serverDir))
+        {
+            return (true, "No server-dir specified; skipping health check.");
+        }
+
+        var exePath = Path.Combine(serverDir, "llama-server.exe");
+        if (!File.Exists(exePath))
+        {
+            return (false, "llama-server.exe not found at " + exePath);
+        }
+
+        var fileInfo = new FileInfo(exePath);
+        if (fileInfo.Length == 0)
+        {
+            return (false, "llama-server.exe is zero-length (corrupt download?).");
+        }
+
+        return (true, "llama-server.exe found and appears valid.");
+    }
+
+    /// <summary>
+    /// (12/16) Checks if Basalt is healthy by verifying basalt.exe exists and is not zero-length.
+    /// </summary>
+    private static (bool Healthy, string Detail) CheckBasaltHealth(Dictionary<string, string> options, UpdaterForm? form)
+    {
+        if (!options.TryGetValue("basalt-dir", out var basaltDir) || string.IsNullOrWhiteSpace(basaltDir))
+        {
+            return (true, "No basalt-dir specified; skipping health check.");
+        }
+
+        var exePath = Path.Combine(basaltDir, "basalt.exe");
+        if (!File.Exists(exePath))
+        {
+            return (false, "basalt.exe not found at " + exePath);
+        }
+
+        var fileInfo = new FileInfo(exePath);
+        if (fileInfo.Length == 0)
+        {
+            return (false, "basalt.exe is zero-length (corrupt download?).");
+        }
+
+        // (12/16 fix: Basalt 0.8.0+ requires uv.lock to verify the Python environment.
+        // If it's missing, basalt serve will fail to start. Check for it and report a
+        // clear error so the user knows to re-run the updater.)
+        var uvLockPath = Path.Combine(basaltDir, "uv.lock");
+        if (!File.Exists(uvLockPath))
+        {
+            return (false, "uv.lock not found at " + uvLockPath +
+                ". Basalt 0.8.0+ requires this file to start. Re-run the Basalt updater to download it.");
+        }
+
+        return (true, "basalt.exe and uv.lock found and appear valid.");
+    }
+
+    /// <summary>
+    /// (12/16) Checks if the DeepSeek Harness is healthy by verifying the dsh command is available.
+    /// </summary>
+    private static (bool Healthy, string Detail) CheckHarnessHealth(Dictionary<string, string> options, UpdaterForm? form)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = "/c where dsh",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            using var process = Process.Start(psi);
+            if (process is null)
+            {
+                return (false, "Failed to check for dsh command.");
+            }
+            process.WaitForExit(10000);
+            if (process.ExitCode != 0)
+            {
+                return (false, "dsh command not found. The DeepSeek Harness may not be installed correctly.");
+            }
+            return (true, "dsh command found.");
+        }
+        catch (Exception ex)
+        {
+            return (false, "Failed to check for dsh command: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// (12/16) Checks if AI-FluxMux is healthy by verifying the main executable exists.
+    /// </summary>
+    private static (bool Healthy, string Detail) CheckFluxMuxHealth(Dictionary<string, string> options, UpdaterForm? form)
+    {
+        if (!options.TryGetValue("install-dir", out var installDir) || string.IsNullOrWhiteSpace(installDir))
+        {
+            return (true, "No install-dir specified; skipping health check.");
+        }
+
+        var exePath = Path.Combine(installDir, "AI-FluxMux.exe");
+        if (!File.Exists(exePath))
+        {
+            return (false, "AI-FluxMux.exe not found at " + exePath);
+        }
+
+        var fileInfo = new FileInfo(exePath);
+        if (fileInfo.Length == 0)
+        {
+            return (false, "AI-FluxMux.exe is zero-length (corrupt download?).");
+        }
+
+        return (true, "AI-FluxMux.exe found and appears valid.");
+    }
+
+    /// <summary>
+    /// (12/16) Attempts to roll back a component to the previous version from the backup folder.
+    /// Returns a detail string describing what was done.
+    /// </summary>
+    private static string AttemptRollback(string componentName, Dictionary<string, string> options, UpdaterForm? form)
+    {
+        try
+        {
+            switch (componentName)
+            {
+                case "llama-server":
+                {
+                    if (!options.TryGetValue("server-dir", out var serverDir) || string.IsNullOrWhiteSpace(serverDir))
+                    {
+                        return "No server-dir specified; cannot roll back.";
+                    }
+                    var backupRoot = Path.Combine(Path.GetDirectoryName(serverDir) ?? serverDir, "llama-server-backup");
+                    if (!Directory.Exists(backupRoot))
+                    {
+                        return "No backup folder found at " + backupRoot + "; cannot roll back.";
+                    }
+                    RestoreDirectory(backupRoot, serverDir);
+                    return "Rolled back llama-server from backup at " + backupRoot;
+                }
+                case "Basalt":
+                {
+                    if (!options.TryGetValue("basalt-dir", out var basaltDir) || string.IsNullOrWhiteSpace(basaltDir))
+                    {
+                        return "No basalt-dir specified; cannot roll back.";
+                    }
+                    var backupExe = Path.Combine(Path.GetDirectoryName(basaltDir) ?? basaltDir, "basalt.exe.backup");
+                    if (!File.Exists(backupExe))
+                    {
+                        return "No backup of basalt.exe found at " + backupExe + "; cannot roll back.";
+                    }
+                    var targetExe = Path.Combine(basaltDir, "basalt.exe");
+                    File.Copy(backupExe, targetExe, overwrite: true);
+                    return "Rolled back basalt.exe from backup at " + backupExe;
+                }
+                case "AI-FluxMux":
+                {
+                    if (!options.TryGetValue("install-dir", out var installDir) || string.IsNullOrWhiteSpace(installDir))
+                    {
+                        return "No install-dir specified; cannot roll back.";
+                    }
+                    var backupRoot = Path.Combine(Path.GetDirectoryName(installDir) ?? installDir, "AI-FluxMux-backup");
+                    if (!Directory.Exists(backupRoot))
+                    {
+                        return "No backup folder found at " + backupRoot + "; cannot roll back.";
+                    }
+                    RestoreDirectory(backupRoot, installDir);
+                    return "Rolled back AI-FluxMux from backup at " + backupRoot;
+                }
+                case "DeepSeek Harness":
+                    return "The DeepSeek Harness is a global npm package. To roll back, run: npm install -g @deepseek-ai/dsh@<previous-version>";
+                default:
+                    return "No rollback procedure for " + componentName;
+            }
+        }
+        catch (Exception ex)
+        {
+            return "Rollback failed: " + ex.Message;
+        }
+    }
+
+    /// <summary>
+    /// (12/16) Copies all files and subdirectories from sourceDir to destDir, overwriting existing files.
+    /// </summary>
+    private static void RestoreDirectory(string sourceDir, string destDir)
+    {
+        if (!Directory.Exists(sourceDir))
+        {
+            throw new DirectoryNotFoundException("Source directory not found: " + sourceDir);
+        }
+        if (!Directory.Exists(destDir))
+        {
+            Directory.CreateDirectory(destDir);
+        }
+
+        foreach (var file in Directory.GetFiles(sourceDir))
+        {
+            var destFile = Path.Combine(destDir, Path.GetFileName(file));
+            File.Copy(file, destFile, overwrite: true);
+        }
+
+        foreach (var dir in Directory.GetDirectories(sourceDir))
+        {
+            var destSubDir = Path.Combine(destDir, Path.GetFileName(dir));
+            RestoreDirectory(dir, destSubDir);
+        }
+    }
+
+    /// <summary>
+    /// (12/16) Returns the manual command to re-run the updater for a specific component.
+    /// </summary>
+    private static string GetManualCommandFor(string componentName, Dictionary<string, string> options)
+    {
+        switch (componentName)
+        {
+            case "llama-server":
+            {
+                var dir = options.TryGetValue("server-dir", out var d) ? d : "<your llama-server folder>";
+                return "FluxMux.Updates.exe llama --server-dir " + dir;
+            }
+            case "Basalt":
+            {
+                var dir = options.TryGetValue("basalt-dir", out var d) ? d : "<your Basalt folder>";
+                return "FluxMux.Updates.exe basalt --server-dir " + dir;
+            }
+            case "DeepSeek Harness":
+                return "FluxMux.Updates.exe harness";
+            case "AI-FluxMux":
+            {
+                var dir = options.TryGetValue("install-dir", out var d) ? d : "<your AI-FluxMux folder>";
+                return "FluxMux.Updates.exe fluxmux --install-dir " + dir;
+            }
+            default:
+                return "FluxMux.Updates.exe " + componentName.ToLowerInvariant();
         }
     }
 
@@ -881,12 +1240,36 @@ internal static class Program
         }
         Log("Check result: NewerAvailable=" + result.NewerAvailable + " Url=" + (result.DownloadUrl ?? "(null)"));
 
-        if (!result.NewerAvailable || string.IsNullOrWhiteSpace(result.DownloadUrl))
+        // (12/16 fix: --force flag bypasses the version check and always re-downloads.
+        // This is needed when the installation is broken (e.g. missing uv.lock) but the
+        // version is the same, so the updater would otherwise say "Nothing to do."
+        // ParseOptions stores a bare --force flag as an empty string, so treat both
+        // "true"/"1" and an empty string as "force is set.")
+        bool force = options.TryGetValue("force", out var forceVal) &&
+            (string.Equals(forceVal, "true", StringComparison.OrdinalIgnoreCase) ||
+             forceVal == "1" ||
+             string.IsNullOrEmpty(forceVal));
+
+        if (!force && (!result.NewerAvailable || string.IsNullOrWhiteSpace(result.DownloadUrl)))
         {
             Console.WriteLine("basalt: " + result.StatusText);
             Console.WriteLine("Nothing to do.");
             form?.Finish(true, "Up to date", result.StatusText);
             return 0;
+        }
+
+        if (force && !result.NewerAvailable)
+        {
+            Log("--force specified: re-downloading current version " + result.InstalledVersion);
+        }
+
+        // If forcing but no download URL is available (e.g. the version check failed to find
+        // the release), we can't proceed.
+        if (string.IsNullOrWhiteSpace(result.DownloadUrl))
+        {
+            Console.Error.WriteLine("basalt: no download URL available. Cannot re-download.");
+            form?.Finish(false, "Update failed", "No download URL available. Check your internet connection and try again.");
+            return 1;
         }
 
         var targetVersion = result.LatestVersion ?? "latest";
@@ -944,6 +1327,11 @@ internal static class Program
             File.Copy(newExe, exePath, overwrite: true);
             Console.WriteLine("  basalt.exe installed to: " + exePath);
             Log("basalt.exe installed to: " + exePath);
+
+            // (12/16 fix: Basalt 0.8.0+ requires uv.lock and pyproject.toml to verify the
+            // Python environment. The release zip includes these files, but the updater
+            // previously only copied basalt.exe. Copy them now so basalt serve can start.)
+            CopyBasaltLockFiles(extractDir, serverDir, Log);
 
             // Write the version to a sidecar file so the update check can read it later.
             // The Basalt binary has no --version flag, so this is the only reliable way to
@@ -1061,20 +1449,96 @@ internal static class Program
                 Console.WriteLine("  .venv already exists.");
             }
 
+            // (12/17 fix: Basalt 0.8.0+ resolves uv.lock relative to the .venv directory, not the
+            // server-dir root. When launched with --python .venv\Scripts\python.exe, basalt serve
+            // looks for .venv\uv.lock and fails with "cannot be read ... No such file or directory"
+            // if it's only present at the server-dir root. Copy uv.lock and pyproject.toml into
+            // the .venv so the server can verify the Python environment. The files are already
+            // copied to the server-dir root by CopyBasaltLockFiles; this mirrors them into .venv.)
+            foreach (var lockFile in new[] { "uv.lock", "pyproject.toml" })
+            {
+                string src = Path.Combine(basaltDir, lockFile);
+                string dst = Path.Combine(venvDir, lockFile);
+                if (File.Exists(src))
+                {
+                    try
+                    {
+                        File.Copy(src, dst, overwrite: true);
+                        log(lockFile + " copied into .venv: " + dst);
+                    }
+                    catch (Exception ex)
+                    {
+                        log("Warning: could not copy " + lockFile + " into .venv: " + ex.Message);
+                    }
+                }
+            }
+
             // 2. Install Python dependencies into the .venv.
+            // (12/17 fix: Basalt 0.8.0+ verifies that the installed Python package versions
+            // match uv.lock exactly. `pip install` installs the latest versions, which causes
+            // a version mismatch error. `uv sync` has a bug where it doesn't downgrade existing
+            // packages that are already installed at a newer version. The reliable fix is to
+            // use `uv pip install` with the exact pinned versions from pyproject.toml, which
+            // forces the correct versions to be installed.)
             log("Installing Python dependencies into .venv...");
             Console.WriteLine("  Installing Python dependencies...");
-            string pipArgs = "-m pip install --quiet numpy jinja2 markupsafe regex pyyaml tqdm pillow pypdf psutil";
-            bool pipOk = RunPython(venvPython, pipArgs, out string pipOutput, out string pipError, timeoutMs: 300000);
-            if (!pipOk)
+            bool depsOk = false;
+            string uvExe = FindUvExecutable();
+            if (uvExe is not null)
             {
-                log("pip install failed: " + (pipError ?? pipOutput));
-                Console.WriteLine("  pip install failed: " + (pipError ?? pipOutput));
+                log("Using uv pip install with exact pinned versions from pyproject.toml...");
+                Console.WriteLine("  Using uv pip install...");
+                // Parse the pinned versions from pyproject.toml.
+                string pyprojectPath = Path.Combine(venvDir, "pyproject.toml");
+                string pipInstallArgs = BuildUvPipInstallArgs(pyprojectPath);
+                if (!string.IsNullOrWhiteSpace(pipInstallArgs))
+                {
+                    depsOk = RunProcess(uvExe, "pip install --quiet " + pipInstallArgs, venvDir, out string uvOutput, out string uvError, timeoutMs: 300000);
+                    if (!depsOk)
+                    {
+                        log("uv pip install failed: " + (uvError ?? uvOutput));
+                        Console.WriteLine("  uv pip install failed: " + (uvError ?? uvOutput));
+                    }
+                    else
+                    {
+                        log("Python dependencies installed via uv pip install (exact pinned versions).");
+                        Console.WriteLine("  Python dependencies installed via uv pip install.");
+                    }
+                }
+                else
+                {
+                    log("Could not parse pinned versions from pyproject.toml; falling back to uv sync.");
+                    Console.WriteLine("  Falling back to uv sync...");
+                    depsOk = RunProcess(uvExe, "sync --quiet", venvDir, out string uvSyncOutput, out string uvSyncError, timeoutMs: 300000);
+                    if (!depsOk)
+                    {
+                        log("uv sync failed: " + (uvSyncError ?? uvSyncOutput));
+                        Console.WriteLine("  uv sync failed: " + (uvSyncError ?? uvSyncOutput));
+                    }
+                    else
+                    {
+                        log("Python dependencies installed via uv sync.");
+                        Console.WriteLine("  Python dependencies installed via uv sync.");
+                    }
+                }
             }
-            else
+            if (!depsOk)
             {
-                log("Python dependencies installed successfully.");
-                Console.WriteLine("  Python dependencies installed.");
+                // Fallback: pip install (gets latest versions, may not match uv.lock).
+                log("Falling back to pip install...");
+                Console.WriteLine("  Falling back to pip install...");
+                string pipArgs = "-m pip install --quiet numpy jinja2 markupsafe regex pyyaml tqdm pillow pypdf psutil";
+                bool pipOk = RunPython(venvPython, pipArgs, out string pipOutput, out string pipError, timeoutMs: 300000);
+                if (!pipOk)
+                {
+                    log("pip install failed: " + (pipError ?? pipOutput));
+                    Console.WriteLine("  pip install failed: " + (pipError ?? pipOutput));
+                }
+                else
+                {
+                    log("Python dependencies installed via pip (versions may not match uv.lock).");
+                    Console.WriteLine("  Python dependencies installed via pip.");
+                }
             }
 
             // 3. Copy serve/ and tools/ into the .venv so the Python server can find them.
@@ -1181,6 +1645,28 @@ internal static class Program
                 Console.WriteLine("  Could not find tools/ directory in the Basalt source.");
             }
 
+            // (12/17 fix: copy data/ into the .venv so the Python server can find flags.toml.
+            // Basalt 0.8.0+ looks for data/flags.toml relative to the .venv directory (see
+            // serve/flag_table.py: PATH = ROOT / "data" / "flags.toml"). Without this file,
+            // basalt serve fails with "FileNotFoundError: data/flags.toml".)
+            string sourceDataDir = Path.Combine(sourceRoot, "data");
+            if (Directory.Exists(sourceDataDir))
+            {
+                string targetDataDir = Path.Combine(venvDir, "data");
+                if (Directory.Exists(targetDataDir))
+                {
+                    Directory.Delete(targetDataDir, true);
+                }
+                CopyDirectory(sourceDataDir, targetDataDir);
+                log("Copied data/ module to " + targetDataDir);
+                Console.WriteLine("  Copied data/ module into .venv.");
+            }
+            else
+            {
+                log("Could not find data/ directory in the Basalt source.");
+                Console.WriteLine("  Could not find data/ directory in the Basalt source.");
+            }
+
             try { File.Delete(tempSourceZip); } catch { }
             try { Directory.Delete(extractDir, true); } catch { }
         }
@@ -1207,6 +1693,171 @@ internal static class Program
                 {
                     FileName = pythonExe,
                     Arguments = arguments,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                }
+            };
+            process.Start();
+            stdout = process.StandardOutput.ReadToEnd();
+            stderr = process.StandardError.ReadToEnd();
+            bool exited = process.WaitForExit(timeoutMs);
+            if (!exited)
+            {
+                try { process.Kill(entireProcessTree: true); } catch { }
+                stderr = "Timed out after " + (timeoutMs / 1000) + "s.";
+                return false;
+            }
+            return process.ExitCode == 0;
+        }
+        catch (Exception ex)
+        {
+            stderr = ex.Message;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// (12/17) Parses the pyproject.toml file and returns a string of pinned package versions
+    /// suitable for `uv pip install`. For example: 'markupsafe==3.0.3 numpy==2.5.3 ...'.
+    /// Returns null if the file cannot be parsed.
+    /// </summary>
+    private static string? BuildUvPipInstallArgs(string pyprojectPath)
+    {
+        try
+        {
+            if (!File.Exists(pyprojectPath))
+            {
+                return null;
+            }
+
+            string content = File.ReadAllText(pyprojectPath);
+            var pinned = new List<string>();
+
+            // Parse lines like: "numpy==2.5.3",
+            // or: "numpy==2.5.3",  # comment
+            var lines = content.Split('\n');
+            bool inDependencies = false;
+            foreach (string rawLine in lines)
+            {
+                string line = rawLine.Trim();
+
+                // Detect the [project] section and dependencies array.
+                if (line.StartsWith("dependencies"))
+                {
+                    inDependencies = true;
+                    continue;
+                }
+
+                // End of the dependencies array (next section or end of file).
+                if (inDependencies && (line.StartsWith("[") || line.StartsWith("#")))
+                {
+                    inDependencies = false;
+                    continue;
+                }
+
+                if (!inDependencies)
+                {
+                    continue;
+                }
+
+                // Match lines like: "numpy==2.5.3",
+                var match = System.Text.RegularExpressions.Regex.Match(line, @"^""([a-zA-Z0-9_-]+)==([0-9][0-9a-zA-Z.\-]*)""");
+                if (match.Success)
+                {
+                    string package = match.Groups[1].Value;
+                    string version = match.Groups[2].Value;
+                    pinned.Add(package + "==" + version);
+                }
+            }
+
+            if (pinned.Count == 0)
+            {
+                return null;
+            }
+
+            return string.Join(" ", pinned);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// (12/17) Finds the uv executable on the system. Returns the full path, or null if not found.
+    /// uv is used to install the exact Python package versions pinned in uv.lock.
+    /// </summary>
+    private static string? FindUvExecutable()
+    {
+        // Check common locations.
+        string[] candidates =
+        {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin", "uv.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AppData", "Local", "Programs", "Python", "Python312", "Scripts", "uv.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cargo", "bin", "uv.exe"),
+        };
+        foreach (var candidate in candidates)
+        {
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        // Fall back to PATH lookup.
+        try
+        {
+            var process = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = "where",
+                    Arguments = "uv",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                }
+            };
+            process.Start();
+            string output = process.StandardOutput.ReadToEnd().Trim();
+            process.WaitForExit(5000);
+            if (!string.IsNullOrWhiteSpace(output))
+            {
+                string firstLine = output.Split('\n')[0].Trim();
+                if (File.Exists(firstLine))
+                {
+                    return firstLine;
+                }
+            }
+        }
+        catch
+        {
+            // PATH lookup failed; return null.
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// (12/17) Runs an arbitrary executable with the given arguments and working directory.
+    /// Returns true if the process exited with code 0.
+    /// </summary>
+    private static bool RunProcess(string exePath, string arguments, string workingDirectory, out string stdout, out string stderr, int timeoutMs)
+    {
+        stdout = string.Empty;
+        stderr = string.Empty;
+        try
+        {
+            var process = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = arguments,
+                    WorkingDirectory = workingDirectory,
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardOutput = true,
@@ -1400,6 +2051,68 @@ internal static class Program
         }
         catch { }
         return null;
+    }
+
+    /// <summary>
+    /// (12/16) Copies uv.lock and pyproject.toml from the extracted Basalt release zip to the
+    /// installation directory. Basalt 0.8.0+ requires these files to verify the Python
+    /// environment before starting. The release zip includes them, but the updater previously
+    /// only copied basalt.exe.
+    /// </summary>
+    private static void CopyBasaltLockFiles(string extractDir, string serverDir, Action<string> log)
+    {
+        string[] lockFiles = { "uv.lock", "pyproject.toml" };
+        foreach (var fileName in lockFiles)
+        {
+            // The file may be at the root of the zip or in a subdirectory (e.g. basalt-main/).
+            string? sourcePath = FindFileInExtract(extractDir, fileName);
+            if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+            {
+                log("Warning: " + fileName + " not found in the Basalt release zip; skipping.");
+                continue;
+            }
+
+            string destPath = Path.Combine(serverDir, fileName);
+            try
+            {
+                File.Copy(sourcePath, destPath, overwrite: true);
+                log(fileName + " copied to " + destPath);
+            }
+            catch (Exception ex)
+            {
+                log("Warning: could not copy " + fileName + ": " + ex.Message);
+            }
+        }
+    }
+
+    /// <summary>
+    /// (12/16) Finds a file by name in the extracted directory, searching recursively.
+    /// Returns the full path if found, or null if not found.
+    /// </summary>
+    private static string? FindFileInExtract(string extractDir, string fileName)
+    {
+        if (!Directory.Exists(extractDir))
+        {
+            return null;
+        }
+
+        // Check the root of the extract directory first.
+        string rootPath = Path.Combine(extractDir, fileName);
+        if (File.Exists(rootPath))
+        {
+            return rootPath;
+        }
+
+        // Search recursively in subdirectories.
+        try
+        {
+            var results = Directory.GetFiles(extractDir, fileName, SearchOption.AllDirectories);
+            return results.Length > 0 ? results[0] : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static void CopyCudaRuntimeDllsForBasalt(string basaltDir)

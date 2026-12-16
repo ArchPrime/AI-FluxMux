@@ -1,4 +1,4 @@
-# AI-FluxMux 0.4.2
+# AI-FluxMux 0.4.3
 
 Desktop router for local and cloud models. Designed for any OpenAI-compatible Client app (Cline, DeepSeek Harness, and similar). Extensive control, turn by turn, or per stored model profile, or via port rules, over model behavior. Model tuning wizard, model switch testing, YaRN context extension, Basalt model support, and more.
 
@@ -27,10 +27,27 @@ Desktop router for local and cloud models. Designed for any OpenAI-compatible Cl
 - **Stability and UI fixes (new in 0.4.2)** — fixed UI freeze during AutoTune, garbled telemetry graph, stale status bar after AutoTune, stale steering/recovery status messages, startup freeze (GetInstalledLocalServers moved to background thread), multiple concurrent launch loops prevented, RAM/VRAM flushed before launching different model, missing-file launch failures surfaced clearly.
 - **In-app Help** — install, llama-server/Basalt, Cline, Harness, and Port rules. Setting Help links keep a stable topic id so a later Help text update does not break the jump.
 
+## Changelog
+
+### 0.4.3-beta
+- **Calibration sweep improvements** — uniform 4K intervals for smooth curves on all context sizes; algorithmic depth scaling based on model context limit; per-step progress reporting in diagnostic bar ("Calibrating {model}: {depth} context...").
+- **Progress bar fixes** — prefilling and generating animations restored; root cause was `_userHasSentFirstMessage` guard never set and `_prefillCycleActive` guard always true.
+- **Overlays/Telemetry button** — button now toggles between "Overlays" and "Telemetry" based on current mode.
+- **Force update tickbox** — tickbox now appears in update dialog; Basalt force update now works (includes `DownloadUrl` even when up to date).
+- **Health button crash fix** — `CheckConnectionHealthAsync` wrapped in try/catch; now shows error message instead of crashing.
+- **Basalt launch failure fix** — three cascading issues fixed: `uv.lock` location, Python package versions, `data/flags.toml` missing from `.venv`.
+
+### 0.4.2-beta
+- **MoE vs dense model context management** — MoE models (Qwen4, etc.) now get correct context handling: conservative compaction ratio when token count is approximate, false context-overflow blocks fixed, mmap-experts auto-retry on launch failure, expert-cache defaults aligned, and resident-experts mode with file picker. Dense models continue using standard KV cache management.
+- **Server type flags system** — settings UI now correctly greys out Basalt-specific options for llama-server models and vice versa. YaRN applies to both engines; Slots setting added for Basalt max-running control.
+- **Basalt updater fixes** — updater uses same path resolver as launcher (single source of truth), refuses to install into llama-server folder, disposes download stream before extracting, batch update fixed, dialogs resizable.
+- **Improved chat handover brief** — handover brief generation refined and validated against real Cline sessions. Better fact extraction, cleaner dialogue formatting, proper XML wrapper stripping.
+- **Stability and UI fixes** — fixed UI freeze during AutoTune, garbled telemetry graph, stale status bar after AutoTune, stale steering/recovery status messages, startup freeze (GetInstalledLocalServers moved to background thread), multiple concurrent launch loops prevented, RAM/VRAM flushed before launching different model, missing-file launch failures surfaced clearly.
+
 ## Install (Release zip)
 
 1. Download the app zip. Use this direct link (it skips the GitHub releases page, whose asset list can fail to load):
-   [AI-FluxMux-0.4.2.zip](https://github.com/ArchPrime/AI-FluxMux/releases/download/v0.4.2/AI-FluxMux-0.4.2.zip)
+   [AI-FluxMux-0.4.3.zip](https://github.com/ArchPrime/AI-FluxMux/releases/download/v0.4.3/AI-FluxMux-0.4.3.zip)
    It is about 85 MB. Do **not** use the "Source code (zip)" download on the repo's Code menu — that is the source to build from, not the app, and it has no ready-to-run exe.
 2. Unzip it. You get a folder of files (no nested subfolder). Move or open that folder somewhere you own (for example `C:\AI-FluxMux`). Do not use Program Files — Help updates write next to the program, and Windows will refuse that there.
 3. Double-click `FluxMux.Avalonia.exe` **inside that unzipped folder**. If Windows SmartScreen appears, choose **More info**, then **Run anyway**. This build is not code-signed.
@@ -51,7 +68,7 @@ Do not copy `fluxmux_config.json` or `fluxmux_secrets.json` from a development P
 Publishing into `artifacts\publish` is safe while the Debug window is open:
 
 ```
-dotnet publish -c Release -p:PublishProfile=win-x64-selfcontained -o artifacts\publish\AI-FluxMux-0.4.2
+dotnet publish -c Release -p:PublishProfile=win-x64-selfcontained -o artifacts\publish\AI-FluxMux-0.4.3
 ```
 
 Zip that folder. Do not launch the daily app from `artifacts\`.

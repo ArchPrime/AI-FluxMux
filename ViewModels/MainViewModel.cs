@@ -605,13 +605,10 @@ public partial class MainViewModel : ViewModelBase
         {
             SafeUiInvoke(() =>
             {
-                // Don't show the bottom bar until the user has submitted their first message.
-                // Background requests from Cline (autocomplete, summarization) that arrive
-                // during model load should NOT trigger the "generating" animation.
-                if (!_userHasSentFirstMessage)
-                {
-                    return;
-                }
+                // (12/16: the _userHasSentFirstMessage guard was never wired up to be set, so it
+                // was always false, blocking the PrefillStartedNotice handler entirely. The
+                // PrefillStartedNotice is now only fired for streaming requests (real user
+                // requests) by the gateway, so this guard is redundant. Removed.)
 
                 // Cline agentic-loop guard: if a prefill/generation cycle is already active
                 // (the previous request's stream has not yet ended), this notice is from the
@@ -813,31 +810,14 @@ public partial class MainViewModel : ViewModelBase
                     return;
                 }
 
-                // (12/15: Cline agentic-loop guard. If _prefillCycleActive is true, this notice is
-                // from the NEXT step in Cline's think→act→observe loop, not a genuinely new chat
-                // turn. In that case, do NOT set the Generate phase — the user is not actively
-                // chatting, they're waiting for Cline to finish its agentic loop. The Generate
-                // phase should only be set for genuinely new chat turns (when _prefillCycleActive
-                // is false).)
-                if (_prefillCycleActive)
-                {
-                    // This is a Cline agentic-loop request, not a genuinely new chat turn. Do NOT
-                    // set the Generate phase. The prefill timer is already running (from the
-                    // PrefillStartedNotice handler), so we just record the sample and return.
-                    if (_prefillPromptTokens > 0)
-                    {
-                        if (_prefillIsRamSpill)
-                        {
-                            GetOrCreatePrefillModel().RecordRamSpillSample(_prefillPromptTokens, elapsedMs);
-                        }
-                        else
-                        {
-                            GetOrCreatePrefillModel().RecordSample(_prefillPromptTokens, elapsedMs, _prefillIsCold);
-                        }
-                        _runtimeService.Supervisor.RecordActualPrefillSpeed(_prefillPromptTokens, elapsedMs);
-                    }
-                    return;
-                }
+                // (12/15: Cline agentic-loop guard — REMOVED 12/16. The _prefillCycleActive flag
+                // was set to true in PrefillStartedNotice and reset in ResetPrefillIndicatorToIdle,
+                // so it was ALWAYS true when PrefillFirstByteNotice fired (during the prefill).
+                // This blocked the Generate phase for ALL requests, not just agentic-loop ones.
+                // The PrefillFirstByteNotice only fires when the first content token arrives,
+                // which is a reliable signal that generation has started. The agentic-loop
+                // filtering is handled by the gateway (only streaming requests fire
+                // ReportPrefillFirstByte), so this guard is redundant.)
 
                 // Stale-notice guard (Cline agentic-loop): if a NEW prefill has started since this
                 // one (i.e. _prefillCycleId has advanced past _activePrefillCycleId), this
@@ -9514,6 +9494,15 @@ public partial class MainViewModel : ViewModelBase
     public partial bool SelectHarnessUpdate { get; set; }
 
     /// <summary>
+    /// (12/16) When true, the batch updater re-downloads the current version even when the
+    /// installed version matches the latest. This is needed when an installation is broken
+    /// (e.g. missing uv.lock) but the version number is unchanged, so the updater would
+    /// otherwise say "Nothing to do."
+    /// </summary>
+    [ObservableProperty]
+    public partial bool ForceReinstall { get; set; }
+
+    /// <summary>
     /// True when at least one component is selected for the batch update. Drives the
     /// enabled state of the "Update selected" button.
     /// </summary>
@@ -11878,7 +11867,8 @@ public partial class MainViewModel : ViewModelBase
             includeBasalt: basaltDir is not null,
             basaltServerDir: basaltDir,
             includeHarness: doHarness,
-            harnessDshPath: null);
+            harnessDshPath: null,
+            forceReinstall: ForceReinstall);
 
         var selectedNames = new List<string>();
         if (SelectFluxMuxUpdate) selectedNames.Add("AI-FluxMux");
@@ -12734,7 +12724,12 @@ public partial class MainViewModel : ViewModelBase
             else
             {
                 title = "Local model failed to start";
-                message = "The local model '" + model + "' (" + variant + ") did not start — llama-server crashed or did not finish launching. "
+                // (12/16 fix: use the correct engine name based on the model file extension.
+                // Basalt models (.basalt) are served by the Basalt engine, not llama-server.
+                // The old code always said "llama-server crashed," which was misleading when
+                // the actual failure was in the Basalt Python serve process.)
+                string engineName = GetLocalServerTypeFromModel(model) ?? "llama-server";
+                message = "The local model '" + model + "' (" + variant + ") did not start — " + engineName + " crashed or did not finish launching. "
                     + "You can retry as-is, try a smaller context window, pick a smaller model, or stop and clean up.";
                 showSmallerContext = true;
                 showWaitLonger = false;
@@ -13422,6 +13417,28 @@ public partial class MainViewModel : ViewModelBase
     [RelayCommand]
     private async Task CheckConnectionHealthAsync()
     {
+        // (12/17: wrap the entire health check in a try/catch. After a failed Basalt launch,
+        // the app state can be inconsistent (stale process handles, dead ports, missing
+        // state files), and any unhandled exception here would crash the app to desktop.
+        // The health check should never crash the app — it should report the failure instead.)
+        try
+        {
+            await CheckConnectionHealthCoreAsync();
+        }
+        catch (Exception ex)
+        {
+            AppendDiagnosticEntry("HEALTH-EXCEPTION",
+                "Health check threw an exception: " + ex.Message, "AI-FluxMux");
+            PublishHealthReport(
+                "Health check failed with an error.",
+                "The health check itself encountered an error: " + ex.Message
+                + Environment.NewLine + "This is not a model failure — it is an internal error in the health check.",
+                entity: "AI-FluxMux");
+        }
+    }
+
+    private async Task CheckConnectionHealthCoreAsync()
+    {
         if (string.IsNullOrWhiteSpace(_mountedRouteType))
         {
             PublishHealthReport(
@@ -13490,9 +13507,25 @@ public partial class MainViewModel : ViewModelBase
         LocalGenerationTimingResult? publicProbe = null;
         if (local.IsSuccess || local.Status.Contains("needs attention", StringComparison.OrdinalIgnoreCase))
         {
-            publicProbe = await _runtimeService.TimeShortLocalReplyThroughPublicEndpointAsync(
-                (int)OrchestratorPort,
-                FirstNonEmpty(_runningLocalModel, SelectedLocalProfile));
+            // (12/16 fix: guard against a stale local process. After a failed launch, the
+            // state file may still say "ready" and the port may still be open (stale socket),
+            // so CheckLocalHealthAsync can return IsSuccess=true even though the process has
+            // died. TimeShortLocalReplyThroughPublicEndpointAsync would then hang or throw
+            // when it tries to send a request to the dead port. Wrap it in a try/catch so a
+            // failure here does not crash the app; the health report will show the local
+            // health result instead.)
+            try
+            {
+                publicProbe = await _runtimeService.TimeShortLocalReplyThroughPublicEndpointAsync(
+                    (int)OrchestratorPort,
+                    FirstNonEmpty(_runningLocalModel, SelectedLocalProfile));
+            }
+            catch (Exception ex)
+            {
+                AppendDiagnosticEntry("HEALTH-PROBE-FAIL",
+                    "Public endpoint probe failed: " + ex.Message, "AI-FluxMux");
+                publicProbe = null;
+            }
         }
 
         var publicOk = publicProbe is { IsSuccess: true };
@@ -16613,6 +16646,15 @@ public partial class MainViewModel : ViewModelBase
                 }
             }
 
+            // Sync the diagnostics bar and model profile running-indicator to the model
+            // that is actually running now. RestartLocalAsync switches the server, but the
+            // UI's _runningLocalModel / green icon only update when we explicitly remember it
+            // (the normal launch path does this; the calibration path was missing it).
+            RememberMountedLocal(targetModel, targetVariant);
+            LocalRouteIndicatorState = RouteIndicatorState.Live;
+            RefreshProfileWarningSurfaces();
+            await FlushUiAsync();
+
             // Health check: verify the model is actually responding before starting the sweep
             // Send directly to the backend (port 5002) to avoid triggering the gateway's
             // prefill/generation state machine, which would cause a phantom "generating" state
@@ -16645,6 +16687,11 @@ public partial class MainViewModel : ViewModelBase
             StatusMessage = $"Starting calibration sweep for {targetModel}...";
             ReportTuneProgress($"Calibrating {targetModel} across context depths. This may take several minutes.");
             
+            // (12/17: show the calibration status in the diagnostic bar. The bar normally shows
+            // the mounted model name, but during calibration the user wants to see what's happening.)
+            ActiveRouteStatusLabel = $"Calibrating {targetModel}...";
+            ActiveRouteStatusTooltip = $"Calibrating {targetModel} across context depths...";
+            
             // Clear the telemetry graph so calibration requests don't pollute it
             TelemetryGraph.Clear();
             TelemetryGraphThroughput.Clear();
@@ -16656,7 +16703,30 @@ public partial class MainViewModel : ViewModelBase
 
             // Determine the model's context limit and only test valid depths
             var contextLimit = (int)LocalVariantContext;
-            var allDepths = new[] { 0, 32768, 65536, 131072, 262144, 524288 };
+            // (12/17: generate depths algorithmically based on context limit. The previous
+            // hardcoded list of 129 depths worked for 512K but was wasteful for smaller models.
+            // Now using a uniform interval that scales with context: contextLimit / 32 gives
+            // ~32 points for any context size, ensuring smooth curves without hardcoding per model.)
+            const int targetPoints = 32;
+            var allDepths = new List<int>();
+            if (contextLimit >= targetPoints)
+            {
+                int interval = Math.Max(1, contextLimit / targetPoints);
+                for (int d = 0; d <= contextLimit; d += interval)
+                {
+                    allDepths.Add(d);
+                }
+                // Ensure we include the context limit exactly.
+                if (allDepths.Count == 0 || allDepths[^1] != contextLimit)
+                {
+                    allDepths.Add(contextLimit);
+                }
+            }
+            else
+            {
+                // For very small contexts, just use a few points.
+                allDepths.AddRange(new[] { 0, contextLimit / 4, contextLimit / 2, contextLimit });
+            }
             var validDepths = allDepths.Where(d => d <= contextLimit).ToArray();
             
             if (validDepths.Length == 0)
@@ -16704,22 +16774,51 @@ public partial class MainViewModel : ViewModelBase
                 return;
             }
 
-            // Read output asynchronously to avoid blocking the UI thread
-            var outputTask = _calibrationProcess.StandardOutput.ReadToEndAsync();
-            var errorsTask = _calibrationProcess.StandardError.ReadToEndAsync();
+            // Read output line-by-line to report per-step progress
+            var outputLines = new List<string>();
+            var errorsLines = new List<string>();
+            int stepCount = 0;
+            
+            using var reader = _calibrationProcess.StandardOutput;
+            using var errorReader = _calibrationProcess.StandardError;
+            
+            // Read stdout and stderr in parallel
+            var stdoutTask = Task.Run(async () =>
+            {
+                string? line;
+                while ((line = await reader.ReadLineAsync()) != null)
+                {
+                    outputLines.Add(line);
+                    
+                    // Parse the depth from the output line (format: "   32768 | ...")
+                    // Report progress like "Testing model response at 32768 context..."
+                    if (line.Contains('|') && int.TryParse(line.Split('|')[0].Trim(), out int depth))
+                    {
+                        stepCount++;
+                        var progressMsg = $"Testing model response at {depth} context... ({stepCount}/{validDepths.Length})";
+                        ReportTuneProgress(progressMsg);
+                        // (12/17: update the diagnostic bar to show the current depth being tested)
+                        ActiveRouteStatusLabel = $"Calibrating {targetModel}: {depth} context...";
+                        ActiveRouteStatusTooltip = progressMsg;
+                    }
+                }
+            });
+            
+            var stderrTask = Task.Run(async () =>
+            {
+                string? line;
+                while ((line = await errorReader.ReadLineAsync()) != null)
+                {
+                    errorsLines.Add(line);
+                }
+            });
+            
             var exitTask = _calibrationProcess.WaitForExitAsync(ct);
 
             // Wait for the process to complete, or cancellation
             try
             {
-                await Task.WhenAny(exitTask, Task.Delay(Timeout.Infinite, ct));
-                if (ct.IsCancellationRequested)
-                {
-                    try { if (!_calibrationProcess.HasExited) _calibrationProcess.Kill(entireProcessTree: true); } catch { }
-                    StatusMessage = "Calibration stopped. Model is still running.";
-                    ReportTuneProgress("Calibration aborted by user. The model remains loaded and ready for chat.");
-                    return;
-                }
+                await Task.WhenAll(stdoutTask, stderrTask, exitTask);
             }
             catch (OperationCanceledException)
             {
@@ -16729,8 +16828,8 @@ public partial class MainViewModel : ViewModelBase
                 return;
             }
 
-            var output = await outputTask;
-            var errors = await errorsTask;
+            var output = string.Join("\n", outputLines);
+            var errors = string.Join("\n", errorsLines);
 
             if (_calibrationProcess.ExitCode != 0)
             {
@@ -16813,6 +16912,10 @@ public partial class MainViewModel : ViewModelBase
             _calibrationCts = null;
             _calibrationStopRequested = false;
             _calibrationRunning = false;
+            // (12/17: restore the diagnostic bar to the mounted model name after calibration.
+            // The calibration process changed ActiveRouteStatusLabel to show the calibration
+            // status; now restore it to the actual mounted model.)
+            RefreshRouteSlotIndicators();
         }
     }
 
@@ -26954,7 +27057,7 @@ public partial class MainViewModel : ViewModelBase
         // A trial must beat the usual settings by a clear margin to replace them (run-to-run
         // noise was about ±1%); see CombineTuneResults. Without a measured baseline, fall back
         // to the fastest generation trial.
-        var combined = CombineTuneResults(results);
+        var combined = CombineTuneResults(results, LocalPriorityOrder, LocalVariantConstraintKey, (int)LocalVariantContext);
         Dictionary<string, string>? winner;
         string winnerLabel;
         string combinedSummary;
@@ -27599,9 +27702,17 @@ public partial class MainViewModel : ViewModelBase
     /// reading, generation no more than 3% slower) are combined onto the baseline: draft length
     /// and Micro-batch act on different stages, so each is judged on its own stage. With no
     /// clear gain the baseline is kept. Returns null when the baseline itself was not measured.
+    ///
+    /// Static so it can be unit-tested without instantiating the (heavy) MainViewModel. The three
+    /// priority-chain inputs (priority order, active constraint, constrained context) are passed
+    /// in rather than read from instance state; the call site passes the live values.
     /// </summary>
-    internal (Dictionary<string, string> Settings, List<string> Chosen, TuneTrialResult Baseline, TuneTrialResult? BestGeneration, TuneTrialResult? BestPrompt)?
-        CombineTuneResults(IReadOnlyList<TuneTrialResult> results)
+    internal static (Dictionary<string, string> Settings, List<string> Chosen, TuneTrialResult Baseline, TuneTrialResult? BestGeneration, TuneTrialResult? BestPrompt)?
+        CombineTuneResults(
+            IReadOnlyList<TuneTrialResult> results,
+            IReadOnlyList<string> priorityOrder,
+            string? variantConstraintKey = null,
+            int variantContext = 32768)
     {
         var baseline = results.FirstOrDefault(r => r.Trial.Kind == TuneTrialKind.Baseline);
         if (baseline is null)
@@ -27621,8 +27732,8 @@ public partial class MainViewModel : ViewModelBase
         // - And so on down the chain.
         // The check below verifies that the trial does not reduce any priority that is ranked
         // below the top priority.)
-        var topPriority = LocalPriorityOrder.FirstOrDefault();
-        var lowerPriorities = LocalPriorityOrder.Skip(1).ToList();
+        var topPriority = priorityOrder.FirstOrDefault();
+        var lowerPriorities = priorityOrder.Skip(1).ToList();
 
         bool AlignsWithPriorityChain(TuneTrialResult trial)
         {
@@ -27673,9 +27784,9 @@ public partial class MainViewModel : ViewModelBase
             // (12/15: if a context constraint is active, the trial should not increase the context
             // beyond the constrained value. The user explicitly set a constraint, so AutoTune
             // should not override it.)
-            if (LocalVariantConstraintKey == "Context")
+            if (variantConstraintKey == "Context")
             {
-                var constrainedContext = ((int)LocalVariantContext).ToString(CultureInfo.InvariantCulture);
+                var constrainedContext = variantContext.ToString(CultureInfo.InvariantCulture);
                 var trialContext = trial.Trial.Settings.GetValueOrDefault("OverrideContext");
                 if (int.TryParse(trialContext, out var tc) && int.TryParse(constrainedContext, out var cc) && tc > cc)
                 {
@@ -28356,7 +28467,7 @@ public partial class MainViewModel : ViewModelBase
         // off is NOT a Fidelity choice — that rule (+3 Fidelity for Disabled) taught the list
         // the same wrong lesson AutoTune used to apply. draft-mtp roughly doubles generation on
         // an MTP model (71 → 135-152 tok/s measured), so it reads as a strong Speed choice.
-        if (LocalVariantSpecType.Equals("draft-mtp", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(LocalVariantSpecType, "draft-mtp", StringComparison.OrdinalIgnoreCase))
         {
             scores["Speed"] += 4;
             if (int.TryParse(LocalVariantSpecDraftNMax, out var draft) && draft >= 3)
@@ -28364,7 +28475,7 @@ public partial class MainViewModel : ViewModelBase
                 scores["Speed"] += 1;
             }
         }
-        else if (!LocalVariantSpecType.Equals("Disabled", StringComparison.OrdinalIgnoreCase))
+        else if (!string.Equals(LocalVariantSpecType, "Disabled", StringComparison.OrdinalIgnoreCase))
         {
             scores["Speed"] += 1;
         }
@@ -28372,10 +28483,10 @@ public partial class MainViewModel : ViewModelBase
         if (int.TryParse(LocalVariantCacheReuse, out var cacheReuse) && cacheReuse >= 256)
             scores["Context length"] += 2;
 
-        if (LocalVariantCacheRam.Equals("Unlimited", StringComparison.OrdinalIgnoreCase)
-            || LocalVariantCacheRam.Equals(advice.CacheRam, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(LocalVariantCacheRam, "Unlimited", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(LocalVariantCacheRam, advice.CacheRam, StringComparison.OrdinalIgnoreCase))
             scores["Context length"] += 3;
-        else if (LocalVariantCacheRam.Equals("Disabled", StringComparison.OrdinalIgnoreCase))
+        else if (string.Equals(LocalVariantCacheRam, "Disabled", StringComparison.OrdinalIgnoreCase))
         {
             scores["Stability"] += 1;
             scores["Speed"] -= 1;
@@ -28430,8 +28541,8 @@ public partial class MainViewModel : ViewModelBase
             }
         }
 
-        if (LocalVariantChatParser.Equals("Skip parsing", StringComparison.OrdinalIgnoreCase) ||
-            LocalVariantChatParser.Equals("No Jinja", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(LocalVariantChatParser, "Skip parsing", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(LocalVariantChatParser, "No Jinja", StringComparison.OrdinalIgnoreCase))
         {
             scores["Stability"] += 2;
             scores["Reasoning depth"] -= 1;

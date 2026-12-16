@@ -98,12 +98,16 @@ public sealed class ClientCompactionRescueTests
         const int context = 8192;
         var payload = HarnessSummaryRequest(40, 2000);
         var reply = ClientCompactionRequest.ReplyTokens(payload, context);
-        Assert.True(LocalRequestOverlayRouting.PromptExceedsContext(payload, context, reply));
+        // (12/15: PromptExceedsContext now requires a measured prompt token count to block.
+        // The prompt is ~80000 chars = ~20000 tokens, which exceeds the 8192 context.)
+        var measuredPrompt = LocalRequestOverlayRouting.EstimatePromptTokens(payload);
+        Assert.True(LocalRequestOverlayRouting.PromptExceedsContext(payload, context, measuredPrompt, reply));
 
         var result = HailMaryCompaction.FitClientSummaryRequest(payload, context, reply);
 
         Assert.True(result.MiddleCutDropped > 0);
-        Assert.False(LocalRequestOverlayRouting.PromptExceedsContext(payload, context, reply));
+        var measuredAfter = LocalRequestOverlayRouting.EstimatePromptTokens(payload);
+        Assert.False(LocalRequestOverlayRouting.PromptExceedsContext(payload, context, measuredAfter, reply));
         var messages = (JsonArray)payload["messages"]!;
         Assert.Equal("system", messages[0]!["role"]!.ToString());
         Assert.Contains("Please build the feature.", messages.Select(m => m!["content"]?.ToString()));

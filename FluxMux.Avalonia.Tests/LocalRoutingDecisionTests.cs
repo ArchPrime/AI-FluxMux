@@ -240,7 +240,12 @@ public sealed class LocalRoutingDecisionTests
             }
         };
 
-        Assert.True(LocalRequestOverlayRouting.PromptExceedsContext(payload, hotContext: 2048));
+        // (12/15: PromptExceedsContext no longer blocks on the chars/4 estimate when there's no
+        // measured count — it only blocks when measuredPromptTokens is provided (from an accurate
+        // endpoint). Pass the measured count to exercise the block path.)
+        Assert.True(LocalRequestOverlayRouting.PromptExceedsContext(payload, hotContext: 2048, measuredPromptTokens: 5000));
+        // Without a measured count, the estimate is not used for blocking (returns false).
+        Assert.False(LocalRequestOverlayRouting.PromptExceedsContext(payload, hotContext: 2048));
     }
 
     [Fact]

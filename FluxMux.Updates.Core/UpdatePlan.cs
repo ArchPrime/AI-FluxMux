@@ -124,9 +124,18 @@ public static class UpdatePlan
         bool includeBasalt,
         string? basaltServerDir,
         bool includeHarness,
-        string? harnessDshPath)
+        string? harnessDshPath,
+        bool forceReinstall = false)
     {
         var args = new List<string> { "batch" };
+
+        // (12/16: --force tells the updater to re-download the current version even when
+        // the installed version matches the latest. This is needed when an installation is
+        // broken (e.g. missing uv.lock) but the version number is unchanged.)
+        if (forceReinstall)
+        {
+            args.Add("--force");
+        }
 
         if (includeFluxMux && !string.IsNullOrWhiteSpace(fluxMuxInstallDir))
         {

@@ -241,9 +241,12 @@ public static class LocalRequestOverlayRouting
 
     private static bool LooksLikeImagePayload(string text)
         => text.StartsWith("data:image", StringComparison.OrdinalIgnoreCase)
-           || text.StartsWith("data:application/octet-stream;base64,", StringComparison.OrdinalIgnoreCase)
-           // Catch bare base64 blobs (> 1000 chars) that are likely image data without the data: prefix.
-           || (text.Length > 1000 && IsLikelyBase64(text));
+           || text.StartsWith("data:application/octet-stream;base64,", StringComparison.OrdinalIgnoreCase);
+    // (12/16: the bare-base64 heuristic (text.Length > 1000 && IsLikelyBase64(text)) was removed.
+    // It misclassified long alphanumeric text (e.g. a 14000-char 'n' string, a long hash, a
+    // base64-encoded text blob) as an image because such strings are >95% base64 characters.
+    // Real images are caught by the data:image / data:application/octet-stream prefixes above.
+    // The IsLikelyBase64 helper is now unused but kept for reference.)
 
     private static bool IsLikelyBase64(string text)
     {
